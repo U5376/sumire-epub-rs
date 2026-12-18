@@ -17,6 +17,9 @@ pub use metrics::{StyleMetrics, StyleMap};
 /// 断行比较的容差（宽度超出 0.5px 以内不换行）。
 pub const EPS: f32 = 0.5;
 
+/// 注音最多能把行顶抬高「行高」的这个比例；超出的注音带允许与上一行底部留白重叠。
+pub const RUBY_TOP_RATIO: f32 = 0.4;
+
 /// 行首禁则：这些字符不出现在行首。
 pub const NO_START: &str = "、。，．,.!?！？：；:;)]}）〕】》」』〉”’々〻…―ー～%‰℃";
 /// 行尾禁则：这些字符不留在行尾。
@@ -904,10 +907,13 @@ impl<'a> LineBuilder<'a> {
             b.rt_height = if b.rt_text.is_empty() {
                 0.0
             } else if b.rt_height == 0.0 {
+                // 注音带只占「字身」高度（ascent + descent）。这里若取 linespace，
+                // 会把行间余量、行距倍数一起算进注音带，整行被抬高一大截，
+                // 注音和正文之间空出一整行，看起来像多插了一个 <br>。
                 self.engine
                     .styles
                     .get(rt_style)
-                    .map(|m| m.linespace)
+                    .map(|m| m.ascent + m.descent)
                     .unwrap_or(0.0)
             } else {
                 b.rt_height
@@ -943,13 +949,18 @@ impl<'a> LineBuilder<'a> {
         let half_gap = extra_gap / 2.0;
         let mut extra_top = half_gap;
         let extra_bottom = half_gap;
+        // 注音带：先吃行距余量，剩下的按行高的一定比例抬高行顶，超出部分
+        // 允许与上一行底部的留白（descent 区）重叠。否则只要行内出现注音，
+        // 该行行高就会翻一倍，段落之间看起来像多插了一个空行。
+        let ruby_cap = half_gap + linespace * RUBY_TOP_RATIO;
         for cell in &cells {
             if cell.kind == CellKind::Box {
                 if let Some(b) = &cell.r#box {
                     if b.kind == BoxKind::Ruby && !b.rt_text.is_empty() {
                         let need = b.rt_height + self.ruby_gap;
-                        if need > extra_top {
-                            extra_top = need;
+                        let want = need.min(ruby_cap);
+                        if want > extra_top {
+                            extra_top = want;
                         }
                     }
                 }
@@ -1024,11 +1035,12 @@ impl<'a> LineBuilder<'a> {
                             .map_or(false, |b| b.kind == BoxKind::Ruby && !b.rt_text.is_empty())
                 });
                 let (need, dot_off) = if has_ruby {
+                    // 着重点要落在注音带里，注音带高度按字身高度算（与 rt_height 同口径）。
                     let rt_ls = self
                         .engine
                         .styles
                         .get("rt")
-                        .map(|m| m.linespace)
+                        .map(|m| m.ascent + m.descent)
                         .unwrap_or(linespace);
                     (
                         y + self.ruby_gap + rt_ls / 2.0 + emph_r + 1.0,
@@ -1355,6 +1367,7 @@ mod tests {
     }
 
     /// 注音盒抬高行顶：rt_top = baseline - ascent - gap - rt_height。
+    /// 抬高量受 RUBY_TOP_RATIO 限制，超出的注音带与上一行底部留白重叠，避免行高翻倍。
     #[test]
     fn ruby_box_raises_line_top() {
         let lay = layout("\u{fffc}", vec![InlineBox::ruby(0, "雨", "あめ")], Vec::new());
@@ -1363,10 +1376,18 @@ mod tests {
         let b = cell.r#box.as_ref().unwrap();
         let expect_top = line.baseline - 16.0 - 1.0 - b.rt_height;
         assert!((cell.top - expect_top).abs() < 0.01);
-        // 首行整体下移，注音带不越出页顶：行顶 == 注音盒顶
-        assert!((cell.top - line.y_top).abs() < 0.01);
-        // 行高至少包住注音带 + 正文（另有行距额外间隙）
-        assert!(line.height >= cell.bottom - cell.top);
+        // 行高 = 行距 + 受限的注音抬高量：不能随注音带完整高度翻倍。
+        let normal = 21.85;
+        let cap = normal * RUBY_TOP_RATIO;
+        assert!(
+            line.height <= normal + cap + 0.01,
+            "注音行高 {} 超过上限 {}",
+            line.height,
+            normal + cap
+        );
+        assert!(line.height > normal, "注音行仍需略微加高");
+        // 注音带顶可以越出行顶（与上一行底部留白重叠）
+        assert!(cell.top <= line.y_top + 0.01);
     }
 
     /// 选区带按字号贴基线：不覆盖整行行距余量，底端略低于基线。

@@ -95,7 +95,8 @@ pub(crate) fn img_src_of(source: &[char], src_pos: usize) -> String {
     String::new()
 }
 
-/// 图片标记 -> 对象替换符（保持 1 个索引位），返回 [(显示偏移, 图片src)] 与「行内图」标记。
+/// 图片标记 -> 对象替换符（保持 1 个索引位），返回 [(显示偏移, 图片src)]、
+/// 「行内图」标记与每张图的 CSS 尺寸约束（按显示偏移索引）。
 #[allow(clippy::type_complexity)]
 pub fn extract_images(
     text: &[char],
@@ -103,6 +104,7 @@ pub fn extract_images(
     source: &[char],
     rubies: &[RubyUnit],
     headings: &[(usize, usize, u8)],
+    sizes: &[crate::text::css::ImgSize],
 ) -> (
     Vec<char>,
     Vec<u32>,
@@ -110,12 +112,17 @@ pub fn extract_images(
     Vec<(usize, usize, u8)>,
     Vec<(usize, String)>,
     HashSet<usize>,
+    std::collections::HashMap<usize, crate::text::css::ImgSize>,
 ) {
     let mut out: Vec<char> = Vec::with_capacity(text.len());
     let mut out_map: Vec<u32> = Vec::with_capacity(mapping.len());
     let mut images: Vec<(usize, String)> = Vec::new();
+    let mut img_sizes: std::collections::HashMap<usize, crate::text::css::ImgSize> =
+        std::collections::HashMap::new();
     let mut pos = 0usize;
     let mut outlen = 0usize;
+    // `sizes` 与 `IMG_MARK` 一一对应（tags 侧按标记顺序记录）。
+    let mut mark_idx = 0usize;
 
     loop {
         let s = match text[pos..].iter().position(|&c| c == IMG_MARK) {
@@ -130,8 +137,13 @@ pub fn extract_images(
         }
         let src_pos = mapping[s] as usize;
         let src = img_src_of(source, src_pos);
+        let size = sizes.get(mark_idx).copied().unwrap_or_default();
+        mark_idx += 1;
         if !src.is_empty() {
             images.push((outlen, src));
+            if !size.is_empty() {
+                img_sizes.insert(outlen, size);
+            }
             out.push(IMG_PH);
             out_map.push(src_pos as u32);
             outlen += 1;
@@ -177,7 +189,15 @@ pub fn extract_images(
         }
     }
 
-    (out, out_map, rubies.to_vec(), headings.to_vec(), images, img_inline)
+    (
+        out,
+        out_map,
+        rubies.to_vec(),
+        headings.to_vec(),
+        images,
+        img_inline,
+        img_sizes,
+    )
 }
 
 /// 分隔线标记 -> 1 个占位符（保持 1 个索引位），返回显示偏移。

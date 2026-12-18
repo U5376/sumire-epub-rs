@@ -69,6 +69,10 @@ pub struct App {
     pub renderer: Option<Renderer>,
     pub canvas: Option<egui::TextureHandle>,
     pub canvas_key: Option<u64>,
+    /// 画布缺图标记：`Some(插图交付代数)` 表示当前这张画布是「先画正文、图还空着」
+    /// 的版本。后台把图解好后代数会变，画布据此重画一次补上图；
+    /// 这种缺图画布也不会存进预载缓存，免得翻回来看到永久空洞。
+    pub canvas_missing: Option<u64>,
     /// 邻页预渲染缓存：`[0]/[1]` ±1 页、`[2]/[3]` ±2 页、`[4]/[5]` ±3 页、
     /// `[6]/[7]` 下一章首页 / 上一章末页，(画布键, 纹理)。
     /// 空闲时先把邻页 / 邻章渲染好，翻页起手与落位直接复用，动画不会掉帧。
@@ -87,9 +91,6 @@ pub struct App {
     pub covers: std::collections::HashMap<String, Option<egui::TextureHandle>>,
     /// 主题色卡缩略图纹理（下标 0..16 为日间主题，16.. 为夜间主题）。
     pub theme_tex: Vec<Option<egui::TextureHandle>>,
-    pub shelf_drag: Option<usize>,
-    pub shelf_rects: Vec<(usize, egui::Rect)>,
-    pub shelf_press: Option<(usize, f64)>,
     pub shelf_recent: bool,
     pub shelf_folder: Option<String>,
     pub fonts_list: Vec<String>,
@@ -127,6 +128,9 @@ pub struct App {
     pub panel_off: f32,
     /// 设置面板切页补完动画：(起始位移, 目标位移, 起始时间)。
     pub panel_anim: Option<(f32, f32, f64)>,
+    /// 进度条正在拖动时的预览进度（0..1）：拖动中只画滑钮与浮窗，松手才真正跳页，
+    /// 否则每帧都要重新排版目标章，拖动会卡成一跳一跳。
+    pub seek_drag: Option<f32>,
     /// 返回书架动画的起始时间（画布下滑淡出后关书）。
     pub exit_anim: Option<f64>,
     /// 书签手势提示动画：(是否添加, 起始时间)。
@@ -142,6 +146,20 @@ pub struct App {
     pub drawer_from: f32,
     pub drawer_goal: f32,
     pub drawer_t0: f64,
+    /// 书架长按菜单：(条目下标, 弹出位置)。
+    pub shelf_menu: Option<(usize, egui::Pos2)>,
+    /// 书架长按计时：(按下的条目下标, 按下时刻)。
+    pub shelf_press: Option<(usize, f64)>,
+    /// 书架拖动排序中的条目下标。
+    pub shelf_drag: Option<usize>,
+    /// 书架每格的屏幕矩形：(条目下标, 矩形)。用于拖动落点判定。
+    pub shelf_rects: Vec<(usize, egui::Rect)>,
+    /// 书架重排滑动动画：条目 id → (旧位置, 起始时间)。
+    pub shelf_anim: std::collections::HashMap<String, (egui::Pos2, f64)>,
+    /// 正在查看详情的书。
+    pub shelf_info: Option<PathBuf>,
+    /// 等待拖入图片替换封面的书。
+    pub cover_target: Option<PathBuf>,
 }
 
 impl App {
@@ -186,6 +204,7 @@ impl App {
             renderer: None,
             canvas: None,
             canvas_key: None,
+            canvas_missing: None,
             page_cache: [None, None, None, None, None, None, None, None],
             prefetch_wait: Vec::new(),
             prefetch_last: 0.0,
@@ -196,9 +215,6 @@ impl App {
             menu: None,
             covers: std::collections::HashMap::new(),
             theme_tex: Vec::new(),
-            shelf_drag: None,
-            shelf_rects: Vec::new(),
-            shelf_press: None,
             shelf_recent: false,
             shelf_folder: None,
             fonts_list,
@@ -228,6 +244,7 @@ impl App {
             paint_dx: 0.0,
             panel_off: 0.0,
             panel_anim: None,
+            seek_drag: None,
             exit_anim: None,
             mark_anim: None,
             v_drag: None,
@@ -237,6 +254,13 @@ impl App {
             drawer_from: 0.0,
             drawer_goal: 0.0,
             drawer_t0: 0.0,
+            shelf_menu: None,
+            shelf_press: None,
+            shelf_drag: None,
+            shelf_rects: Vec::new(),
+            shelf_anim: std::collections::HashMap::new(),
+            shelf_info: None,
+            cover_target: None,
         }
     }
 
@@ -477,7 +501,6 @@ impl App {
         };
         let mut reader = Reader::new(book, styles, w, h.max(1.0));
         reader.spacing = self.settings.spacing;
-        reader.img_ratio = self.settings.img_ratio;
         reader.zone = self.settings.zone;
         let resume = self.progress.get(&id).unwrap_or((0, 0));
         if !reader.load_chapter(resume.0) {
@@ -487,6 +510,7 @@ impl App {
         reader.snap_to_page();
         self.reader = Some(reader);
         self.canvas_key = None;
+        self.canvas_missing = None;
         self.sidebar = false;
         self.bars_hidden = true;
         self.lib.touch_open(&path);
@@ -654,6 +678,19 @@ impl ApplicationHandler for App {
             }
             WindowEvent::DroppedFile(path) => {
                 self.drag_hover = false;
+                // 正在等封面图：把拖进来的图片写进书的封面，不当作打开书籍
+                if let Some(book) = self.cover_target.clone() {
+                    self.cover_target = None;
+                    if crate::library::set_cover(&book, &path) {
+                        self.covers.clear();
+                        let t = self.ctx.input(|i| i.time);
+                        self.toast = Some(("封面已更换".to_string(), t));
+                    } else {
+                        self.error = Some("这个文件不是可用的图片".to_string());
+                    }
+                    self.redraw();
+                    return;
+                }
                 self.open_path(&path);
                 self.redraw();
             }

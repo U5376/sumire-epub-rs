@@ -148,6 +148,14 @@ fn blit_pixmap(dst: &mut Pixmap, src: &Pixmap, opaque: bool, dx: i32, dy: i32) {
     }
 }
 
+/// 可见行区间（闭区间）对应的显示偏移区间 `[起, 止)`。
+/// 划线 / 选区 / 装饰按它裁剪，才不会把邻页那一行的线画进页底留白带。
+fn visible_offsets(fr: &Frame, a: usize, b: usize) -> Option<(usize, usize)> {
+    let la = fr.layout.lines.get(a)?;
+    let lb = fr.layout.lines.get(b.min(fr.layout.lines.len().saturating_sub(1)))?;
+    Some((la.start, lb.end.max(la.start)))
+}
+
 /// 插图绘制变换：图已预缩放到目标像素尺寸，这里只按「目标尺寸 / 实际尺寸」做 1:1 映射。
 /// 尺寸完全一致时用最近邻，省掉一次双线性重采样（大插图能省几十毫秒）。
 fn pixmap_transform(sx: f32, sy: f32, x: f32, y: f32) -> (Transform, PixmapPaint) {
@@ -243,6 +251,13 @@ impl Renderer {
             self.img_pending.retain(|k| k != &key);
             let opaque = p.as_ref().map(|(_, o)| *o).unwrap_or(false);
             let pix = p.map(|(pm, _)| Rc::new(pm));
+            // 同一张图可能已经被前台同步解码过（预载在飞、用户又直接翻到这一页）：
+            // 保留已有的那张，别重复记账——否则预算被虚高占用，把仍在用的插图挤出去，
+            // 之后每次翻回来都要重新解码，看起来就是「带图页来回切很卡」。
+            if let Some(Some(_)) = self.images.get(&key) {
+                self.img_flags.insert(key, opaque);
+                continue;
+            }
             if let Some(pm) = pix.as_ref() {
                 self.img_bytes += pm.width() as usize * pm.height() as usize * 4;
             }
@@ -368,8 +383,9 @@ impl Renderer {
             return v.clone().map(|pm| (pm, opaque));
         }
         // 预载渲染：解码丢给后台线程，本帧先不画这张图，等图好了再重画一次。
-        // 这样翻页动画里不会有几百毫秒的同步解码。
-        if self.async_imgs {
+        // 这样翻页动画里不会有几百毫秒的同步解码。小图（行内图标 / gaiji）解码
+        // 只要几毫秒，为它闪一帧空洞不划算，仍旧当场解码。
+        if self.async_imgs && tw as u64 * th as u64 > 200_000 {
             let bytes = match load(src) {
                 Some(b) => b,
                 // 读不到图（损坏条目 / 缺文件）：按无图处理，别把这一页永远挂在等待表里。
@@ -539,14 +555,25 @@ impl Renderer {
             return pm;
         }
 
+        // 当前页可见行对应的显示偏移区间：划线 / 选区 / 装饰都按它裁剪，
+        // 否则邻页那一行的划线会跟着坐标落到页底留白带（甚至压进底栏）里。
+        let vis_offsets = visible_offsets(fr, visible.0, visible.1);
+
         if !fr.highlights.is_empty() {
             let mut paint = Paint::default();
             paint.anti_alias = true;
             // 划线粗细：渲染缩放 + 1 个像素，既压得住字脚又不至于太细。
             let t = s.max(1.0) + 1.0;
             for &(a, b, color, style, has_note) in fr.highlights {
+                let (ca, cb) = match vis_offsets {
+                    Some((lo, hi)) => (a.max(lo), b.min(hi)),
+                    None => (a, b),
+                };
+                if cb <= ca {
+                    continue;
+                }
                 paint.set_color(Color::from_rgba8(color[0], color[1], color[2], 255));
-                let rects = fr.layout.underline_rects_for_range(a, b);
+                let rects = fr.layout.underline_rects_for_range(ca, cb);
                 for &(x, y, w, h) in &rects {
                     // 划线贴字形下缘（与 ruby 行同一口径）再留一点空隙，不压字脚。
                     let uy = (y - fr.scroll + h) * s + 0.6 * s;
@@ -593,9 +620,10 @@ impl Renderer {
                 }
                 // 有笔记的划线：接着划线尾端再画一小段线，与划线连成一条，
                 // 只在末尾加一个很小的圆点，不遮挡正文。
-                if has_note {
+                // 只有划线终点就落在本页时才画标记，免得标记跑到邻页页底。
+                if has_note && vis_offsets.map_or(true, |(_, hi)| b <= hi) {
                     if let Some((x, y, w, h)) =
-                        note_badge_rect(fr.layout, fr.width as f32 / s, a, b)
+                        note_badge_rect(fr.layout, fr.width as f32 / s, ca, cb)
                     {
                         let bx = x * s;
                         let by = (y - fr.scroll) * s;
@@ -614,7 +642,11 @@ impl Renderer {
 
         if let Some((a, b)) = fr.selection {
             if b > a {
-                let rects = fr.layout.rects_for_range(a, b);
+                let (ca, cb) = match vis_offsets {
+                    Some((lo, hi)) => (a.max(lo), b.min(hi)),
+                    None => (a, b),
+                };
+                let rects = fr.layout.rects_for_range(ca, cb);
                 let mut paint = Paint::default();
                 paint.set_color(Color::from_rgba8(
                     fr.theme.sel[0],
@@ -640,7 +672,7 @@ impl Renderer {
         self.draw_base(&mut pm, fr, visible.0, visible.1, load);
         self.draw_rt(&mut pm, fr, visible.0, visible.1);
         self.draw_emph(&mut pm, fr, visible.0, visible.1);
-        self.draw_deco(&mut pm, fr);
+        self.draw_deco(&mut pm, fr, visible.0, visible.1);
         let total = t_draw.elapsed();
         if total.as_millis() > 30 {
             eprintln!(
@@ -889,11 +921,12 @@ impl Renderer {
         }
     }
 
-    fn draw_deco(&mut self, pm: &mut Pixmap, fr: &Frame) {
+    fn draw_deco(&mut self, pm: &mut Pixmap, fr: &Frame, a: usize, b: usize) {
         if fr.view.deco.is_empty() {
             return;
         }
         let s = scale_of(fr);
+        let vis_offsets = visible_offsets(fr, a, b);
         let mut paint = Paint::default();
         paint.set_color(Color::from_rgba8(
             fr.theme.fg[0],
@@ -918,7 +951,17 @@ impl Renderer {
                     255,
                 ));
             }
-            let rects = fr.layout.rects_for_range(*start, *end);
+            let rects = match vis_offsets {
+                Some((lo, hi)) => {
+                    let ca = (*start).max(lo);
+                    let cb = (*end).min(hi);
+                    if cb <= ca {
+                        continue;
+                    }
+                    fr.layout.rects_for_range(ca, cb)
+                }
+                None => fr.layout.rects_for_range(*start, *end),
+            };
             for (x, y, w, h) in rects {
                 let t = ((h / 16.0).max(1.0)) * s;
                 let yy = if kind == "strike" {
@@ -1111,102 +1154,161 @@ pub fn resize_pixmap(p: &Pixmap, tw: u32, th: u32) -> Option<Pixmap> {
     if w == tw && h == th {
         return Some(p.clone());
     }
-    // 自己实现重采样：image crate 的多相滤波在 opt-level=z 下没有向量化，
-    // 一张整页插图（约 180 万像素）要 600ms 以上，翻页直接卡死。
-    // 缩小走面积平均（每源像素只读一次，线性复杂度），放大走双线性。
     let (w, h, tw, th) = (w as usize, h as usize, tw as usize, th as usize);
     if w == 0 || h == 0 || tw == 0 || th == 0 {
         return None;
     }
-    // 目标尺寸与原图相差不到一成时重采样几乎不改变画面，但绘制端做双线性
-    // 缩放的代价比在 CPU 上重采样更高（tiny-skia 非整数变换每帧都要走通用路径），
-    // 所以仍然预先缩到目标尺寸，让绘制端能走 1:1 整行拷贝。
-    let src = p.data();
-    let mut out = vec![0u8; tw * th * 4];
-    if tw <= w && th <= h {
-        let xs: Vec<(usize, usize)> = (0..tw)
-            .map(|x| {
-                let a = x * w / tw;
-                let b = (((x + 1) * w + tw - 1) / tw).max(a + 1).min(w);
-                (a, b)
-            })
-            .collect();
-        let ys: Vec<(usize, usize)> = (0..th)
-            .map(|y| {
-                let a = y * h / th;
-                let b = (((y + 1) * h + th - 1) / th).max(a + 1).min(h);
-                (a, b)
-            })
-            .collect();
-        for y in 0..th {
-            let (y0, y1) = ys[y];
-            let drow = y * tw * 4;
-            for x in 0..tw {
-                let (x0, x1) = xs[x];
-                let d = drow + x * 4;
-                // 大多数缩小（含接近 1:1）每个目标像素只落在一个源像素上，
-                // 直接拷贝，不必走四路累加。
-                if x1 - x0 == 1 && y1 - y0 == 1 {
-                    let si = y0 * w * 4 + x0 * 4;
-                    out[d..d + 4].copy_from_slice(&src[si..si + 4]);
-                    continue;
-                }
-                let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
-                for sy in y0..y1 {
-                    let mut i = sy * w * 4 + x0 * 4;
-                    for _ in x0..x1 {
-                        sr += src[i] as u32;
-                        sg += src[i + 1] as u32;
-                        sb += src[i + 2] as u32;
-                        sa += src[i + 3] as u32;
-                        i += 4;
-                    }
-                }
-                let n = ((x1 - x0) * (y1 - y0)) as u32;
-                out[d] = (sr / n) as u8;
-                out[d + 1] = (sg / n) as u8;
-                out[d + 2] = (sb / n) as u8;
-                out[d + 3] = (sa / n) as u8;
-            }
-        }
-    } else {
-        let xstep = w as f32 / tw as f32;
-        let ystep = h as f32 / th as f32;
-        for y in 0..th {
-            let fy = ((y as f32 + 0.5) * ystep - 0.5).max(0.0);
-            let y0 = (fy.floor() as usize).min(h - 1);
-            let y1 = (y0 + 1).min(h - 1);
-            let wy = fy - y0 as f32;
-            let r0 = y0 * w * 4;
-            let r1 = y1 * w * 4;
-            let drow = y * tw * 4;
-            for x in 0..tw {
-                let fx = ((x as f32 + 0.5) * xstep - 0.5).max(0.0);
-                let x0 = (fx.floor() as usize).min(w - 1);
-                let x1 = (x0 + 1).min(w - 1);
-                let wx = fx - x0 as f32;
-                let d = drow + x * 4;
-                for c in 0..4 {
-                    let p00 = src[r0 + x0 * 4 + c] as f32;
-                    let p10 = src[r0 + x1 * 4 + c] as f32;
-                    let p01 = src[r1 + x0 * 4 + c] as f32;
-                    let p11 = src[r1 + x1 * 4 + c] as f32;
-                    let top = p00 + (p10 - p00) * wx;
-                    let bot = p01 + (p11 - p01) * wx;
-                    out[d + c] = (top + (bot - top) * wy).round().min(255.0) as u8;
-                }
-            }
+    let mut src: Vec<u8> = p.data().to_vec();
+    let (mut w, mut h) = (w, h);
+    // 超大幅缩小时先把源图按整数倍做一次面积平均，把缩小比压到 2 倍以内，
+    // 后面的 Lanczos 核就不必拉到很宽，既快又不会因为核过宽而发灰。
+    let fx = (w / tw).max(1);
+    let fy = (h / th).max(1);
+    if fx > 2 || fy > 2 {
+        let (nfx, nfy) = (if fx > 2 { fx / 2 } else { 1 }, if fy > 2 { fy / 2 } else { 1 });
+        if let Some((d, nw, nh)) = box_reduce(&src, w, h, nfx, nfy) {
+            src = d;
+            w = nw;
+            h = nh;
         }
     }
-    for px in out.chunks_exact_mut(4) {
-        let a = px[3];
-        for c in 0..3 {
-            if px[c] > a {
-                px[c] = a;
-            }
-        }
-    }
+    let out = lanczos_resample(&src, w, h, tw, th)?;
     Pixmap::from_vec(out, tiny_skia::IntSize::from_wh(tw as u32, th as u32)?)
+}
+
+/// 整数倍面积平均（预缩用）。缩小比过大时先走这一步，保证后续核宽可控。
+fn box_reduce(src: &[u8], w: usize, h: usize, fx: usize, fy: usize) -> Option<(Vec<u8>, usize, usize)> {
+    if fx <= 1 && fy <= 1 {
+        return None;
+    }
+    let (fx, fy) = (fx.max(1), fy.max(1));
+    let nw = w / fx;
+    let nh = h / fy;
+    if nw == 0 || nh == 0 {
+        return None;
+    }
+    let mut out = vec![0u8; nw * nh * 4];
+    let n = (fx * fy) as u32;
+    for y in 0..nh {
+        let drow = y * nw * 4;
+        for x in 0..nw {
+            let (mut r, mut g, mut b, mut a) = (0u32, 0u32, 0u32, 0u32);
+            for sy in 0..fy {
+                let srow = (y * fy + sy) * w * 4;
+                for sx in 0..fx {
+                    let si = srow + (x * fx + sx) * 4;
+                    r += src[si] as u32;
+                    g += src[si + 1] as u32;
+                    b += src[si + 2] as u32;
+                    a += src[si + 3] as u32;
+                }
+            }
+            let d = drow + x * 4;
+            out[d] = (r / n) as u8;
+            out[d + 1] = (g / n) as u8;
+            out[d + 2] = (b / n) as u8;
+            out[d + 3] = (a / n) as u8;
+        }
+    }
+    Some((out, nw, nh))
+}
+
+fn lanczos3(x: f32) -> f32 {
+    let x = x.abs();
+    if x < 1e-6 {
+        return 1.0;
+    }
+    if x >= 3.0 {
+        return 0.0;
+    }
+    let px = std::f32::consts::PI * x;
+    (3.0 * px.sin() * (px / 3.0).sin()) / (px * px)
+}
+
+/// 一维多相权重：缩小比大于 1 时把核宽按比例放大（等价于带抗锯齿的缩小）。
+fn axis_taps(src: usize, dst: usize) -> Vec<(usize, Vec<f32>)> {
+    let scale = src as f32 / dst as f32;
+    let stretch = scale.max(1.0);
+    let sup = 3.0 * stretch;
+    (0..dst)
+        .map(|i| {
+            let c = (i as f32 + 0.5) * scale - 0.5;
+            let lo = ((c - sup).floor().max(0.0)) as usize;
+            let hi = (((c + sup).ceil() as i64).max(0) as usize).min(src - 1);
+            let mut ws = Vec::with_capacity(hi - lo + 1);
+            let mut sum = 0.0f32;
+            for j in lo..=hi {
+                let v = lanczos3((j as f32 - c) / stretch);
+                ws.push(v);
+                sum += v;
+            }
+            if sum.abs() < 1e-6 {
+                ws.clear();
+                ws.push(1.0);
+                return (lo, ws);
+            }
+            for v in ws.iter_mut() {
+                *v /= sum;
+            }
+            (lo, ws)
+        })
+        .collect()
+}
+
+/// 预乘 RGBA 的分离式 Lanczos3 重采样（先横后纵，比直接二维卷积快得多）。
+fn lanczos_resample(src: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Option<Vec<u8>> {
+    let xt = axis_taps(w, tw);
+    let yt = axis_taps(h, th);
+    let mut mid = vec![0f32; tw * h * 4];
+    for y in 0..h {
+        let row = y * w * 4;
+        let drow = y * tw * 4;
+        for x in 0..tw {
+            let (lo, ws) = &xt[x];
+            let mut acc = [0f32; 4];
+            let mut si = row + lo * 4;
+            for k in 0..ws.len() {
+                let wt = ws[k];
+                acc[0] += src[si] as f32 * wt;
+                acc[1] += src[si + 1] as f32 * wt;
+                acc[2] += src[si + 2] as f32 * wt;
+                acc[3] += src[si + 3] as f32 * wt;
+                si += 4;
+            }
+            let d = drow + x * 4;
+            mid[d..d + 4].copy_from_slice(&acc);
+        }
+    }
+    let mut out = vec![0u8; tw * th * 4];
+    for y in 0..th {
+        let (lo, ws) = &yt[y];
+        let drow = y * tw * 4;
+        for x in 0..tw {
+            let mut acc = [0f32; 4];
+            let mut si = (lo * tw + x) * 4;
+            for k in 0..ws.len() {
+                let wt = ws[k];
+                acc[0] += mid[si] * wt;
+                acc[1] += mid[si + 1] * wt;
+                acc[2] += mid[si + 2] * wt;
+                acc[3] += mid[si + 3] * wt;
+                si += tw * 4;
+            }
+            let d = drow + x * 4;
+            for c in 0..3 {
+                out[d + c] = acc[c].clamp(0.0, 255.0) as u8;
+            }
+            let a = acc[3].clamp(0.0, 255.0) as u8;
+            // 预乘空间里颜色不能超过 alpha，否则透明边缘会泛白。
+            for c in 0..3 {
+                if out[d + c] > a {
+                    out[d + c] = a;
+                }
+            }
+            out[d + 3] = a;
+        }
+    }
+    Some(out)
 }
 
 /// 解码为未预乘 RGBA（egui 纹理用）。

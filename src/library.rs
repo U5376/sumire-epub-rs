@@ -100,6 +100,28 @@ fn file_key(p: &Path) -> String {
         .unwrap_or_default()
 }
 
+/// 自定义封面文件位置：放在数据目录的 covers 下，按书名文件命名。
+pub fn cover_file(p: &Path) -> PathBuf {
+    data_dir().join("covers").join(file_key(p))
+}
+
+/// 用一张图片替换书的封面；成功返回 true。
+pub fn set_cover(p: &Path, src: &Path) -> bool {
+    let bytes = match fs::read(src) {
+        Ok(b) => b,
+        Err(_) => return false,
+    };
+    // 先试解码，避免把非图片文件写进封面缓存
+    if crate::render::decode_rgba(&bytes).is_none() {
+        return false;
+    }
+    let dst = cover_file(p);
+    if let Some(dir) = dst.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    fs::write(&dst, &bytes).is_ok()
+}
+
 impl Library {
     pub fn scan() -> Library {
         let mut meta: HashMap<String, Meta> = HashMap::new();
@@ -240,6 +262,24 @@ impl Library {
         }
         self.sort = SortMode::Manual;
         self.save_meta();
+    }
+
+    /// 从书架删除一本书：条目与元数据一并移除，书库目录里的文件也删掉。
+    pub fn remove(&mut self, path: &Path) -> bool {
+        let key = file_key(path);
+        let before = self.entries.len();
+        self.entries.retain(|e| e.path != path);
+        self.meta.remove(&key);
+        if self.entries.len() == before {
+            return false;
+        }
+        // 只删书库目录内的文件：外部路径只从书架移除，不动用户的原始文件。
+        if path.starts_with(books_dir()) {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_file(cover_file(path));
+        self.save_meta();
+        true
     }
 
     fn save_meta(&mut self) {

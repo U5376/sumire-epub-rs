@@ -28,7 +28,7 @@ fn main() {
                 }
                 let mut size = 19.0f32;
                 let mut width = 600.0f32;
-                let mut img_h = 100.0f32;
+                let mut avail_h = 800.0f32;
                 let mut i = 3;
                 while i < args.len() {
                     match args[i].as_str() {
@@ -40,14 +40,14 @@ fn main() {
                             width = args[i + 1].parse().unwrap_or(width);
                             i += 2;
                         }
-                        "--img" if i + 1 < args.len() => {
-                            img_h = args[i + 1].parse().unwrap_or(img_h);
+                        "--height" if i + 1 < args.len() => {
+                            avail_h = args[i + 1].parse().unwrap_or(avail_h);
                             i += 2;
                         }
                         _ => i += 1,
                     }
                 }
-                layout_dump(&args[2], size, width, img_h);
+                layout_dump(&args[2], size, width, avail_h);
                 return;
             }
             "--glyph" => {
@@ -87,7 +87,7 @@ fn usage() {
     println!("usage:");
     println!("  sumire [book.epub]");
     println!("  sumire-epub-rs --dump <book.epub|file.xhtml> [--full]");
-    println!("  sumire-epub-rs --layout <book.epub|file.xhtml> [--size N] [--width N] [--img N]");
+    println!("  sumire-epub-rs --layout <book.epub|file.xhtml> [--size N] [--width N] [--height N]");
     println!("  sumire-epub-rs --glyph <chars> [px]");
     println!("  sumire-epub-rs --toc <book.epub>");
     println!("  sumire-epub-rs --ink <book.epub> <image-path>");
@@ -307,9 +307,8 @@ fn esc(s: &str) -> String {
     out
 }
 
-fn layout_dump(path: &str, size: f32, width: f32, img_h: f32) {
+fn layout_dump(path: &str, size: f32, width: f32, avail_h: f32) {
     let book = epub::Book::open(std::path::Path::new(path)).ok();
-    let ratio = 0.8f32;
     for (name, source) in load_sources(path) {
         let view = text::build_reader_view(&source);
         let styles = fake_styles(size);
@@ -328,7 +327,7 @@ fn layout_dump(path: &str, size: f32, width: f32, img_h: f32) {
                 .collect(),
             _ => std::collections::HashMap::new(),
         };
-        let boxes = reader::boxes_for(&view, width, img_h / ratio, ratio, em, &dims);
+        let boxes = reader::boxes_for(&view, width, avail_h, em, &dims);
         let style_ranges: Vec<(usize, usize, String)> = if view.styles.is_empty() {
             view.headings
                 .iter()

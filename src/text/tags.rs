@@ -64,34 +64,6 @@ fn class_styles(cls: &str) -> Vec<&'static str> {
     out
 }
 
-fn style_attr_styles(value: &str) -> Vec<&'static str> {
-    let mut out = Vec::new();
-    let low: String = value.to_lowercase().replace(' ', "");
-    for v in [
-        "font-weight:bold",
-        "font-weight:600",
-        "font-weight:700",
-        "font-weight:800",
-        "font-weight:900",
-        "font-weight:bolder",
-    ] {
-        if low.contains(v) {
-            out.push("bold");
-            break;
-        }
-    }
-    if low.contains("font-style:italic") || low.contains("font-style:oblique") {
-        out.push("italic");
-    }
-    if low.contains("underline") {
-        out.push("underline");
-    }
-    if low.contains("line-through") {
-        out.push("strike");
-    }
-    out
-}
-
 pub(crate) fn find_attr(token: &[char], name: &str) -> Option<String> {
     let n = token.len();
     let name_chars: Vec<char> = name.chars().collect();
@@ -126,7 +98,7 @@ pub(crate) fn find_attr(token: &[char], name: &str) -> Option<String> {
     None
 }
 
-fn tag_styles(name: &str, token: &[char]) -> Vec<&'static str> {
+fn tag_styles(name: &str, token: &[char], css_decl: &css::Decl) -> Vec<&'static str> {
     let mut styles: Vec<&'static str> = tag_style_of(name).to_vec();
     if let Some(cls) = find_attr(token, "class") {
         for s in class_styles(&cls) {
@@ -135,12 +107,10 @@ fn tag_styles(name: &str, token: &[char]) -> Vec<&'static str> {
             }
         }
     }
+    // 级联顺序：标签/class 硬编码 < 样式表规则 < 行内 style（行内优先级最高）。
+    css_decl.apply(&mut styles);
     if let Some(val) = find_attr(token, "style") {
-        for s in style_attr_styles(&val) {
-            if !styles.contains(&s) {
-                styles.push(s);
-            }
-        }
+        css::parse_decl_text(&val).apply(&mut styles);
     }
     if styles.contains(&"emph") {
         styles.retain(|s| *s != "italic");
@@ -366,10 +336,16 @@ pub(crate) fn tag_info(token: &[char]) -> Option<TagInfo> {
     Some(TagInfo { name, closing, selfclose })
 }
 
-/// 标签变换的跨调用上下文（弹注正文）。
+/// 标签变换的跨调用上下文（弹注正文 + CSS 元素链）。
 pub struct TransformCtx<'a> {
     /// 弹注锚点正文：`id\u{1F}回退文字`（id 为空时用回退文字）。
     pub notes: &'a mut Vec<String>,
+    /// 章节 CSS（`<style>` 块 + 外链样式表解析结果）。
+    pub css: &'a css::StyleSheet,
+    /// 元素祖先链（跨 `transform` 分段调用保持，`body p` 之类才能命中）。
+    pub elems: Vec<css::Elem>,
+    /// 每个 `IMG_MARK` 对应的 CSS 尺寸约束（按标记出现顺序，与 `extract_images` 配对）。
+    pub img_sizes: &'a mut Vec<css::ImgSize>,
 }
 
 /// 折叠标签的箭头：折叠正文默认展开，只保留一个下三角提示「下面还有内容」。
@@ -509,6 +485,48 @@ pub fn transform(
             continue;
         }
 
+        // CSS 子集：维护元素祖先链，按级联解析当前标签的声明。
+        // `display:none` 的元素连同整棵子树都不进正文（复用 suppress 的深度计数，
+        // 因此这类元素不入栈，子元素同样不入栈，栈深度保持自洽）；
+        // 空元素（img/hr 等）没有子树，命中隐藏时直接跳过本标签。
+        let mut css_decl = css::Decl::default();
+        if closing {
+            if let Some(k) = ctx.elems.iter().rposition(|e| e.tag == name) {
+                ctx.elems.truncate(k);
+            }
+        } else {
+            let elem = css::Elem {
+                tag: name.clone(),
+                id: find_attr(token, "id").unwrap_or_default().trim().to_string(),
+                classes: find_attr(token, "class")
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .map(|c| c.to_lowercase())
+                    .collect(),
+            };
+            let own = {
+                let mut chain: Vec<&css::Elem> = ctx.elems.iter().collect();
+                chain.push(&elem);
+                ctx.css.resolve(&chain)
+            };
+            let has_subtree = !selfclose && !VOID_TAGS.contains(&name.as_str());
+            if own.hidden() {
+                if has_subtree {
+                    suppress_kind = Some(name.clone());
+                    suppress_depth = 1;
+                }
+                continue;
+            }
+            if has_subtree {
+                ctx.elems.push(elem);
+            }
+            css_decl = own;
+            // 行内 style 里的尺寸声明优先级最高（`<img style="width:100%">` 很常见）。
+            if let Some(val) = find_attr(token, "style") {
+                css_decl.merge_sizes(&css::parse_decl_text(&val));
+            }
+        }
+
         // 折叠标签 summary：摘要永远显示，末尾加下三角箭头提示「下面还有内容」。
         // 折叠功能已移除：正文默认展开、完整参与排版，折叠/展开不再影响分页。
         if name == "summary" {
@@ -635,7 +653,7 @@ pub fn transform(
                 }
                 style_close(&mut style_stack, &name, at, out, out_map);
             } else if !selfclose {
-                style_open(&mut style_stack, &name, token, at, out, out_map);
+                style_open(&mut style_stack, &name, token, &css_decl, at, out, out_map);
                 out.push(PARA_MARK);
                 out_map.push(at);
                 let level = name.as_bytes()[1] as usize - b'0' as usize;
@@ -665,6 +683,7 @@ pub fn transform(
                         };
                         *entry = format!("{id}\u{1F}{fb2}");
                     }
+                    ctx.img_sizes.push(css_decl.img_size());
                     out.push(IMG_MARK);
                     out_map.push(at);
                 } else {
@@ -678,6 +697,7 @@ pub fn transform(
                     out_map.push(at);
                     out.push(mark_idx_char(k));
                     out_map.push(at);
+                    ctx.img_sizes.push(css_decl.img_size());
                     out.push(IMG_MARK);
                     out_map.push(at);
                     out.push(NOTEREF_END);
@@ -685,6 +705,7 @@ pub fn transform(
                 }
                 continue;
             }
+            ctx.img_sizes.push(css_decl.img_size());
             out.push(IMG_MARK);
             out_map.push(at);
             continue;
@@ -713,7 +734,7 @@ pub fn transform(
                 style_close(&mut style_stack, &name, at, out, out_map);
             } else {
                 if !selfclose {
-                    style_open(&mut style_stack, &name, token, at, out, out_map);
+                    style_open(&mut style_stack, &name, token, &css_decl, at, out, out_map);
                 }
                 out.push(PARA_MARK);
                 out_map.push(at);
@@ -733,7 +754,7 @@ pub fn transform(
         if closing {
             style_close(&mut style_stack, &name, at, out, out_map);
         } else {
-            style_open(&mut style_stack, &name, token, at, out, out_map);
+            style_open(&mut style_stack, &name, token, &css_decl, at, out, out_map);
         }
     }
 }
@@ -742,6 +763,7 @@ fn style_open(
     stack: &mut Vec<(String, Vec<&'static str>)>,
     name: &str,
     token: &[char],
+    css_decl: &css::Decl,
     at: u32,
     out: &mut Vec<char>,
     out_map: &mut Vec<u32>,
@@ -756,7 +778,7 @@ fn style_open(
     if end >= 2 && token[end - 1] == '>' && token[end - 2] == '/' {
         return;
     }
-    let styles = tag_styles(name, token);
+    let styles = tag_styles(name, token, css_decl);
     if styles.is_empty() {
         return;
     }

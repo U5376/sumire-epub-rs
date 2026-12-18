@@ -3,6 +3,7 @@
 //! 文本以「字符」为单位索引（`Vec<char>`），`src_map` 的值是源码中的**字符偏移**，
 //! 与 Python 版一致（Python 字符串下标同样是字符）。
 
+pub mod css;
 pub mod ruby;
 pub mod rules;
 pub mod styles;
@@ -79,6 +80,8 @@ pub struct ReaderView {
     pub images: Vec<(usize, String)>,
     pub rules: Vec<usize>,
     pub img_inline: HashSet<usize>,
+    /// 每张图的 CSS 尺寸约束（key 为显示偏移，缺省时按默认适配规则）。
+    pub img_sizes: HashMap<usize, css::ImgSize>,
     pub styles: Vec<(usize, usize, String)>,
     pub deco: Vec<(usize, usize, String)>,
     pub emph: Vec<(usize, usize)>,
@@ -161,6 +164,13 @@ pub fn emph_dot_radius(linespace: f32) -> f32 {
 
 /// 生成阅读视图：显示文本 + 源码偏移映射 + 注音/标题/图片/样式区间。
 pub fn build_reader_view(source: &str) -> ReaderView {
+    // 无外链样式表时，只用章节自带的 `<style>` 块。
+    let sheet = css::StyleSheet::parse(&css::inline_css(source));
+    build_reader_view_with(source, &sheet)
+}
+
+/// 同 `build_reader_view`，但使用调用方准备好的样式表（章节 `<style>` + 外链 CSS）。
+pub fn build_reader_view_with(source: &str, sheet: &css::StyleSheet) -> ReaderView {
     let src: Vec<char> = source.chars().collect();
     if src.is_empty() {
         return ReaderView::default();
@@ -170,12 +180,16 @@ pub fn build_reader_view(source: &str) -> ReaderView {
     // 这样注释内容不会混进正文流，点锚点时再按 id 取正文。
     let (src, footnotes) = blank_footnotes(&src);
     let mut note_srcs: Vec<String> = Vec::new();
+    let mut img_sizes: Vec<css::ImgSize> = Vec::new();
 
     let body_open = find_body_open(&src);
     let mut raw: Vec<char> = Vec::new();
     let mut raw_map: Vec<u32> = Vec::new();
     let mut ctx = tags::TransformCtx {
         notes: &mut note_srcs,
+        css: sheet,
+        elems: Vec::new(),
+        img_sizes: &mut img_sizes,
     };
 
     match body_open {
@@ -206,8 +220,8 @@ pub fn build_reader_view(source: &str) -> ReaderView {
     }
     let merged = styles::merge_font_ranges(&font_ranges_all);
 
-    let (text, map, rubies, headings, images, img_inline) =
-        rules::extract_images(&text, &map, &src, &rubies, &headings);
+    let (text, map, rubies, headings, images, img_inline, img_sizes) =
+        rules::extract_images(&text, &map, &src, &rubies, &headings, &img_sizes);
     let (text, map, rules) = rules::extract_rules(&text, &map);
 
     let mut view = ReaderView {
@@ -218,6 +232,7 @@ pub fn build_reader_view(source: &str) -> ReaderView {
         images,
         rules,
         img_inline,
+        img_sizes,
         styles: merged,
         deco,
         emph,
@@ -501,6 +516,8 @@ fn strip_markers(view: &mut ReaderView, note_srcs: &[String], footnotes: &HashMa
     }
     let inline = std::mem::take(&mut view.img_inline);
     view.img_inline = inline.into_iter().map(shift).collect();
+    let sizes = std::mem::take(&mut view.img_sizes);
+    view.img_sizes = sizes.into_iter().map(|(k, v)| (shift(k), v)).collect();
     view.noterefs = noterefs
         .into_iter()
         .map(|(a, b, t)| (shift(a), shift(b), t))

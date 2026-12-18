@@ -53,7 +53,7 @@ pub enum Gesture {
 /// 省掉「读 zip → 解析正文 → 探图 → 排版」这一整串同步开销。
 pub struct Preload {
     pub chapter: usize,
-    /// 排版签名（视口 / 行距 / 图高 / 字体度量），对不上就不复用。
+    /// 排版签名（视口 / 行距 / 字体度量），对不上就不复用。
     pub sig: u64,
     pub view: ReaderView,
     pub layout: Rc<Layout>,
@@ -72,10 +72,12 @@ pub struct Reader {
     pub w: f32,
     pub h: f32,
     pub spacing: f32,
-    pub img_ratio: f32,
     pub page_counts: HashMap<usize, usize>,
     pub pages_sig: Option<(u32, u32, u32)>,
     pub pages_scan: Option<((u32, u32, u32), usize)>,
+    /// 进度条松手时全书页数还没统计完：先记下目标进度，等统计落地再真正跳页。
+    /// 否则按残缺的页数换算目标页，会跳偏到别的页上（越往后偏得越多）。
+    pub seek_pending: Option<f32>,
     pub img_dims: HashMap<String, (f32, f32)>,
     pub press: Option<Press>,
     /// 左右翻页热区占视口宽度的比例（设置项可调）。
@@ -83,22 +85,29 @@ pub struct Reader {
     /// 空闲帧预载的下一章 / 上一章（章末、章首时提前备好）。
     pub pre_next: Option<Preload>,
     pub pre_prev: Option<Preload>,
+    /// 各章 CSS（`<style>` + 外链样式表）解析结果，按章节缓存。
+    pub css_cache: HashMap<usize, Rc<text::css::StyleSheet>>,
 }
 
-/// 按视口与图高生成行内原子盒（注音 / 图片 / 分隔线）。
+/// 按视口生成行内原子盒（注音 / 图片 / 分隔线）。
 ///
-/// 图片规格 1:1 对齐参考实现：行内图（同行还有文字且原图 < 300x300）按 1.3em 见方，
-/// 其余图片按阅读窗整宽规格；两者都量化到 32px 网格、等比适配且不放大。
+/// 图片尺寸优先取 CSS 的 `width` / `height` / `max-width` / `max-height`
+/// （见 `text::css`），EPUB 里封面、插图通常就是靠这些声明定尺寸；
+/// 没有尺寸声明时才回退参考实现的默认规则：行内图（同行还有文字且原图 < 300x300）
+/// 按 1.3em 见方，其余按阅读窗整宽，都等比适配且不放大。
+/// 无论 CSS 怎么写，最终都会收进一页正文的可用范围（`spec_w` × `spec_h`），
+/// 否则图片放不下会被整张推到下一页、上一页留白。
 pub(crate) fn boxes_for(
     view: &ReaderView,
     w: f32,
-    h: f32,
-    img_ratio: f32,
+    avail_h: f32,
     em: f32,
     dims: &HashMap<String, (f32, f32)>,
 ) -> Vec<InlineBox> {
     let spec_w = quant32((w - 40.0).clamp(280.0, 1600.0), 1600.0);
-    let spec_h = quant32((h * img_ratio).clamp(240.0, 2000.0), 2016.0);
+    // 图片高度上限：向下对齐到 32px 网格，宁可少几像素也不要越过一页高度
+    // （越过一页会让整张图被推到下一页，上一页只剩空白）。
+    let spec_h = ((avail_h / 32.0).floor() * 32.0).clamp(240.0, 2016.0);
     let inline_side = quant32((em * 1.3).trunc().clamp(16.0, 128.0), 128.0);
     let mut boxes: Vec<InlineBox> = Vec::new();
     for u in &view.rubies {
@@ -122,20 +131,57 @@ pub(crate) fn boxes_for(
         let (iw, ih) = dims.get(src).copied().unwrap_or((300.0, 200.0));
         let (iw, ih) = (iw.max(1.0), ih.max(1.0));
         let inline = view.img_inline.contains(off) && iw < 300.0 && ih < 300.0;
-        let (bw, bh) = if inline {
-            (inline_side, inline_side)
-        } else {
-            (spec_w, spec_h)
+        // 行内小图（gaiji）是「字符级替代」，尺寸固定 1.3em 见方、只缩不放：
+        // 章节里常见的 `img { width: 100% }` 是针对插图的，套到 gaiji 上会撑坏正文，
+        // 所以 CSS 尺寸只作用于整幅插图。
+        if inline {
+            let scale = (inline_side / iw).min(inline_side / ih).min(1.0);
+            let mut b = InlineBox::image(*off, src, (ih * scale).max(1.0));
+            b.width = (iw * scale).max(1.0);
+            boxes.push(b);
+            continue;
+        }
+        let size = view.img_sizes.get(off).copied().unwrap_or_default();
+        // 目标尺寸：CSS 给了宽/高就按 CSS，只给一边则另一边按原图比例；
+        // 都没有时按原图尺寸，只由下面的上限做等比缩小（绝不放大）。
+        let css_w = size.width.and_then(|l| resolve_len(l, spec_w, em));
+        let css_h = size.height.and_then(|l| resolve_len(l, spec_h, em));
+        let (tw, th) = match (css_w, css_h) {
+            (Some(x), Some(y)) => (x, y),
+            (Some(x), None) => (x, x * ih / iw),
+            (None, Some(y)) => (y * iw / ih, y),
+            (None, None) => (iw, ih),
         };
-        let scale = (bw / iw).min(bh / ih).min(1.0);
-        let mut b = InlineBox::image(*off, src, (ih * scale).max(1.0));
-        b.width = (iw * scale).max(1.0);
+        // 上限：`max-*` 优先，缺省即一页正文的可用范围。
+        let max_w = size
+            .max_w
+            .and_then(|l| resolve_len(l, spec_w, em))
+            .unwrap_or(spec_w);
+        let max_h = size
+            .max_h
+            .and_then(|l| resolve_len(l, spec_h, em))
+            .unwrap_or(spec_h);
+        // 等比适配：只缩不放，CSS 指定的尺寸不会被动放大。
+        let scale = (max_w / tw).min(max_h / th).min(1.0);
+        let mut b = InlineBox::image(*off, src, (th * scale).max(1.0));
+        b.width = (tw * scale).max(1.0);
         boxes.push(b);
     }
     for off in &view.rules {
         boxes.push(InlineBox::rule(*off, RULE_H));
     }
     boxes
+}
+
+/// CSS 长度 -> 像素。`Auto` 视为未指定（返回 None，交回默认规则）。
+/// `%` 相对 `base`（宽相对正文宽度、高相对一页可用高度）。
+fn resolve_len(len: text::css::Len, base: f32, em: f32) -> Option<f32> {
+    match len {
+        text::css::Len::Auto => None,
+        text::css::Len::Px(v) => Some(v.max(1.0)),
+        text::css::Len::Em(v) => Some((v * em).max(1.0)),
+        text::css::Len::Pct(p) => Some((p * base).max(1.0)),
+    }
 }
 
 /// 规格量化到 32px 网格（向上取整，不超过上限），与参考实现的解码缓存口径一致。
@@ -214,16 +260,37 @@ impl Reader {
             w: w.max(1.0),
             h: h.max(1.0),
             spacing: 1.0,
-            img_ratio: 0.8,
             page_counts: HashMap::new(),
             pages_sig: None,
             pages_scan: None,
+            seek_pending: None,
             img_dims: HashMap::new(),
             press: None,
             zone: 0.10,
             pre_next: None,
             pre_prev: None,
+            css_cache: HashMap::new(),
         }
+    }
+
+    /// 章节样式表：章节自带 `<style>` 块 + `<link rel="stylesheet">` 外链。
+    /// 解析结果按章节缓存（同一章在预载 / 分页统计里会反复用到）。
+    fn chapter_css(&mut self, index: usize, source: &str) -> Rc<text::css::StyleSheet> {
+        if let Some(sheet) = self.css_cache.get(&index) {
+            return sheet.clone();
+        }
+        let mut css_text = text::css::inline_css(source);
+        for href in text::css::linked_sheets(source) {
+            if let Some(bytes) = self.book.read_relative(index, &href) {
+                if let Ok(txt) = String::from_utf8(bytes) {
+                    css_text.push('\n');
+                    css_text.push_str(&txt);
+                }
+            }
+        }
+        let sheet = Rc::new(text::css::StyleSheet::parse(&css_text));
+        self.css_cache.insert(index, sheet.clone());
+        sheet
     }
 
     pub fn chapter_title(&self) -> &str {
@@ -285,7 +352,8 @@ impl Reader {
             None => return false,
         };
         self.chapter = index;
-        self.view = text::build_reader_view(&source);
+        let sheet = self.chapter_css(index, &source);
+        self.view = text::build_reader_view_with(&source, &sheet);
         self.probe_images();
         self.relayout(None);
         self.scroll = 0.0;
@@ -295,7 +363,7 @@ impl Reader {
         true
     }
 
-    /// 当前排版参数签名：视口、行距、图高与字体度量任一变化都要重排，
+    /// 当前排版参数签名：视口、行距与字体度量任一变化都要重排，
     /// 预载的版面据此判断是否还能直接复用。
     fn layout_sig(&self) -> u64 {
         use std::hash::{Hash, Hasher};
@@ -303,7 +371,6 @@ impl Reader {
         self.w.to_bits().hash(&mut h);
         self.h.to_bits().hash(&mut h);
         self.spacing.to_bits().hash(&mut h);
-        self.img_ratio.to_bits().hash(&mut h);
         let mut names: Vec<&String> = self.styles.keys().collect();
         names.sort();
         for n in names {
@@ -347,7 +414,8 @@ impl Reader {
             Some(s) => s,
             None => return false,
         };
-        let view = text::build_reader_view(&source);
+        let sheet = self.chapter_css(target, &source);
+        let view = text::build_reader_view_with(&source, &sheet);
         let mut srcs: Vec<String> = view.images.iter().map(|(_, s)| s.clone()).collect();
         for u in &view.rubies {
             for s in &u.base_srcs {
@@ -391,7 +459,12 @@ impl Reader {
     }
 
     fn make_boxes(&self) -> Vec<InlineBox> {
-        boxes_for(&self.view, self.w, self.h, self.img_ratio, self.em(), &self.img_dims)
+        boxes_for(&self.view, self.w, self.avail_h(), self.em(), &self.img_dims)
+    }
+
+    /// 一页正文的可用高度：视口高度去掉上下内边距与页眉页脚文字带。
+    fn avail_h(&self) -> f32 {
+        (self.h - 2.0 * self.pad_y()).max(1.0)
     }
 
     /// 基准字号下的 em 高度（ascent + descent，与参考实现的
@@ -414,7 +487,7 @@ impl Reader {
 
     /// 按当前排版参数给任意章节视图排版（用于全书页码统计）。
     fn layout_view(&self, view: &ReaderView) -> Layout {
-        let boxes = boxes_for(view, self.w, self.h, self.img_ratio, self.em(), &self.img_dims);
+        let boxes = boxes_for(view, self.w, self.avail_h(), self.em(), &self.img_dims);
         let ranges = ranges_for(view);
         let engine = LayoutEngine::from_arc(self.styles.clone());
         engine.layout(
@@ -667,6 +740,13 @@ impl Reader {
     /// 按全书进度跳转（底部进度条拖动用）：按各章页数加权换算成章号 + 章内页号。
     pub fn jump_to_percent(&mut self, f: f32) {
         self.ensure_all_pages();
+        // 全书页数还在分批统计：按残缺的页数换算目标页会跳偏，
+        // 先记下来，等统计完（`ensure_all_pages` 收尾）再真正跳。
+        if self.pages_pending() {
+            self.seek_pending = Some(f.clamp(0.0, 1.0));
+            return;
+        }
+        self.seek_pending = None;
         let n = self.book.chapters.len();
         if n == 0 {
             return;
@@ -698,6 +778,11 @@ impl Reader {
     /// 不改动当前阅读位置。
     pub fn peek_percent(&mut self, f: f32) -> Option<(usize, usize, String)> {
         self.ensure_all_pages();
+        // 页数还在分批统计：此时算出的页码会随统计推进不断变大，先不显示，
+        // 免得浮窗上的「当前页/总页数」一路乱跳。
+        if self.pages_pending() {
+            return None;
+        }
         let n = self.book.chapters.len();
         if n == 0 {
             return None;
@@ -943,7 +1028,8 @@ impl Reader {
                     continue;
                 }
             };
-            let view = text::build_reader_view(&source);
+            let sheet = self.chapter_css(i, &source);
+            let view = text::build_reader_view_with(&source, &sheet);
             let srcs: Vec<String> = view.images.iter().map(|(_, s)| s.clone()).collect();
             self.probe_srcs(i, srcs);
             let lay = self.layout_view(&view);
@@ -954,6 +1040,10 @@ impl Reader {
         if i >= n {
             self.pages_sig = Some(sig);
             self.pages_scan = None;
+            // 统计完成：把拖动进度条时排队等着的跳页执行掉（此时页数才准）。
+            if let Some(f) = self.seek_pending {
+                self.jump_to_percent(f);
+            }
         } else {
             self.pages_scan = Some((sig, i));
         }
@@ -967,6 +1057,11 @@ impl Reader {
     pub fn pages_pending(&self) -> bool {
         let sig = (self.w.to_bits(), self.h.to_bits(), self.spacing.to_bits());
         self.pages_sig != Some(sig)
+    }
+
+    /// 拖动进度条排队的跳页是否已经落地（进度条滑钮据此交还真实进度）。
+    pub fn seek_settled(&self) -> bool {
+        self.seek_pending.is_none()
     }
 
     pub fn progress(&self) -> f32 {
@@ -1535,7 +1630,13 @@ mod tests {
                     continue;
                 }
                 let t0 = std::time::Instant::now();
-                while !renderer.poll_images() {
+                // 一页可能有多张插图：必须等这一页所有后台解码都落地，
+                // 只等「任意一张」会在同页另一张还没解完时提前重画，误判为缺图。
+                loop {
+                    renderer.poll_images();
+                    if !renderer.img_busy() {
+                        break;
+                    }
                     assert!(
                         t0.elapsed().as_secs() < 20,
                         "ch{ch} page{pg} 后台插图解码超时，预载永远等不到这一页"

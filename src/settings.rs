@@ -17,7 +17,6 @@ pub const UI_SCALE_MAX: f32 = 1.60;
 pub struct Settings {
     pub size: f32,
     pub spacing: f32,
-    pub img_ratio: f32,
     /// 日间主题下标（`theme::DAY` 的顺序，与夜间主题互不影响）；
     /// 取 `theme::DAY.len()` 表示使用自定义配色。
     pub theme: u8,
@@ -54,7 +53,6 @@ impl Default for Settings {
         Settings {
             size: 12.0,
             spacing: 1.0,
-            img_ratio: 0.8,
             theme: 0,
             night: 0,
             night_mode: false,
@@ -499,11 +497,6 @@ impl Settings {
                             s.spacing = x.clamp(SPACING_MIN, SPACING_MAX);
                         }
                     }
-                    "img_ratio" => {
-                        if let Ok(x) = v.parse::<f32>() {
-                            s.img_ratio = x.clamp(0.3, 1.0);
-                        }
-                    }
                     "theme" => {
                         if let Ok(x) = v.parse::<u8>() {
                             // 旧版：等于日间表长度代表「自定义」配色，这里先原样收下，
@@ -626,10 +619,9 @@ impl Settings {
             None => String::new(),
         };
         let txt = format!(
-            "ver=2\nsize={}\nspacing={}\nimg_ratio={}\ntheme={}\nnight={}\nnight_mode={}\ncustom_bg={},{},{}\ncustom_fg={},{},{}\ntop={}\nswipe_back={}\nzone={}\nui_scale={}\nhl_color={},{},{}\nhl_style={}\nbright={}\nanim={}\nwin={}\nfont={}\ntoc_w={}\ntoc_collapsed={}\n",
+            "ver=2\nsize={}\nspacing={}\ntheme={}\nnight={}\nnight_mode={}\ncustom_bg={},{},{}\ncustom_fg={},{},{}\ntop={}\nswipe_back={}\nzone={}\nui_scale={}\nhl_color={},{},{}\nhl_style={}\nbright={}\nanim={}\nwin={}\nfont={}\ntoc_w={}\ntoc_collapsed={}\n",
             self.size,
             self.spacing,
-            self.img_ratio,
             self.theme,
             self.night,
             if self.night_mode { 1 } else { 0 },
