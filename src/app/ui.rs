@@ -168,6 +168,11 @@ pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Opti
 /// 图片放大查看状态（长按图片打开，可缩放 / 原尺寸 / 适配窗口）。
 pub struct Zoom {
     pub tex: Option<egui::TextureHandle>,
+    /// 当前纹理对应的图像像素尺寸（显示尺寸一变就按原图重采样）。
+    pub tex_size: (u32, u32),
+    /// 原图（预乘 RGBA）。缩放时用它重采样，任何倍率都跟正文插图同一套算法，
+    /// 而不是把整张原图丢给 GPU 缩（三重线性缩图会明显发糊）。
+    pub src: tiny_skia::Pixmap,
     pub natural: (u32, u32),
     pub scale: f32,
     pub fit: bool,
@@ -398,7 +403,9 @@ struct ChapterPage {
 }
 
 /// 选区手柄的命中半径与显示半径（点）。
-const HANDLE_HIT: f32 = 16.0;
+/// 命中半径要比显示半径大一圈：手柄只有 5.5 点，按「看得见的大小」去命中
+/// 手指稍微偏一点就判不到，拖动会直接失败（表现为按手柄没反应、浮窗反而被关掉）。
+const HANDLE_HIT: f32 = 26.0;
 const HANDLE_R: f32 = 5.5;
 
 /// 拖动选区手柄时在手指上方弹出的放大镜：直接放大画布纹理的局部区域。
@@ -1388,19 +1395,27 @@ impl App {
     }
 
     fn reader_ui(&mut self, ui: &mut egui::Ui) {
+        let trace = std::env::var_os("SUMIRE_TRACE").is_some();
+        let t_all = std::time::Instant::now();
         let ctx = ui.ctx().clone();
         let th = self.th();
         let bg = th.bg;
         let bgc = Color32::from_rgb(bg[0], bg[1], bg[2]);
 
+        let mut t_canvas = std::time::Duration::ZERO;
+        let mut t_input = std::time::Duration::ZERO;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(bgc))
             .show(ui, |ui| {
                 let avail = ui.available_size();
                 let (rect, resp) =
                     ui.allocate_exact_size(avail, Sense::click_and_drag());
+                let t0 = std::time::Instant::now();
                 self.canvas_paint(ui, rect);
+                t_canvas = t0.elapsed();
+                let t0 = std::time::Instant::now();
                 self.canvas_input(ui, &resp, rect);
+                t_input = t0.elapsed();
             });
 
         self.page_overlay(&ctx, th);
@@ -1414,6 +1429,18 @@ impl App {
         self.copy_toast(&ctx, th);
 
         self.search_window(&ctx);
+        if trace {
+            let total = t_all.elapsed();
+            if total.as_millis() >= 15 {
+                eprintln!(
+                    "reader_ui: canvas={:.1}ms input={:.1}ms rest={:.1}ms total={:.1}ms",
+                    t_canvas.as_secs_f64() * 1000.0,
+                    t_input.as_secs_f64() * 1000.0,
+                    (total - t_canvas - t_input).as_secs_f64() * 1000.0,
+                    total.as_secs_f64() * 1000.0
+                );
+            }
+        }
     }
 
     /// 页眉页脚（仿 iReader）：左上章节标题，左下页码，右下时间 | 电量。
@@ -2108,7 +2135,7 @@ impl App {
         // 进度条拖动浮窗：画在最上层且不被菜单区域裁剪，
         // 两行布局（上章节名 / 下页码），按文字实际宽度收紧。
         // 跳转后的浮窗左侧多一个返回按钮，点它回到跳转前的位置。
-        if let Some((title, num, hx, track, show_back)) = seek_pop {
+        if let Some((title, num, hx, _track, show_back)) = seek_pop {
             let pop_p = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Tooltip,
                 egui::Id::unique("reader_seek_pop"),
@@ -2127,7 +2154,10 @@ impl App {
                 base.left() + 6.0,
                 (base.right() - size.x - 6.0).max(base.left() + 6.0),
             );
-            let by = track.center().y - 16.0 - size.y;
+            // 垂直方向固定在画布正中，不跟着进度条走：底部菜单弹出/收起时
+            // 进度条本身会上下位移，浮窗若挂在它上面，拖动时就会跟着一起飘。
+            // 横向仍跟着滑钮走，手指拖到哪儿浮窗就在哪儿上方。
+            let by = base.center().y - size.y * 0.5;
             let pop = Rect::from_min_size(pos2(bx, by), size);
             let mut back_clicked = false;
             egui::Area::new(egui::Id::unique("reader_seek_pop_area"))
@@ -2329,6 +2359,14 @@ impl App {
                     if let (Some(fs), Some(r)) = (fonts, self.renderer.as_mut()) {
                         r.set_fonts(fs);
                     }
+                    // 预载线程持有自己的字体库句柄：换了字体族要重建，
+                    // 否则后台画出来的页还是旧字形的纹理。插图缓存照旧共享，
+                    // 换字体不该让已解好的插图作废。
+                    self.prefetcher = self.renderer.as_ref().map(|r| {
+                        crate::render::prefetch::PagePrefetcher::new(r.fonts.clone(), r.store.clone())
+                    });
+                    self.prefetch_slots.clear();
+                    self.prefetch_view = None;
                     let pref = if self.settings.font.is_empty() {
                         None
                     } else {
@@ -3083,24 +3121,18 @@ impl App {
 
     /// 打开图片放大视图（长按图片触发）。小图与行内同口径墨迹化，避免与背景同色。
     fn open_zoom(&mut self, ctx: &egui::Context, src: &str) {
-        let (ch, bytes) = match &self.reader {
-            Some(r) => (r.chapter, r.book.read_relative(r.chapter, src)),
+        let bytes = match &self.reader {
+            Some(r) => r.book.read_relative(r.chapter, src),
             None => return,
         };
         let t = self.settings.theme();
-        let (data, w, h) = match bytes
-            .and_then(|b| crate::render::decode_rgba_ink(&b, Some((t.fg, t.bg))))
-        {
+        // 与正文插图同一条解码路径（同样的墨迹化规则、同样的预乘 Pixmap），
+        // 后面缩放时再从这张原图重采样，画质才跟页面上看到的图一致。
+        let pm = match bytes.and_then(|b| crate::render::decode_pixmap(&b, Some((t.fg, t.bg)))) {
             Some(v) => v,
             None => return,
         };
-        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &data);
-        // 缩小显示时开 mipmap + 三线性采样：直接双线性缩图会丢细节、发糊。
-        let tex = ctx.load_texture(
-            format!("zoom:{ch}:{src}"),
-            img,
-            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
-        );
+        let (w, h) = (pm.width(), pm.height());
         // 默认按物理像素 1:1 显示：一个图像像素正好铺满一颗屏幕物理像素，
         // 既不放大（放大必糊）也不缩小。只有超出屏幕的大图才等比缩到能完整显示。
         let ppp = ctx.pixels_per_point().max(1.0);
@@ -3108,7 +3140,9 @@ impl App {
         let view = ctx.content_rect();
         let fit = (w as f32) * unit > view.width() || (h as f32) * unit > view.height();
         self.zoom = Some(Zoom {
-            tex: Some(tex),
+            tex: None,
+            tex_size: (0, 0),
+            src: pm,
             natural: (w, h),
             scale: unit,
             fit,
@@ -3118,6 +3152,7 @@ impl App {
         // 放大视图要独占屏幕：顶栏 / 底栏先收起来，别和弹窗抢同一块区域。
         self.bars_hidden = true;
         self.show_panel = false;
+        ctx.request_repaint();
     }
 
     /// 图片放大视图：滚轮缩放、拖动平移，底部按钮可缩放 / 原尺寸 / 适配窗口。
@@ -3175,6 +3210,38 @@ impl App {
             }
         }
         let cur_scale = z.scale;
+        // 纹理按「当前显示尺寸」用 Lanczos 从原图重采样（与正文插图同一条路径）。
+        // 直接把原图交给 GPU 缩小，三重线性会把细节抹平，适配窗口缩下来就发糊。
+        let want = (
+            ((nw * cur_scale * ppp).round() as u32).clamp(1, z.natural.0.max(1)),
+            ((nh * cur_scale * ppp).round() as u32).clamp(1, z.natural.1.max(1)),
+        );
+        let (tw, th) = z.tex_size;
+        // 只在尺寸变化超过一成半时才重采样：连续缩放时每帧重跑 Lanczos 太贵，
+        // 而每次都从原图重算，所以即便分成几步也始终清晰，不会越缩越糊。
+        let stale = tw == 0
+            || th == 0
+            || want.0 > (tw as f32 * 1.15) as u32
+            || want.1 > (th as f32 * 1.15) as u32
+            || want.0 < (tw as f32 * 0.85) as u32
+            || want.1 < (th as f32 * 0.85) as u32;
+        if stale {
+            if let Some(p) = crate::render::resize_pixmap(&z.src, want.0, want.1) {
+                let img = egui::ColorImage::from_rgba_premultiplied(
+                    [want.0 as usize, want.1 as usize],
+                    p.data(),
+                );
+                z.tex = Some(ctx.load_texture(
+                    format!(
+                        "zoom_tex_{}",
+                        FLIP_TEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    ),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ));
+                z.tex_size = want;
+            }
+        }
         let center = fit_area.center() + z.offset;
         let (rw, rh) = (nw * cur_scale, nh * cur_scale);
         // 贴物理像素网格：1:1 显示时矩形若落在半像素上，双线性采样会在相邻
@@ -3434,6 +3501,7 @@ impl App {
         let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
         let ppp = ui.ctx().pixels_per_point() / z;
 
+        let t_block0 = std::time::Instant::now();
         let (pm, key, reuse, miss_gen) = {
             let ch = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
             let mut hl = self.notes.ranges(&self.cur_key, ch);
@@ -3456,13 +3524,15 @@ impl App {
             };
             if self.canvas.is_some() && self.canvas_key == Some(key) && !stale {
                 (None, key, None, self.canvas_missing)
-            } else if let Some(i) = self
+            } else if let Some(tex) = self
                 .page_cache
                 .iter()
-                .position(|s| s.as_ref().is_some_and(|(k, _)| *k == key))
+                .find(|(k, _)| *k == key)
+                .map(|(_, t)| t.clone())
             {
                 // 预渲染缓存里正好有这一页：直接拿来当画布，整页重绘省了。
-                (None, key, self.page_cache[i].take().map(|(_, t)| t), None)
+                // 缓存条目保留：翻回去时还要用，不能因为这次显示就摘掉。
+                (None, key, Some(tex), None)
             } else {
                 let renderer = match &mut self.renderer {
                     Some(r) => r,
@@ -3498,16 +3568,16 @@ impl App {
             self.canvas_key = Some(key);
             self.canvas_missing = miss_gen;
         } else if let Some(pm) = pm {
+            let t_conv = std::time::Instant::now();
             let img = egui::ColorImage::from_rgba_premultiplied(
                 [pm.width() as usize, pm.height() as usize],
                 pm.data(),
             );
-            // 画布纹理可能已经被「翻页回存」放进了缓存槽：这时绝不能再原地覆盖它，
+            let conv = t_conv.elapsed();
+            // 画布纹理可能已经被「翻页回存」放进了缓存：这时绝不能再原地覆盖它，
             // 否则缓存里那一页会变成新页的内容，来回翻就会看到同一页。
             let shared = self.canvas.as_ref().is_some_and(|t| {
-                self.page_cache
-                    .iter()
-                    .any(|s| s.as_ref().is_some_and(|(_, c)| c.id() == t.id()))
+                self.page_cache.iter().any(|(_, c)| c.id() == t.id())
             });
             if shared {
                 self.canvas = Some(ui.ctx().load_texture(
@@ -3527,8 +3597,28 @@ impl App {
                     }
                 }
             }
+            if std::env::var_os("SUMIRE_TRACE").is_some() {
+                let up = t_conv.elapsed() - conv;
+                if up.as_millis() >= 8 || conv.as_millis() >= 4 {
+                    eprintln!(
+                        "canvas tex: conv={:.1} upload={:.1}ms shared={}",
+                        conv.as_secs_f64() * 1000.0,
+                        up.as_secs_f64() * 1000.0,
+                        shared
+                    );
+                }
+            }
             self.canvas_key = Some(key);
             self.canvas_missing = miss_gen;
+        }
+        if std::env::var_os("SUMIRE_TRACE").is_some() {
+            let a = t_block0.elapsed();
+            if a.as_millis() >= 8 {
+                eprintln!(
+                    "canvas: render+tex={:.1}ms",
+                    a.as_secs_f64() * 1000.0
+                );
+            }
         }
         // 这一页还有插图在后台解码：解码期间每帧重画一次（画布本身不重绘，
         // 只是让主循环继续跑，好把交付的图收进来），图落地后自动停下。
@@ -3771,7 +3861,7 @@ impl App {
             self.note_pos = None;
             self.aside_pop = None;
             // 起手页纹理就是当前画布，存回缓存，回翻时直接复用。
-            self.stash_canvas(if next { 1 } else { 0 });
+            self.stash_canvas();
         }
         self.anim = None;
         self.v_drag = None;
@@ -3806,8 +3896,8 @@ impl App {
             self.note_edit = None;
             self.note_pos = None;
             self.aside_pop = None;
-            // 落位前的这一页就是画布纹理，存回反向槽，回翻直接复用。
-            self.stash_canvas(if f.dir > 0 { 1 } else { 0 });
+            // 落位前的这一页就是画布纹理，存回缓存，回翻直接复用。
+            self.stash_canvas();
         }
         self.canvas_key = None;
     }
@@ -3865,6 +3955,14 @@ impl App {
                 return;
             }
         }
+        // 指针坐标（点）换算到排版坐标：排版宽度按 UI 缩放放大过，需同倍换算。
+        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        // 选区手柄拖动优先于一切画布手势（触屏上靠手柄微调选区）。
+        // 必须放在「刚关掉浮窗」那层判断之前：否则上一帧浮窗因为别处的一次按压
+        // 关掉后，这一帧按在手柄上会被 note_closed 直接吞掉，手柄就拖不动了。
+        if self.handle_drag(ui, resp, z) {
+            return;
+        }
         // 刚因点击空白处关掉笔记浮窗：这次按压/松手只用来关浮窗，不翻页、不选字。
         if self.note_closed {
             if !ui.input(|i| i.pointer.any_down()) {
@@ -3873,12 +3971,6 @@ impl App {
             if let Some(r) = &mut self.reader {
                 r.press = None;
             }
-            return;
-        }
-        // 指针坐标（点）换算到排版坐标：排版宽度按 UI 缩放放大过，需同倍换算。
-        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
-        // 选区手柄拖动优先于翻页 / 手势（触屏上靠手柄微调选区）。
-        if self.handle_drag(ui, resp, z) {
             return;
         }
         if resp.secondary_clicked() {
@@ -4195,6 +4287,8 @@ impl App {
                             reader.page > 0 || reader.chapter > 0
                         };
                         if ok {
+                            // 记下方向：预载窗口据此偏置。
+                            self.nav_dir = dir;
                             // 起手高度决定从哪一头卷起：按在下半页就从底角翻，按在上半页就从顶角翻。
                             let hn = (py / (resp.rect.height() * z).max(1.0)).clamp(0.0, 1.0);
                             self.flip = Some(Flip {
@@ -4395,7 +4489,10 @@ impl App {
             if down {
                 let press = ui.input(|i| i.pointer.press_origin());
                 if let (Some(p), Some((hs, he))) = (press, self.sel_handle_positions()) {
-                    if resp.rect.contains(p) {
+                    // 按在笔记浮窗上时不算抓手柄：命中半径 26 点会伸进浮窗边缘，
+                    // 否则点浮窗按钮会莫名其妙变成拖选区。
+                    let on_pop = self.note_rect.is_some_and(|r| r.contains(p));
+                    if resp.rect.contains(p) && !on_pop {
                         let (ds, de) = ((p - hs).length(), (p - he).length());
                         if ds.min(de) <= HANDLE_HIT {
                             let is_start = ds <= de;
@@ -4494,6 +4591,8 @@ impl App {
 
     /// 翻页并播放动画：滑动样式新页从翻页方向平移进入，仿真样式用卷边阴影扫过。
     fn turn_page(&mut self, next: bool, t: f64) {
+        // 记下方向：插图预载窗口据此偏置，往回连翻时前面的页才会提前解码。
+        self.nav_dir = if next { 1 } else { -1 };
         // 上一次翻页动画还没补完就先落位，否则两次动画叠在一起会乱跳。
         self.flush_flip();
         // 仿真样式：本章内点按翻页也走跟手翻页那套卷边动画，
@@ -4564,36 +4663,47 @@ impl App {
         }
         if ok {
             // 刚翻过去的那一页纹理还在画布上，存回缓存，翻回来不用重绘。
-            self.stash_canvas(if next { 1 } else { 0 });
+            self.stash_canvas();
         }
         self.canvas_key = None;
     }
 
     /// 缓存里的邻页纹理（键命中就直接复用，省掉一次整页重绘）。
     fn cached_page(&self, key: u64) -> Option<egui::TextureHandle> {
-        for slot in &self.page_cache {
-            if let Some((k, tex)) = slot {
-                if *k == key {
-                    return Some(tex.clone());
-                }
-            }
-        }
-        None
+        self.page_cache
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, t)| t.clone())
     }
 
-    /// 把当前画布纹理存回缓存槽：刚翻过去的那一页已经在显存里，
+    /// 缓存页纹理上限：一页整屏纹理按 1080p 算约 8MB，
+    /// 16 页 ≈ 128MB，连续彩页往回翻十几页也够用，再往前才淘汰最旧的。
+    const CACHE_PAGES: usize = 16;
+
+    /// 存一页纹理进缓存：已存在就不重复占位；满了淘汰最旧的那一页。
+    fn put_cache(&mut self, key: u64, tex: egui::TextureHandle) {
+        if self.page_cache.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        if self.page_cache.len() >= Self::CACHE_PAGES {
+            drop(self.page_cache.remove(0));
+        }
+        self.page_cache.push((key, tex));
+    }
+
+    /// 把当前画布纹理存回缓存：刚翻过去的那一页已经在显存里，
     /// 翻回来时直接复用，不必再重绘一遍。
-    fn stash_canvas(&mut self, slot: usize) {
+    fn stash_canvas(&mut self) {
         // 缺图的画布不进缓存：图落地后补画的版本才有资格被翻回来复用。
         if self.canvas_missing.is_some() {
             return;
         }
         if let (Some(tex), Some(key)) = (&self.canvas, self.canvas_key) {
-            // 这一页可能已经躺在别的槽里，那就别再挤掉另一页的纹理。
+            // 这一页可能已经在缓存里，那就别再挤掉另一页的纹理。
             if self.cached_page(key).is_some() {
                 return;
             }
-            self.page_cache[slot] = Some((key, tex.clone()));
+            self.put_cache(key, tex.clone());
         }
     }
 
@@ -4662,45 +4772,133 @@ impl App {
         if self.cached_page(info.key).is_some() {
             return false;
         }
-        let slot = if delta > 0 { 6 } else { 7 };
-        let tex = match self.render_chapter_page_tex(ctx, &info, w_px, h_px, scale) {
-            Some(t) => t,
-            None => {
-                // 邻章插图还在后台解码，先别缓存这张缺图的成品。
-                ctx.request_repaint();
-                return true;
-            }
+        if self
+            .prefetcher
+            .as_ref()
+            .is_some_and(|p| p.queued.contains(&info.key))
+        {
+            return true;
+        }
+        if self.prefetch_fail.contains(&info.key) {
+            return false;
+        }
+        // 邻章那页的行快照取自邻章的预载版面（坐标与整章版面一致，画出来对得上）。
+        let (lines, pad_x, view, base) = {
+            let r = match self.reader.as_ref() {
+                Some(r) => r,
+                None => return false,
+            };
+            let pre = if delta < 0 {
+                r.pre_prev.as_ref()
+            } else {
+                r.pre_next.as_ref()
+            };
+            let p = match pre {
+                Some(p) if p.chapter == info.ch => p,
+                _ => return false,
+            };
+            let (a, b) = match info.range {
+                Some(v) => v,
+                None => p.layout.visible_range(info.top, info.top + r.h),
+            };
+            let lines = crate::render::prefetch::slice_lines(&p.layout.lines, a, b);
+            let base = crate::epub::container::dir_of(
+                r.book
+                    .chapters
+                    .get(info.ch)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or(""),
+            );
+            (
+                lines,
+                p.layout.pad_x,
+                std::sync::Arc::new(p.view.clone()),
+                base,
+            )
         };
-        self.page_cache[slot] = Some((info.key, tex));
+        let job = crate::render::prefetch::PageJob {
+            key: info.key,
+            path: match self.reader.as_ref() {
+                Some(r) => r.book.path.clone(),
+                None => return false,
+            },
+            base,
+            chapter: info.ch,
+            // 邻章边界页没有「当前页号」这回事：用哨兵值跳过「已翻过去」判断。
+            page: usize::MAX,
+            theme: self.settings.theme(),
+            width: w_px.max(1.0) as u32,
+            height: h_px.max(1.0) as u32,
+            scroll: info.top,
+            scale,
+            size: self.settings.size,
+            spacing: self.settings.spacing,
+            view,
+            lines,
+            pad_x,
+            highlights: info.hl.clone(),
+        };
+        if let Some(p) = &mut self.prefetcher {
+            // 邻章那页是紧接着要翻到的一页，优先级与「下一页」同级：
+            // 跨章翻页时它必须已经在后台画好，不能排在旧页后面等。
+            let prio = if delta > 0 { 1 } else { 4 };
+            if p.submit(job, prio) {
+                self.push_slot(info.key);
+                ctx.request_repaint();
+            }
+        }
         true
     }
 
     /// 当前章前后几页的插图一次性丢给后台解码（不画页面，只排队）。
     /// 逐帧预渲染每次只能发现一张缺图，解码线程常常空转；这里一次排满，
-    /// 连续彩页往回翻时才不会一页一停地等图。
+    /// 连续彩页翻页时才不会一页一停地等图。
+    /// 窗口按翻页方向偏置：顺着翻的方向多排几页，逆方向少排。
+    /// 「从第 11 页往回滚到开头的彩图」正是被对称窗口坑到的——彩图要到
+    /// 第 6 页才进窗口，那时才开始解码，5 张大图根本来不及。
     fn prewarm_local_images(&mut self, ppp: f32) -> bool {
-        const PAGES: i32 = 3;
+        // 顺方向窗口：整章彩页时一页就是一张大图，往回连翻 10 页很正常，
+        // 窗口窄了就永远在「追着手指解码」。
+        const AHEAD: i32 = 10;
+        // 逆方向窗口只要够接住「翻过头再翻回来」的那几页。
+        const BEHIND: i32 = 3;
+        const PER_CALL: usize = 8;
         let theme = self.settings.theme();
+        let ahead = if self.nav_dir >= 0 { AHEAD } else { BEHIND };
+        let behind = if self.nav_dir >= 0 { BEHIND } else { AHEAD };
         let (srcs, ch) = {
             let reader = match self.reader.as_ref() {
                 Some(r) => r,
                 None => return false,
             };
-            let mut srcs: Vec<(String, u32, u32)> = Vec::new();
+            let mut srcs: Vec<(String, u32, u32, u8)> = Vec::new();
             let cur = reader.page as i32;
             let ranges =
                 reader
                     .layout
                     .page_line_ranges(reader.h, crate::reader::PAD_Y + crate::reader::HEAD_H);
             let n = reader.layout.lines.len();
-            for pg in (cur - PAGES)..=(cur + PAGES) {
-                if pg < 0 {
+            // 按「下一张要显示的先后」排队：手指正翻向的那一页图排最前，
+            // 反方向那几页排在后面。距离一样时顺序取当前翻页方向，
+            // 快速连翻时解码线程才不会把时间花在刚翻过去的那几页上。
+            let mut pages: Vec<(i32, u8)> = Vec::with_capacity((ahead + behind) as usize + 1);
+            pages.push((cur, 0));
+            let (fwd, bwd) = if self.nav_dir >= 0 { (1, -1) } else { (-1, 1) };
+            let mut prio = 1u8;
+            for dist in 1..=(ahead.max(behind)) {
+                for (dir, limit) in [(fwd, ahead), (bwd, behind)] {
+                    if dist > limit {
+                        continue;
+                    }
+                    pages.push((cur + dir * dist, prio));
+                    prio = prio.saturating_add(1);
+                }
+            }
+            for (pg, prio) in pages {
+                if pg < 0 || pg as usize >= ranges.len() {
                     continue;
                 }
-                let (a, b) = match ranges.get(pg as usize) {
-                    Some(v) => *v,
-                    None => continue,
-                };
+                let (a, b) = ranges[pg as usize];
                 for line in reader.layout.lines.get(a..b.min(n)).unwrap_or(&[]) {
                     for cell in &line.cells {
                         let bx = match &cell.r#box {
@@ -4713,7 +4911,7 @@ impl App {
                         let tw = ((cell.width.max(1.0) * ppp).round() as u32).max(1);
                         let th =
                             (((cell.bottom - cell.top).max(1.0) * ppp).round() as u32).max(1);
-                        srcs.push((bx.src.clone(), tw, th));
+                        srcs.push((bx.src.clone(), tw, th, prio));
                     }
                 }
             }
@@ -4730,14 +4928,15 @@ impl App {
             Some(r) => r,
             None => return false,
         };
-        let load = |src: &str| reader.book.read_relative(ch, src);
-        renderer.prewarm_images(&load, Some((theme.fg, theme.bg)), &srcs)
+        let load = |src: &str| reader.book.resource_names(ch, src);
+        renderer.prewarm_images((&reader.book.path, &load), Some((theme.fg, theme.bg)), &srcs, PER_CALL)
     }
 
     /// 邻章边界页的插图提前丢给后台解码：彩页章节连续几页都是大图，
     /// 等翻到那一页才开始解码，翻页就会一页一停地卡。
     fn prewarm_chapter_images(&mut self, delta: i32, scale: f32) -> bool {
-        const PAGES: usize = 3;
+        // 邻章边界一次多排几页：整章彩页时，跨章翻过去还要连续翻好几页。
+        const PAGES: usize = 6;
         let theme = self.settings.theme();
         let (srcs, ch) = {
             let reader = match self.reader.as_ref() {
@@ -4773,8 +4972,15 @@ impl App {
             } else {
                 ranges.len().min(PAGES)
             };
-            let mut srcs: Vec<(String, u32, u32)> = Vec::new();
+            let mut srcs: Vec<(String, u32, u32, u8)> = Vec::new();
             for pg in lo..hi {
+                // 优先级按「离邻章入口的页数」排：跨章后第一页最急。
+                let dist = if delta < 0 {
+                    (hi - 1 - pg) as u8
+                } else {
+                    (pg - lo) as u8
+                };
+                let prio = dist * 2 + 1;
                 let (a, b) = ranges[pg];
                 for line in p.layout.lines.get(a..b.min(p.layout.lines.len())).unwrap_or(&[]) {
                     for cell in &line.cells {
@@ -4788,7 +4994,7 @@ impl App {
                         let tw = ((cell.width.max(1.0) * scale).round() as u32).max(1);
                         let th =
                             (((cell.bottom - cell.top).max(1.0) * scale).round() as u32).max(1);
-                        srcs.push((bx.src.clone(), tw, th));
+                        srcs.push((bx.src.clone(), tw, th, prio));
                     }
                 }
             }
@@ -4805,8 +5011,8 @@ impl App {
             Some(r) => r,
             None => return false,
         };
-        let load = |src: &str| reader.book.read_relative(ch, src);
-        renderer.prewarm_images(&load, Some((theme.fg, theme.bg)), &srcs)
+        let load = |src: &str| reader.book.resource_names(ch, src);
+        renderer.prewarm_images((&reader.book.path, &load), Some((theme.fg, theme.bg)), &srcs, 8)
     }
 
     /// 算出邻章要落的那一页（章节号 / 缓存键 / 页顶 / 行区间 / 高亮）。
@@ -4977,8 +5183,7 @@ impl App {
                 return;
             }
         };
-        let slot = if dir > 0 { 0 } else { 1 };
-        self.page_cache[slot] = Some((key, tex.clone()));
+        self.put_cache(key, tex.clone());
         if let Some(f) = &mut self.flip {
             f.tex = Some(tex);
         }
@@ -5024,17 +5229,102 @@ impl App {
                 return;
             }
         };
-        let slot = if delta > 0 { 6 } else { 7 };
-        self.page_cache[slot] = Some((info.key, tex.clone()));
+        self.put_cache(info.key, tex.clone());
         if let Some(f) = &mut self.flip {
             f.tex = Some(tex);
         }
     }
 
+    /// 记下「这一页已经下发给预载线程」：表按先进先出裁剪，长时间连翻也不会无限增长
+    /// （超出的旧条目直接丢，成品回来时找不到记录就丢弃，只浪费一次后台绘制）。
+    fn push_slot(&mut self, key: u64) {
+        const MAX_SLOTS: usize = 32;
+        if self.prefetch_slots.len() >= MAX_SLOTS {
+            self.prefetch_slots.remove(0);
+        }
+        self.prefetch_slots.push(key);
+    }
+
+    /// 把预载线程画好的页收上来：上传成纹理放进 `page_cache`。
+    /// 键对不上的（主题 / 字号 / 划线已经变了）直接丢弃——缓存键自带这些参数，
+    /// 过期成品即使落位也不会被命中，白占一个位置，所以干脆不落。
+    fn collect_prefetched(&mut self, ctx: &egui::Context) -> bool {
+        // 每帧多收几张：快速连翻时成品会成批回来，一帧只收两张的话
+        // 缓存一直填不满，下一页还是得现场画。上传一张约 1-3ms，收四张也在帧预算内。
+        const PER_CALL: usize = 4;
+        let mut got = false;
+        for _ in 0..PER_CALL {
+            let d = match self.prefetcher.as_ref() {
+                Some(p) => match p.take_one() {
+                    Some(d) => d,
+                    None => break,
+                },
+                None => break,
+            };
+            if let Some(p) = &mut self.prefetcher {
+                p.release(d.key);
+            }
+            let pos = match self.prefetch_slots.iter().position(|k| *k == d.key) {
+                Some(p) => p,
+                None => continue,
+            };
+            self.prefetch_slots.remove(pos);
+            // 只丢弃「离当前页已经远到用不上」的成品，别花时间上传。
+            // 上传一张整屏纹理要 1-3ms，快速连翻时把这种旧页丢掉，帧预算才留给
+            // 真正要显示的那几张。
+            // 判据用「距离」而不是「翻过去了」：往回连翻时，比当前页更小的页号
+            // 正是马上要显示的那几页，按「已翻过去」判就会把要用的纹理丢掉，
+            // 翻到那儿又得现场画——这就是快翻仍有停顿的另一种来源。
+            // 邻章边界页（page 为哨兵值）只按章号判，不受距离限制。
+            let (ch, pg) = match self.reader.as_ref() {
+                Some(r) => (r.chapter, r.page),
+                None => continue,
+            };
+            if d.chapter != ch {
+                if (d.chapter as i64 - ch as i64).abs() > 1 {
+                    continue;
+                }
+            } else if d.page != usize::MAX && (d.page as i64 - pg as i64).abs() > 6 {
+                continue;
+            }
+            // 这一页已经在缓存里：不必再传一次纹理。
+            if self.cached_page(d.key).is_some() {
+                continue;
+            }
+            let pm = match d.pm {
+                Some(pm) => pm,
+                None => {
+                    // 工作线程兜住了一次 panic：这一页不再排队，等 UI 线程现场画。
+                    if self.prefetch_fail.len() < 32 {
+                        self.prefetch_fail.push(d.key);
+                    }
+                    continue;
+                }
+            };
+            let img = egui::ColorImage::from_rgba_premultiplied(
+                [pm.width() as usize, pm.height() as usize],
+                pm.data(),
+            );
+            let name = format!(
+                "page_{}",
+                FLIP_TEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            let tex = ctx.load_texture(name, img, egui::TextureOptions::LINEAR);
+            self.put_cache(d.key, tex);
+            got = true;
+        }
+        got
+    }
+
     /// 空闲帧预渲染邻页：翻页起手 / 落位直接复用缓存纹理，动画不再掉帧。
     /// 拖动翻页期间也继续补页：手指在屏上时下一帧就可能要翻，停手才补就晚了。
-    /// 每帧按预算渲染（空闲 2 张、手势中 1 张），剩下的留给下一帧，避免卡住一整拍。
+    /// 页面本身交给预载线程画，UI 线程每帧只下发任务 + 回收一两张成品纹理。
+    #[allow(unused_assignments)]
     pub(crate) fn prefetch_pages(&mut self) {
+        let tp0 = std::time::Instant::now();
+        let mut t_pages = std::time::Duration::ZERO;
+        let mut t_chapter = std::time::Duration::ZERO;
+        let mut t_imgs = std::time::Duration::ZERO;
         if self.show_settings || self.show_search || self.exit_anim.is_some() {
             return;
         }
@@ -5064,45 +5354,48 @@ impl App {
                 self.ctx.request_repaint();
             }
         }
-        // 手指正压在屏上拖动：这一帧只服务动画，不抢着渲染。
-        // 邻页早在空闲帧预载好了，拖动中再补页反而会把帧时间顶上去。
-        let dragging = self.flip.as_ref().is_some_and(|f| f.release.is_none());
-        if dragging {
-            return;
+        // 后台还在解图：空闲时已经不再满帧重画，也就没人来收这些图。
+        // 用 50ms 的低频续帧守着，图一落地（代数变化）下一帧就把邻页补画好，
+        // 翻过去时才不用现场等图；图全收齐、也没人等着，就彻底停下来。
+        if busy {
+            self.ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-        // 空闲时把当前章前后几页的插图一次排进解码队列（缓存键去重，重复调用近乎零成本），
-        // 让解码线程保持有活干，连续彩页翻页才不会临时等图。
+        // 预载线程画好的页先落盘成纹理（每帧最多两张，上传本身也要占点时间）。
+        if self.collect_prefetched(&ctx) {
+            self.ctx.request_repaint();
+        }
+        // 手指正压在屏上拖动 / 翻页动画正在播：这些帧也照常下发预载任务。
+        // 下发只是「拷一页行数据 + 入队」，UI 线程几乎不花时间，整页绘制在后台做；
+        // 停手才补任务的话，快速连翻时下一页永远等不到成品，翻到的时候只能现场
+        // 同步画一遍——点按翻页慢、彩图页要「加载一下」正是这么来的。
+        // 只有「邻章预载 / 邻章排版」这类要现场解析正文的重活才在拖动中让路。
+        let dragging = self.flip.as_ref().is_some_and(|f| f.release.is_none())
+            || self.v_drag.is_some();
+        // 当前章前后几页的插图一次排进解码队列（缓存键去重，重复调用近乎零成本）。
+        // 这一步在 UI 线程上只做「找图源 + 入队」，读 zip 与解码都在后台线程，
+        // 因此动画期间也照排：连续彩页翻页时才不会临时等图。
         if self.prewarm_local_images(ppp) {
             self.ctx.request_repaint();
         }
-        // 翻页 / 回弹动画进行中的帧只服务动画：整页渲染约 10ms，
-        // 插进动画帧就会掉帧（滑动翻页时点按翻页「一卡一卡」正是这个原因）。
-        // 邻页在空闲帧已经预载成纹理，动画期间不补页也不会缺。
-        let animating = self.flip.is_some()
-            || self.anim.is_some()
-            || self.v_drag.is_some()
-            || self.v_anim.is_some();
-        if animating {
-            return;
-        }
         let now = self.ctx.input(|i| i.time);
-        let budget = 2;
-        // 空闲帧按「下一页优先」的顺序补页：点按翻页几乎总是往后翻，
-        // 先把 +1/+2/+3 备好，再回头补上一页，来回翻也不会临时重绘。
-        let deltas: [i32; 6] = [1, 2, 3, -1, -2, -3];
-        let mut rendered = 0;
-        for delta in deltas {
-            if rendered >= budget {
-                break;
-            }
-            let slot = match delta {
-                1 => 0,
-                -1 => 1,
-                2 => 2,
-                -2 => 3,
-                3 => 4,
-                _ => 5,
-            };
+        // 邻页任务按「翻页方向优先」排优先级：往回翻时 -1 页就是下一张要显示的，
+        // 它必须排在最前；不按方向排序的话，快速回翻会一直等着「前方」那几页
+        // 画完，真正要露出的彩页反而排在后面——翻到 11 页往回滚还看到加载动作，
+        // 就是这么来的。
+        // 窗口开到 ±5 页：工作线程画一页彩页要 100ms 上下，快速连翻五下就到头了，
+        // 只排前后三页的话第五下开始就得现场画。
+        let mut deltas: Vec<i32> = Vec::with_capacity(10);
+        let (ahead, back) = if self.nav_dir >= 0 { (1, -1) } else { (-1, 1) };
+        for d in 1..=5 {
+            deltas.push(ahead * d);
+        }
+        for d in 1..=5 {
+            deltas.push(back * d);
+        }
+        let mut submitted = 0;
+        for (rank, delta) in deltas.into_iter().enumerate() {
+            // 优先级 = 在「下一张要显示」的顺序里的名次：1 最近，10 最远。
+            let prio = (rank as u8) + 1;
             let (top, range, key, hl) = {
                 let r = match self.reader.as_ref() {
                     Some(r) => r,
@@ -5123,48 +5416,112 @@ impl App {
                 let key = page_key(r, top, None, theme_key, &hl, ppp);
                 (top, range, key, hl)
             };
-            // 同一页可能已经躺在别的槽里（翻页后槽位会错位），不必再画一遍。
+            // 同一页已经在缓存里，不必再画一遍。
             if self.cached_page(key).is_some() {
                 continue;
             }
-            // 这一页的插图还在后台解码：先跳过，等图落地再画，别每帧重排一次正文。
-            if self.prefetch_wait.contains(&key) {
+            // 已经在后台队列里：不重复下发，等成品回来。
+            if self
+                .prefetcher
+                .as_ref()
+                .is_some_and(|p| p.queued.contains(&key))
+            {
                 continue;
             }
-            let name = format!(
-                "page_{}",
-                FLIP_TEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            );
-            match self.render_page_tex(&ctx, top, range, w_px, h_px, ppp, &hl, name, true) {
-                Some(tex) => {
-                    self.page_cache[slot] = Some((key, tex));
-                    rendered += 1;
+            // 这一页在后台画崩过：不再排队，交给 UI 线程现场绘制兜底。
+            if self.prefetch_fail.contains(&key) {
+                continue;
+            }
+            let (lines, pad_x, path, base) = {
+                let r = match self.reader.as_ref() {
+                    Some(r) => r,
+                    None => return,
+                };
+                let (a, b) = match range {
+                    Some(v) => v,
+                    None => r.layout.visible_range(top, top + r.h),
+                };
+                let lines = crate::render::prefetch::slice_lines(&r.layout.lines, a, b);
+                let base = crate::epub::container::dir_of(
+                    r.book
+                        .chapters
+                        .get(r.chapter)
+                        .map(|c| c.name.as_str())
+                        .unwrap_or(""),
+                );
+                (lines, r.layout.pad_x, r.book.path.clone(), base)
+            };
+            let view = match self.prefetch_view.as_ref() {
+                Some((c, v)) if *c == self.reader.as_ref().map(|r| r.chapter).unwrap_or(0) => {
+                    v.clone()
                 }
-                None => {
-                    if self.prefetch_wait.len() < 64 {
-                        self.prefetch_wait.push(key);
-                    }
+                _ => {
+                    let ch = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
+                    let v = match self.reader.as_ref() {
+                        Some(r) => std::sync::Arc::new(r.view.clone()),
+                        None => return,
+                    };
+                    self.prefetch_view = Some((ch, v.clone()));
+                    v
                 }
+            };
+            let job = crate::render::prefetch::PageJob {
+                key,
+                path,
+                base,
+                chapter: self.reader.as_ref().map(|r| r.chapter).unwrap_or(0),
+                page: (self.reader.as_ref().map(|r| r.page as i32).unwrap_or(0) + delta) as usize,
+                theme: self.settings.theme(),
+                width: w_px.max(1.0) as u32,
+                height: h_px.max(1.0) as u32,
+                scroll: top,
+                scale: ppp,
+                size: self.settings.size,
+                spacing: self.settings.spacing,
+                view,
+                lines,
+                pad_x,
+                highlights: hl,
+            };
+            let ok = match &mut self.prefetcher {
+                Some(p) => p.submit(job, prio),
+                None => false,
+            };
+            if ok {
+                self.push_slot(key);
+                submitted += 1;
             }
         }
-        if rendered > 0 {
-            // 本帧已经画了整页，剩下的留到下一帧，保持每帧只做有限的重活。
+        t_pages = tp0.elapsed();
+        if submitted > 0 {
             self.prefetch_last = now;
+            if std::env::var_os("SUMIRE_TRACE").is_some() {
+                eprintln!(
+                    "prefetch: pages={:.1}ms（下发 {} 页）",
+                    t_pages.as_secs_f64() * 1000.0,
+                    submitted
+                );
+            }
             self.ctx.request_repaint();
-            return;
         }
-        // 临近章末 / 章首时，空闲帧把相邻章也预载好（读正文 + 探图 + 排版），
+        // 临近章末 / 章首时把相邻章也预载好（读正文 + 探图 + 排版），
         // 真正跨章翻页时 `load_chapter` 直接接管版面，不再同步解析排版。
+        // 触发窗口放宽到 4 页：快速连翻时留给「解析 + 排版」的时间只有几帧，
+        // 等剩 2 页才开始，跨章那一下还是得现场排版。
         // 有选区 / 笔记编辑时画布键与缓存键对不上，先不做邻章纹理预渲染。
         let (near_end, near_start, sel_busy) = match &self.reader {
             Some(r) => (
-                r.page + 2 >= r.page_count(),
-                r.page <= 1,
+                r.page + 4 >= r.page_count(),
+                r.page <= 3,
                 r.press.is_some() || r.sel.is_some(),
             ),
             None => return,
         };
         if sel_busy || self.note_edit.is_some() {
+            return;
+        }
+        // 手指还压在屏上拖动：跟手动画优先，重活让路（松手后的帧马上会补上）。
+        if dragging {
             return;
         }
         let mut loaded = false;
@@ -5182,13 +5539,30 @@ impl App {
         if near_start {
             loaded |= self.prefetch_chapter_tex(&ctx, -1, w_px, h_px, ppp);
         }
+        t_chapter = tp0.elapsed();
         // 邻章首 / 末几页的插图也提前解码：彩页往往整章都是大图，
         // 跨章翻过去时再逐页解码就会一卡一卡。
+        // 往回翻的彩页常常就在本章开头，窗口提前到第 7 页：等翻到第 1 页才排，
+        // 前几页早已翻过去了，解码根本赶不上。
+        let warm_prev = near_start || self.reader.as_ref().is_some_and(|r| r.page <= 6);
         if near_end {
             loaded |= self.prewarm_chapter_images(1, ppp);
         }
-        if near_start {
+        if warm_prev {
             loaded |= self.prewarm_chapter_images(-1, ppp);
+        }
+        t_imgs = tp0.elapsed();
+        if std::env::var_os("SUMIRE_TRACE").is_some() {
+            let total = tp0.elapsed();
+            if total.as_millis() >= 15 {
+                eprintln!(
+                    "prefetch: pages={:.1} chapter={:.1} imgs={:.1} total={:.1}ms",
+                    t_pages.as_secs_f64() * 1000.0,
+                    (t_chapter - t_pages).as_secs_f64() * 1000.0,
+                    (t_imgs - t_chapter).as_secs_f64() * 1000.0,
+                    total.as_secs_f64() * 1000.0
+                );
+            }
         }
         if loaded {
             self.ctx.request_repaint();
@@ -5782,6 +6156,11 @@ impl App {
             if let (Some(f), Some(r)) = (fonts, self.renderer.as_mut()) {
                 r.set_fonts(f);
             }
+            self.prefetcher = self.renderer.as_ref().map(|r| {
+                crate::render::prefetch::PagePrefetcher::new(r.fonts.clone(), r.store.clone())
+            });
+            self.prefetch_slots.clear();
+            self.prefetch_view = None;
             // 界面文字同样换成设置里选的字体，保证 UI 与正文观感一致。
             let pref = if self.settings.font.is_empty() {
                 None
@@ -5988,6 +6367,13 @@ impl App {
     }
 
     fn note_window(&mut self, ctx: &egui::Context) {
+        // 本帧若没画出浮窗，矩形就作废（下一帧按新的位置重新记）。
+        self.note_rect = None;
+        // 拖选区手柄期间把浮窗整个藏起来：手指要够到页底的手柄，浮窗贴在那儿
+        // 既挡视线又抢指针；松手后按新选区的位置重新浮出（内容不丢，也不提交）。
+        if self.sel_handle.is_some() {
+            return;
+        }
         let (a, b, mut text, mut color, mut style) = match &self.note_edit {
             Some(n) => (n.a, n.b, n.text.clone(), n.color, n.style),
             None => return,
@@ -6012,19 +6398,24 @@ impl App {
             // 浮窗尺寸估计：宽 268，高按「标题 + 四行输入 + 颜色/样式 + 按钮」算。
             const POP_W: f32 = 276.0;
             const POP_H: f32 = 214.0;
-            // 优先贴选区下方；下方放不下（选区在页底）就翻到选区上方，
-            // 免得浮窗盖住选区本身。
+            // 选区在上半页就贴到选区下方，在下半页就翻到选区上方：
+            // 永远浮在「离选区近、又有空地」的那一侧，不盖住选区与手柄。
             let (sel_top, sel_bottom) = match self.sel_screen_rect() {
                 Some(s) => (s.top(), s.bottom()),
                 None => (pos.y, pos.y),
             };
-            let mut y = sel_bottom + 18.0;
+            let upper = sel_top < base.center().y;
+            let mut y = if upper {
+                sel_bottom + 18.0
+            } else {
+                sel_top - 18.0 - POP_H
+            };
+            // 选的那一侧放不下就翻到另一侧（页底 / 页顶的选区仍然能完整看到浮窗）。
             if y + POP_H > base.bottom() - 8.0 {
                 y = sel_top - 18.0 - POP_H;
             }
-            // 拖手柄时放大镜悬在手指上方约 160 点，浮窗再让过它。
-            if self.sel_handle.is_some() {
-                y = y.min(sel_top - 166.0 - POP_H);
+            if y < base.top() + 8.0 {
+                y = sel_bottom + 18.0;
             }
             pos.x = pos.x.clamp(base.left() + 8.0, (base.right() - POP_W).max(base.left() + 8.0));
             pos.y = y.clamp(base.top() + 8.0, (base.bottom() - POP_H).max(base.top() + 8.0));
@@ -6114,6 +6505,9 @@ impl App {
                 });
             });
         let key = self.cur_key.clone();
+        // 记下浮窗实际占的矩形：手柄命中范围是 26 点，会和浮窗边缘重叠，
+        // 按在浮窗上时不能再当成「抓手柄」。
+        self.note_rect = Some(resp.response.rect);
         if copy {
             if let Some(r) = &self.reader {
                 let txt = crate::reader::selection::selection_text(&r.view, (a, b));

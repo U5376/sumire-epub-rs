@@ -14,7 +14,7 @@ pub const PAD_X: f32 = 15.0;
 pub const PAD_Y: f32 = 14.0;
 /// 页眉/页脚文字带高度（悬浮文字不压正文，额外计入上下内边距）。
 pub const HEAD_H: f32 = 14.0;
-pub const RUBY_GAP: f32 = 1.0;
+pub const RUBY_GAP: f32 = 2.0;
 pub const RULE_H: f32 = 10.0;
 pub const TAP_SECS: f64 = 0.35;
 /// 长按容差：按住期间的轻微抖动不算拖动，避免鼠标/手指微动导致长按被取消。
@@ -507,19 +507,25 @@ impl Reader {
 
     /// 读图片文件头补全原始宽高（不整图解码），供断行时按真实长宽比占位。
     fn probe_srcs(&mut self, chapter: usize, srcs: Vec<String>) {
+        // 只要宽高就够：先读文件头（PNG/GIF/WebP/BMP 的头就在开头，JPEG 的 SOF
+        // 也在这几十 KB 内）。整条读出来在大图上要解压几十 MB，跨章预载会顶出慢帧；
+        // 头里取不到宽高（极少见的畸形文件）再退回整条读取。
+        const HEAD: u64 = 64 * 1024;
+        fn dims_of(bytes: Vec<u8>) -> Option<(u32, u32)> {
+            let rd = image::ImageReader::new(std::io::Cursor::new(bytes))
+                .with_guessed_format()
+                .ok()?;
+            rd.into_dimensions().ok()
+        }
         for src in srcs {
             if self.img_dims.contains_key(&src) {
                 continue;
             }
             let dims = self
                 .book
-                .read_relative(chapter, &src)
-                .and_then(|bytes| {
-                    let rd = image::ImageReader::new(std::io::Cursor::new(bytes))
-                        .with_guessed_format()
-                        .ok()?;
-                    rd.into_dimensions().ok()
-                })
+                .read_prefix_relative(chapter, &src, HEAD)
+                .and_then(dims_of)
+                .or_else(|| self.book.read_relative(chapter, &src).and_then(dims_of))
                 .map(|(w, h)| (w as f32, h as f32));
             if let Some(d) = dims {
                 self.img_dims.insert(src, d);

@@ -1,18 +1,22 @@
 //! 页面合成：把 `Layout` 画进 `tiny_skia::Pixmap`（SPEC §7.1 的合成顺序）。
 
 pub mod glyph;
+pub mod prefetch;
 pub mod theme;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use tiny_skia::{
     Color, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
 };
 
-use crate::layout::{BoxKind, CellKind, Layout, StyleMetrics, StyleMap};
+use crate::epub::container::Archive;
+use crate::layout::{BoxKind, CellKind, Geom, StyleMetrics, StyleMap};
 use crate::text::{is_zero_w, ReaderView};
 
 pub const H_SCALES: [f32; 6] = [1.45, 1.30, 1.18, 1.10, 1.04, 1.0];
@@ -40,46 +44,326 @@ pub fn py_round(v: f32) -> f32 {
 /// 预算给足一些，往前翻时才不会把刚看过的图淘汰掉又去重解码。
 const IMG_BUDGET: usize = 192 << 20;
 
+/// 共享的插图缓存：UI 线程与预载工作线程用同一份「解码 + 缩放」结果。
+///
+/// 之前两边各存一份：同一张大图会被解码两次，白烧一整个核心的解码时间；
+/// 更要命的是预载线程解好的图 UI 线程用不上——预载只要慢一帧，UI 现场画
+/// 那一页仍要从头解码几百毫秒，「翻到彩图要加载一下」就是这么来的。
+/// 共享之后谁先解好谁写进来，另一边立刻命中，UI 的同步兜底路径只剩合成。
+pub struct ImgStore {
+    inner: Mutex<ImgStoreInner>,
+    /// 一张图落地（或确认无图）时唤醒等它的线程。
+    done: Condvar,
+}
+
+struct ImgStoreInner {
+    images: HashMap<String, Option<Arc<Pixmap>>>,
+    /// 插图是否整张不透明：不透明时 1:1 绘制可以直接整行拷贝，不走逐像素合成。
+    flags: HashMap<String, bool>,
+    /// 按显存预算先进先出淘汰：整表清空会让已看过的页全部重解码。
+    order: Vec<String>,
+    bytes: usize,
+    /// 正在后台解码的键。UI 与预载线程据此避免同一张大图被两边各解一遍：
+    /// 预载线程要的图已经在解，就等它落地，而不是自己再烧一遍 CPU。
+    pending: HashSet<String>,
+    /// 已经从队列里取走、正在解码的键。只有这些值得等：还在排队的任务
+    /// 可能排在别的图后面，等它不如自己当场解，之后那条任务会被去重取消。
+    running: HashSet<String>,
+}
+
+impl Default for ImgStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImgStore {
+    pub fn new() -> Self {
+        ImgStore {
+            inner: Mutex::new(ImgStoreInner {
+                images: HashMap::new(),
+                flags: HashMap::new(),
+                order: Vec::new(),
+                bytes: 0,
+                pending: HashSet::new(),
+                running: HashSet::new(),
+            }),
+            done: Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, ImgStoreInner> {
+        match self.inner.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        }
+    }
+
+    /// 命中返回 (图, 是否不透明)；命中的图挪到淘汰队尾，刚看过的图不会被挤掉。
+    pub fn get(&self, key: &str) -> Option<(Option<Arc<Pixmap>>, bool)> {
+        let mut g = self.lock();
+        let v = g.images.get(key)?.clone();
+        let opaque = g.flags.get(key).copied().unwrap_or(false);
+        if let Some(pos) = g.order.iter().position(|k| k == key) {
+            let k = g.order.remove(pos);
+            g.order.push(k);
+        }
+        Some((v, opaque))
+    }
+
+    /// 这一张是否已经解过（有图或无图都算）：预解码据此跳过重复任务。
+    pub fn contains(&self, key: &str) -> bool {
+        self.lock().images.contains_key(key)
+    }
+
+    /// 这一张是否正在被后台线程解码（已经离开队列，马上就会有结果）。
+    fn is_running(&self, key: &str) -> bool {
+        self.lock().running.contains(key)
+    }
+
+    /// 后台线程取走任务时登记：让预载线程知道「这张正在解，值得等一下」。
+    fn mark_running(&self, key: &str) {
+        self.lock().running.insert(key.to_string());
+    }
+
+    /// 认领一张图的解码：返回 false 表示已经有线程在解了。
+    fn mark_pending(&self, key: &str) -> bool {
+        self.lock().pending.insert(key.to_string())
+    }
+
+    /// 任务没能排进队列：撤销认领，等它的线程改为自己解。
+    fn unmark_pending(&self, key: &str) {
+        let mut g = self.lock();
+        g.pending.remove(key);
+        drop(g);
+        self.done.notify_all();
+    }
+
+    /// 等一张正在后台解码的图落地（最多 `dur`），返回时图已就绪或确认无图。
+    /// 超时返回 None：调用方改为自己解码，绝不让预载线程无限期挂住。
+    fn wait(&self, key: &str, dur: Duration) -> Option<(Option<Arc<Pixmap>>, bool)> {
+        let deadline = Instant::now() + dur;
+        let mut g = self.lock();
+        loop {
+            if let Some(v) = g.images.get(key) {
+                let opaque = g.flags.get(key).copied().unwrap_or(false);
+                return Some((v.clone(), opaque));
+            }
+            if !g.pending.contains(key) && !g.running.contains(key) {
+                return None;
+            }
+            let left = deadline.checked_duration_since(Instant::now())?;
+            let (ng, res) = match self.done.wait_timeout(g, left) {
+                Ok(v) => v,
+                Err(e) => e.into_inner(),
+            };
+            g = ng;
+            if res.timed_out() {
+                return None;
+            }
+        }
+    }
+
+    /// 写入一张；`None` 表示确定无图（缺文件 / 坏条目），不再重试。
+    /// 已经有解码好的版本时，后来的（尤其是「无图」）一律不覆盖。
+    fn put(&self, key: String, pix: Option<Arc<Pixmap>>, opaque: bool) {
+        let mut g = self.lock();
+        g.pending.remove(&key);
+        g.running.remove(&key);
+        if let Some(Some(_)) = g.images.get(&key) {
+            drop(g);
+            self.done.notify_all();
+            return;
+        }
+        let fresh = !g.images.contains_key(&key);
+        if let Some(pm) = pix.as_ref() {
+            g.bytes += pm.width() as usize * pm.height() as usize * 4;
+        }
+        if fresh {
+            g.order.push(key.clone());
+        }
+        g.flags.insert(key.clone(), opaque);
+        g.images.insert(key, pix);
+        while g.bytes > IMG_BUDGET && g.order.len() > 1 {
+            let old = g.order.remove(0);
+            if let Some(Some(pm)) = g.images.remove(&old) {
+                g.bytes = g
+                    .bytes
+                    .saturating_sub(pm.width() as usize * pm.height() as usize * 4);
+            }
+            g.flags.remove(&old);
+        }
+        drop(g);
+        // 图已落地：叫醒正在等它的预载线程，让它们接着排版而不是自己再解一遍。
+        self.done.notify_all();
+    }
+}
+
 pub struct Renderer {
     pub fonts: Arc<glyph::Fonts>,
     pub style_px: HashMap<String, f32>,
     glyphs: HashMap<(u32, char, bool), Option<Rc<Path>>>,
-    images: HashMap<String, Option<Rc<Pixmap>>>,
-    /// 插图缓存按显存预算先进先出淘汰：整表清空会让已看过的页全部重解码，
-    /// 翻回去时又掉几百毫秒。
-    img_order: Vec<String>,
-    img_bytes: usize,
-    /// 插图是否整张不透明：不透明时 1:1 绘制可以直接整行拷贝，不走逐像素合成。
-    img_flags: HashMap<String, bool>,
+    /// 解码 + 缩放后的插图：与预载工作线程共享同一份（见 `ImgStore`）。
+    pub store: Arc<ImgStore>,
     /// 预载时插图解码交给后台线程：整页插图解码 + 缩放要 200ms 以上，
     /// 卡在 UI 线程上翻页必掉帧。`true` 时缺图先跳过，由后台线程补上。
     pub async_imgs: bool,
     /// 本轮渲染是否有插图被推到后台（预载的成品先别缓存，图齐了再画一次）。
     img_missed: bool,
-    img_tx: Option<Sender<ImgJob>>,
-    img_ready: Arc<Mutex<Vec<(String, Option<(Pixmap, bool)>)>>>,
+    img_q: Option<Arc<ImgQueue>>,
+    img_ready: Arc<Mutex<Vec<ImgOut>>>,
     img_pending: Vec<String>,
     /// 后台插图交付代数：每收到一批新图 +1。缺图页据此判断「图是不是已经到位」，
     /// 不依赖谁先调用 `poll_images`（渲染路径自己也会顺手收图）。
     img_gen: u64,
     /// 已铺满整页的底图（按画布尺寸缓存，独立于正文插图缓存：
     /// 插图一多就把 images 清空的话，底图会每页重算一遍，翻页直接卡住）。
-    bg_cache: HashMap<String, Option<Rc<Pixmap>>>,
+    bg_cache: HashMap<String, Option<Arc<Pixmap>>>,
     /// 已铺满整页的底图是否完全不透明：不透明时直接整块拷贝，省掉一次全页重采样。
     bg_flags: HashMap<String, bool>,
 }
 
 /// 后台解码任务：字节在 UI 线程读出（zip 解压很快），解码与缩放留在工作线程。
+/// 预热任务则连字节都不在 UI 线程读：大图整条解压要几十毫秒，空闲帧会被顶成慢帧。
 struct ImgJob {
     key: String,
-    bytes: Vec<u8>,
+    src: ImgSource,
     ink: Option<([u8; 3], [u8; 3])>,
     tw: u32,
     th: u32,
+    /// 越小越先解码：离当前页越近、且是要翻过去的方向，值越小。
+    /// 快速连翻时靠这一项把「马上要显示的图」顶到最前面，
+    /// 而不是让先入队的一堆远页把队列堵死。
+    prio: u8,
+}
+
+/// 后台解码队列：按优先级取任务，多条线程共享一个队列。
+/// 用优先级而不是先进先出，是因为「先入队」不等于「先要看到」：
+/// 从第 11 页往前滚时，先排进队的是第 10、12 页，真正要看的第 3 页彩图
+/// 排在后面，等滚到那儿只能现场解码——这就是「翻到彩图还在加载」的根因。
+struct ImgQueue {
+    q: Mutex<Vec<(u8, u64, ImgJob)>>,
+    cv: Condvar,
+    closed: AtomicBool,
+    seq: AtomicU64,
+    /// 解码成品 / 取消通知统一回到这里，由 UI 线程的 `poll_images` 消费。
+    ready: Arc<Mutex<Vec<ImgOut>>>,
+}
+
+/// 后台解码结果。图本身由解码线程直接写进共享缓存（见 `spawn_img_worker`），
+/// 这里只留一条「这一张有结果了」的通知：UI 据此重画缺图的页，并把等待标记摘掉。
+pub enum ImgOut {
+    Done(String),
+    /// 任务被挤出了队列（从没开始解码）：只需把它从「等待中」名单摘掉。
+    Cancel(String),
+}
+
+/// 队列上限：超过就挤掉优先级最差的一件。
+/// 快速连翻时队列里塞的多是已经翻过去的页，挤掉它们才不会堵住新页。
+const IMG_QUEUE_MAX: usize = 32;
+
+impl ImgQueue {
+    fn new(ready: Arc<Mutex<Vec<ImgOut>>>) -> Self {
+        ImgQueue {
+            q: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+            closed: AtomicBool::new(false),
+            seq: AtomicU64::new(0),
+            ready,
+        }
+    }
+
+    /// 入队；同一 `key` 已在队里时只提升优先级，不重复解码。
+    fn push(&self, job: ImgJob) -> bool {
+        let mut q = match self.q.lock() {
+            Ok(q) => q,
+            Err(e) => e.into_inner(),
+        };
+        if let Some((p, _, _)) = q.iter_mut().find(|(_, _, j)| j.key == job.key) {
+            if job.prio < *p {
+                *p = job.prio;
+            }
+            return true;
+        }
+        if q.len() >= IMG_QUEUE_MAX {
+            // 队列里全是更紧急的任务：这一张先不入队，由预载下一帧再试。
+            let worst = q.iter().map(|(p, _, _)| *p).max().unwrap_or(0);
+            if job.prio >= worst {
+                return false;
+            }
+            let at = q
+                .iter()
+                .enumerate()
+                .max_by_key(|(_, (p, s, _))| (*p, std::cmp::Reverse(*s)))
+                .map(|(i, _)| i)
+                .unwrap_or(0);
+            let (_, _, old) = q.remove(at);
+            // 被挤掉的那张要通知 UI 从「等待中」名单里摘掉，
+            // 否则它的键会永远挂在 img_pending 上，`img_busy()` 一直为真。
+            match self.ready.lock() {
+                Ok(mut r) => r.push(ImgOut::Cancel(old.key)),
+                Err(e) => e.into_inner().push(ImgOut::Cancel(old.key)),
+            }
+        }
+        let s = self.seq.fetch_add(1, Ordering::Relaxed);
+        q.push((job.prio, s, job));
+        drop(q);
+        self.cv.notify_one();
+        true
+    }
+
+    fn pop(&self) -> Option<ImgJob> {
+        let mut q = match self.q.lock() {
+            Ok(q) => q,
+            Err(e) => e.into_inner(),
+        };
+        loop {
+            if self.closed.load(Ordering::Acquire) {
+                return None;
+            }
+            if !q.is_empty() {
+                let at = q
+                    .iter()
+                    .enumerate()
+                    .min_by_key(|(_, (p, s, _))| (*p, *s))
+                    .map(|(i, _)| i)
+                    .unwrap_or(0);
+                return Some(q.remove(at).2);
+            }
+            q = match self.cv.wait(q) {
+                Ok(q) => q,
+                Err(e) => e.into_inner(),
+            };
+        }
+    }
+
+    /// 关掉队列：返回还没开始解码的任务，供调用方撤销它们在共享缓存里的认领。
+    fn close(&self) -> Vec<ImgJob> {
+        let mut out = Vec::new();
+        if let Ok(mut q) = self.q.lock() {
+            self.closed.store(true, Ordering::Release);
+            out = std::mem::take(&mut *q).into_iter().map(|(_, _, j)| j).collect();
+            drop(q);
+        }
+        self.cv.notify_all();
+        out
+    }
+}
+
+enum ImgSource {
+    /// 字节已经在手上（正文渲染时顺带读出来的那份）。
+    Bytes(Vec<u8>),
+    /// 让工作线程自己去 zip 里读：每条线程各开一个归档句柄，按名随机读。
+    Zip {
+        path: PathBuf,
+        names: (String, String),
+    },
 }
 
 pub struct Frame<'a> {
-    pub layout: &'a Layout,
+    /// 版面几何：UI 线程给整章 `Layout`，预载工作线程给一页行快照 `PageGeom`，
+    /// 绘制代码只通过 `Geom` 查询，两条路径走同一份实现。
+    pub layout: &'a dyn Geom,
     pub view: &'a ReaderView,
     pub theme: theme::Theme,
     pub width: u32,
@@ -171,8 +455,11 @@ fn blit_pixmap(dst: &mut Pixmap, src: &Pixmap, opaque: bool, dx: i32, dy: i32) {
 /// 可见行区间（闭区间）对应的显示偏移区间 `[起, 止)`。
 /// 划线 / 选区 / 装饰按它裁剪，才不会把邻页那一行的线画进页底留白带。
 fn visible_offsets(fr: &Frame, a: usize, b: usize) -> Option<(usize, usize)> {
-    let la = fr.layout.lines.get(a)?;
-    let lb = fr.layout.lines.get(b.min(fr.layout.lines.len().saturating_sub(1)))?;
+    let la = fr.layout.lines().get(a)?;
+    let lb = fr
+        .layout
+        .lines()
+        .get(b.min(fr.layout.lines().len().saturating_sub(1)))?;
     Some((la.start, lb.end.max(la.start)))
 }
 
@@ -198,7 +485,7 @@ fn pixmap_transform(sx: f32, sy: f32, x: f32, y: f32) -> (Transform, PixmapPaint
 /// 因此看起来是一条连续的线，而不是另贴上去的方块。
 /// 绘制端与命中测试共用同一套几何，避免点不中。
 pub fn note_badge_rect(
-    layout: &Layout,
+    layout: &dyn Geom,
     max_right: f32,
     a: usize,
     b: usize,
@@ -238,17 +525,26 @@ fn wave_path(x0: f32, x1: f32, y: f32, amp: f32) -> Option<Path> {
 
 impl Renderer {
     pub fn new(fonts: glyph::Fonts) -> Self {
+        Renderer::with_fonts(Arc::new(fonts))
+    }
+
+    /// 用已共享的字体库构造：预载工作线程与 UI 线程各自持有一个 `Renderer`，
+    /// 字体库（只读 + 回退缓存加锁）用同一个 `Arc` 共享，省掉一份重复加载。
+    pub fn with_fonts(fonts: Arc<glyph::Fonts>) -> Self {
+        Renderer::with_store(fonts, Arc::new(ImgStore::new()))
+    }
+
+    /// 用已共享的字体库与插图缓存构造：预载线程与 UI 线程共用一份插图缓存，
+    /// 同一张大图只解码一次，谁先解好另一边立刻命中。
+    pub fn with_store(fonts: Arc<glyph::Fonts>, store: Arc<ImgStore>) -> Self {
         Renderer {
-            fonts: Arc::new(fonts),
+            fonts,
             style_px: HashMap::new(),
             glyphs: HashMap::new(),
-            images: HashMap::new(),
-            img_order: Vec::new(),
-            img_bytes: 0,
-            img_flags: HashMap::new(),
+            store,
             async_imgs: false,
             img_missed: false,
-            img_tx: None,
+            img_q: None,
             img_ready: Arc::new(Mutex::new(Vec::new())),
             img_pending: Vec::new(),
             img_gen: 0,
@@ -259,36 +555,51 @@ impl Renderer {
 
     /// 预解码一批插图：只把后台队列填上（不产出纹理），供跨章翻页前把
     /// 邻章边界页的插图提前解好，翻过去时不会一页一停地等图。
-    /// `srcs` 为 (图源, 目标宽, 目标高)，缓存键与 `image()` 同口径。
+    /// `srcs` 为 (图源, 目标宽, 目标高, 优先级)，缓存键与 `image()` 同口径。
+    /// 优先级跟着「离当前页的远近」走：工作线程按优先级取任务，远页不会堵住近页。
+    /// `max_jobs` 限制本次最多排多少张，避免一帧里把几十张图从 zip 里读出来。
     pub fn prewarm_images(
         &mut self,
-        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        zip: (&std::path::Path, &dyn Fn(&str) -> (String, String)),
         ink: Option<([u8; 3], [u8; 3])>,
-        srcs: &[(String, u32, u32)],
+        srcs: &[(String, u32, u32, u8)],
+        max_jobs: usize,
     ) -> bool {
         let mut queued = false;
-        for (src, tw, th) in srcs {
+        let mut jobs = 0usize;
+        for (src, tw, th, prio) in srcs {
+            if jobs >= max_jobs {
+                break;
+            }
             let (tw, th) = ((*tw).max(1), (*th).max(1));
             let key = image_key(src, tw, th, ink);
-            if self.images.contains_key(&key) || self.img_pending.iter().any(|k| k == &key) {
+            // 共享缓存里可能已经被预载线程解好了：别再排一次重复的解码任务。
+            // 认领失败说明后台已经在解这张，同样跳过。
+            if self.store.contains(&key) || !self.store.mark_pending(&key) {
                 continue;
             }
-            let bytes = match load(src) {
-                Some(b) => b,
-                None => continue,
-            };
             let ready = self.img_ready.clone();
-            let tx = self.img_tx.get_or_insert_with(|| spawn_img_worker(ready));
+            let store = self.store.clone();
+            let q = self
+                .img_q
+                .get_or_insert_with(|| spawn_img_worker(ready, store));
             let job = ImgJob {
                 key: key.clone(),
-                bytes,
+                src: ImgSource::Zip {
+                    path: zip.0.to_path_buf(),
+                    names: zip.1(src),
+                },
                 ink,
                 tw,
                 th,
+                prio: *prio,
             };
-            if tx.send(job).is_ok() {
+            if q.push(job) {
                 self.img_pending.push(key);
                 queued = true;
+                jobs += 1;
+            } else {
+                self.store.unmark_pending(&key);
             }
         }
         queued
@@ -304,32 +615,18 @@ impl Renderer {
         if got {
             self.img_gen = self.img_gen.wrapping_add(1);
         }
-        for (key, p) in batch {
-            self.img_pending.retain(|k| k != &key);
-            let opaque = p.as_ref().map(|(_, o)| *o).unwrap_or(false);
-            let pix = p.map(|(pm, _)| Rc::new(pm));
-            // 同一张图可能已经被前台同步解码过（预载在飞、用户又直接翻到这一页）：
-            // 保留已有的那张，别重复记账——否则预算被虚高占用，把仍在用的插图挤出去，
-            // 之后每次翻回来都要重新解码，看起来就是「带图页来回切很卡」。
-            if let Some(Some(_)) = self.images.get(&key) {
-                self.img_flags.insert(key, opaque);
-                continue;
-            }
-            if let Some(pm) = pix.as_ref() {
-                self.img_bytes += pm.width() as usize * pm.height() as usize * 4;
-            }
-            self.img_order.push(key.clone());
-            while self.img_bytes > IMG_BUDGET && self.img_order.len() > 1 {
-                let old = self.img_order.remove(0);
-                if let Some(Some(pm)) = self.images.remove(&old) {
-                    self.img_bytes = self
-                        .img_bytes
-                        .saturating_sub(pm.width() as usize * pm.height() as usize * 4);
+        for out in batch {
+            let key = match out {
+                // 被挤出队列的任务：只摘掉等待标记，不往缓存里写「无图」。
+                ImgOut::Cancel(k) => {
+                    self.img_pending.retain(|x| x != &k);
+                    self.store.unmark_pending(&k);
+                    continue;
                 }
-                self.img_flags.remove(&old);
-            }
-            self.img_flags.insert(key.clone(), opaque);
-            self.images.insert(key, pix);
+                ImgOut::Done(k) => k,
+            };
+            // 图已经由解码线程写进共享缓存了：这里只摘掉等待标记。
+            self.img_pending.retain(|k| k != &key);
         }
         got
     }
@@ -461,25 +758,19 @@ impl Renderer {
         ink: Option<([u8; 3], [u8; 3])>,
         tw: u32,
         th: u32,
-    ) -> Option<(Rc<Pixmap>, bool)> {
+    ) -> Option<(Arc<Pixmap>, bool)> {
         let key = image_key(src, tw, th, ink);
         self.poll_images();
-        if let Some(v) = self.images.get(&key) {
-            let opaque = self.img_flags.get(&key).copied().unwrap_or(false);
-            // 命中的图挪到淘汰队尾：刚看过的插图不该被下一张新图挤掉，
-            // 否则往前翻一页就得重新解码，看起来就是「图没全加载、往前翻不顺」。
-            if let Some(pos) = self.img_order.iter().position(|k| k == &key) {
-                let k = self.img_order.remove(pos);
-                self.img_order.push(k);
-            }
-            return v.clone().map(|pm| (pm, opaque));
+        // 命中共享缓存：图可能刚被预载工作线程解好，UI 这边直接拿来合成，
+        // 不用再等一帧、更不用现场解码。
+        if let Some((v, opaque)) = self.store.get(&key) {
+            return v.map(|pm| (pm, opaque));
         }
         let bytes = match load(src) {
             Some(b) => b,
             // 读不到图（损坏条目 / 缺文件）：按无图处理，别把这一页永远挂在等待表里。
             None => {
-                self.images.insert(key.clone(), None);
-                self.img_flags.insert(key, false);
+                self.store.put(key, None, false);
                 return None;
             }
         };
@@ -488,55 +779,53 @@ impl Renderer {
         // 几毫秒，为它闪一帧空洞不划算，仍旧当场解码；但源文件本身很大时
         // （大图缩成小尺寸显示）解码仍要几十上百毫秒，一样得丢给后台。
         if self.async_imgs && (tw as u64 * th as u64 > 200_000 || bytes.len() > 256_000) {
-            let queued = if self.img_pending.iter().any(|k| k == &key) {
+            let queued = if !self.store.mark_pending(&key) {
+                // 已经有线程在解这张：等它落地就行，别再排一份重复的解码。
                 true
             } else {
                 let ready = self.img_ready.clone();
-                let tx = self.img_tx.get_or_insert_with(|| spawn_img_worker(ready));
+                let store = self.store.clone();
+                let q = self.img_q.get_or_insert_with(|| spawn_img_worker(ready, store));
                 let job = ImgJob {
                     key: key.clone(),
-                    bytes,
+                    src: ImgSource::Bytes(bytes),
                     ink,
                     tw,
                     th,
+                    // 正在画的这一页要的图：最高优先级，插队到所有预载任务之前。
+                    prio: 0,
                 };
-                if tx.send(job).is_ok() {
+                if q.push(job) {
                     self.img_pending.push(key.clone());
                     true
                 } else {
+                    self.store.unmark_pending(&key);
                     false
                 }
             };
             // 后台线程已经死了（发不出任务）：按无图处理，别让这一页永远等不到图。
             if !queued {
-                self.images.insert(key.clone(), None);
-                self.img_flags.insert(key, false);
+                self.store.put(key, None, false);
                 return None;
             }
             self.img_missed = true;
             return None;
         }
+        // 同步兜底（预载线程）：这张图后台正在解就等它落地，不重复烧一遍解码时间。
+        // 只等「已经在解」的：还在排队的任务可能排在别的图后面，等它不如当场解，
+        // 之后那条任务取到时会被去重取消，一次解码都不会白做。
+        if self.store.is_running(&key) {
+            if let Some((v, opaque)) = self.store.wait(&key, Duration::from_millis(2000)) {
+                return v.map(|pm| (pm, opaque));
+            }
+        }
         let (p, opaque) = match decode_pixmap_op(&bytes, ink) {
             Some((p, o)) => (resize_pixmap(&p, tw, th), o),
             None => (None, false),
         };
-        let p = p.map(Rc::new);
-        if let Some(pm) = p.as_ref() {
-            self.img_bytes += pm.width() as usize * pm.height() as usize * 4;
-        }
-        self.img_order.push(key.clone());
+        let p = p.map(Arc::new);
         // 预算见 IMG_BUDGET：一本书的插图远超这个量，按插入顺序淘汰最旧的，不做整表清空。
-        while self.img_bytes > IMG_BUDGET && self.img_order.len() > 1 {
-            let old = self.img_order.remove(0);
-            if let Some(Some(pm)) = self.images.remove(&old) {
-                self.img_bytes = self
-                    .img_bytes
-                    .saturating_sub(pm.width() as usize * pm.height() as usize * 4);
-            }
-            self.img_flags.remove(&old);
-        }
-        self.img_flags.insert(key.clone(), opaque);
-        self.images.insert(key, p.clone());
+        self.store.put(key, p.clone(), opaque);
         p.map(|pm| (pm, opaque))
     }
 
@@ -555,7 +844,7 @@ impl Renderer {
 
     /// 主题底图铺成整页大小：小纹理平铺（原版背景图都是无缝贴图），
     /// 整页图按画布尺寸重采样。结果按 (图源, 画布尺寸) 缓存，翻页重绘不重复解码。
-    fn background(&mut self, bg: theme::BgImg, pw: u32, ph: u32) -> Option<(Rc<Pixmap>, bool)> {
+    fn background(&mut self, bg: theme::BgImg, pw: u32, ph: u32) -> Option<(Arc<Pixmap>, bool)> {
         let key = format!(
             "#bg|{:x}|{}x{}|{}",
             bg.bytes.as_ptr() as usize,
@@ -596,7 +885,7 @@ impl Renderer {
                 }
                 Some(out)
             })
-            .map(Rc::new);
+            .map(Arc::new);
         // 生成时顺手量一次透明度：后续每页都靠这个标记决定能不能整块拷贝。
         let opaque = p
             .as_ref()
@@ -644,7 +933,7 @@ impl Renderer {
                 .layout
                 .visible_range(scroll, scroll + fr.height as f32),
         };
-        if visible.1 < visible.0 || fr.layout.lines.is_empty() {
+        if visible.1 < visible.0 || fr.layout.lines().is_empty() {
             return pm;
         }
 
@@ -760,19 +1049,40 @@ impl Renderer {
         let t_draw = std::time::Instant::now();
         self.draw_images(&mut pm, fr, visible.0, visible.1, load);
         let t_img = t_draw.elapsed();
+        let t_rules = std::time::Instant::now();
         self.draw_rules(&mut pm, fr, visible.0, visible.1);
+        let t_r = t_rules.elapsed();
+        let t_text0 = std::time::Instant::now();
         self.draw_text(&mut pm, fr, visible.0, visible.1);
+        let t_t = t_text0.elapsed();
+        let t_base0 = std::time::Instant::now();
         self.draw_base(&mut pm, fr, visible.0, visible.1, load);
+        let t_b = t_base0.elapsed();
+        let t_rt0 = std::time::Instant::now();
         self.draw_rt(&mut pm, fr, visible.0, visible.1);
+        let t_rt = t_rt0.elapsed();
+        let t_em0 = std::time::Instant::now();
         self.draw_emph(&mut pm, fr, visible.0, visible.1);
+        let t_em = t_em0.elapsed();
+        let t_de0 = std::time::Instant::now();
         self.draw_deco(&mut pm, fr, visible.0, visible.1);
+        let t_de = t_de0.elapsed();
         let total = t_draw.elapsed();
-        if total.as_millis() > 30 {
+        if std::env::var_os("SUMIRE_TRACE").is_some() && total.as_millis() >= 8 {
             eprintln!(
-                "DIAG draw imgs={:?} rest={:?} total={:?}",
-                t_img,
-                total - t_img,
-                total
+                "page {}x{} lines={}..{} img={:.1} rules={:.1} text={:.1} base={:.1} rt={:.1} emph={:.1} deco={:.1} total={:.1}ms",
+                pw,
+                ph,
+                visible.0,
+                visible.1,
+                t_img.as_secs_f64() * 1000.0,
+                t_r.as_secs_f64() * 1000.0,
+                t_t.as_secs_f64() * 1000.0,
+                t_b.as_secs_f64() * 1000.0,
+                t_rt.as_secs_f64() * 1000.0,
+                t_em.as_secs_f64() * 1000.0,
+                t_de.as_secs_f64() * 1000.0,
+                total.as_secs_f64() * 1000.0
             );
         }
         pm
@@ -792,8 +1102,8 @@ impl Renderer {
         let mut note_paint = Paint::default();
         note_paint.anti_alias = true;
         note_paint.set_color(Color::from_rgba8(NOTE_BLUE[0], NOTE_BLUE[1], NOTE_BLUE[2], 255));
-        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
-            let line = &fr.layout.lines[li];
+        for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
+            let line = &fr.layout.lines()[li];
             for cell in &line.cells {
                 if cell.kind != CellKind::Text {
                     continue;
@@ -855,8 +1165,8 @@ impl Renderer {
             fr.theme.fg[2],
             255,
         ));
-        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
-            let line = &fr.layout.lines[li];
+        for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
+            let line = &fr.layout.lines()[li];
             for cell in &line.cells {
                 let b = match &cell.r#box {
                     Some(b) if b.kind == BoxKind::Ruby => b,
@@ -931,8 +1241,8 @@ impl Renderer {
             255,
         ));
         let rt_px = self.px_of("rt");
-        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
-            let line = &fr.layout.lines[li];
+        for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
+            let line = &fr.layout.lines()[li];
             for cell in &line.cells {
                 let b = match &cell.r#box {
                     Some(b) if b.kind == BoxKind::Ruby => b,
@@ -980,8 +1290,8 @@ impl Renderer {
             fr.theme.emph[2],
             255,
         ));
-        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
-            let line = &fr.layout.lines[li];
+        for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
+            let line = &fr.layout.lines()[li];
             if line.emph_y < 0.0 {
                 continue;
             }
@@ -1080,8 +1390,8 @@ impl Renderer {
             fr.theme.rule[2],
             255,
         ));
-        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
-            let line = &fr.layout.lines[li];
+        for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
+            let line = &fr.layout.lines()[li];
             for cell in &line.cells {
                 let b = match &cell.r#box {
                     Some(b) if b.kind == BoxKind::Hr => b,
@@ -1107,8 +1417,8 @@ impl Renderer {
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) {
         let s = scale_of(fr);
-        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
-            let line = &fr.layout.lines[li];
+        for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
+            let line = &fr.layout.lines()[li];
             for cell in &line.cells {
                 let b = match &cell.r#box {
                     Some(b) if b.kind == BoxKind::Image => b,
@@ -1138,37 +1448,83 @@ impl Renderer {
     }
 }
 
-/// 起后台解码线程：多条线程并行解码（队列 FIFO），做完把结果塞回 UI 线程。
-/// 彩页章节连续几页都是大图，单线程排队解码会让翻页一页一停地等图。
-fn spawn_img_worker(ready: Arc<Mutex<Vec<(String, Option<(Pixmap, bool)>)>>>) -> Sender<ImgJob> {
-    let (tx, rx) = mpsc::channel::<ImgJob>();
-    let rx = Arc::new(Mutex::new(rx));
+impl Drop for Renderer {
+    fn drop(&mut self) {
+        // 换书 / 换主题会重建 `Renderer`：旧的后台解码线程必须退出，
+        // 否则它们会一直挂在条件变量上等一个永远不来的任务。
+        // 队列里没开始解码的任务要撤掉共享缓存里的「正在解」认领，
+        // 否则这些键会永远显示为在解，之后谁也排不进队、也等不到结果。
+        if let Some(q) = self.img_q.take() {
+            for job in q.close() {
+                self.store.unmark_pending(&job.key);
+            }
+        }
+    }
+}
+
+/// 起后台解码线程：多条线程共享一条**优先级队列**，做完把结果塞回 UI 线程。
+/// 彩页章节连续几页都是大图，单线程排队解码会让翻页一页一停地等图；
+/// 而先进先出又会让「先入队的远页」压住「马上要显示的近页」，
+/// 所以取任务时按优先级挑，而不是按入队顺序。
+fn spawn_img_worker(ready: Arc<Mutex<Vec<ImgOut>>>, store: Arc<ImgStore>) -> Arc<ImgQueue> {
+    let q = Arc::new(ImgQueue::new(ready));
     let n = (std::thread::available_parallelism()
         .map(|v| v.get())
         .unwrap_or(4)
         / 2)
-        .clamp(1, 2);
+        .clamp(1, 3);
     for _ in 0..n {
-        let rx = rx.clone();
-        let ready = ready.clone();
-        std::thread::spawn(move || loop {
-            // 取任务时短暂持锁，解码期间不占锁，几条线程才能真正并行。
-            let job = match rx.lock() {
-                Ok(g) => g.recv(),
-                Err(_) => break,
-            };
-            let job = match job {
-                Ok(j) => j,
-                Err(_) => break,
-            };
-            let p = decode_pixmap_op(&job.bytes, job.ink)
-                .and_then(|(p, o)| resize_pixmap(&p, job.tw, job.th).map(|r| (r, o)));
-            if let Ok(mut q) = ready.lock() {
-                q.push((job.key, p));
+        let q = q.clone();
+        let store = store.clone();
+        std::thread::spawn(move || {
+            // 每条线程自己开一个归档句柄：预热任务的字节在这里读，
+            // 不与 UI 线程抢 `Book` 里那个句柄，大图解压也不占 UI 帧。
+            let mut arch: Option<(PathBuf, Archive)> = None;
+            loop {
+                // 取任务时短暂持锁，解码期间不占锁，几条线程才能真正并行。
+                let job = match q.pop() {
+                    Some(j) => j,
+                    None => break,
+                };
+                // 共享缓存里已经有这一张（预载工作线程先解好了）：不再重复解码，
+                // 只把等待标记摘掉——解码是整页插图里最贵的一步，一次都不能白做。
+                if store.contains(&job.key) {
+                    match q.ready.lock() {
+                        Ok(mut r) => r.push(ImgOut::Cancel(job.key)),
+                        Err(e) => e.into_inner().push(ImgOut::Cancel(job.key)),
+                    }
+                    continue;
+                }
+                // 登记「正在解」：预载线程要同一张图时会等这里出结果，而不是自己再解一遍。
+                store.mark_running(&job.key);
+                let bytes = match job.src {
+                    ImgSource::Bytes(b) => Some(b),
+                    ImgSource::Zip { path, names } => {
+                        if arch.as_ref().map(|(p, _)| p != &path).unwrap_or(true) {
+                            arch = Archive::open(&path).ok().map(|a| (path, a));
+                        }
+                        arch.as_ref().and_then(|(_, a)| {
+                            a.read(&names.0).or_else(|| a.read(&names.1))
+                        })
+                    }
+                };
+                let p = bytes
+                    .and_then(|b| decode_pixmap_op(&b, job.ink))
+                    .and_then(|(p, o)| resize_pixmap(&p, job.tw, job.th).map(|r| (r, o)));
+                // 直接写进共享缓存：UI 与预载线程谁在等这张图都立刻被叫醒，
+                // 不用再等 UI 线程下一次 `poll_images` 才拿到结果。
+                match p {
+                    Some((pm, o)) => store.put(job.key.clone(), Some(Arc::new(pm)), o),
+                    None => store.put(job.key.clone(), None, false),
+                }
+                match q.ready.lock() {
+                    Ok(mut r) => r.push(ImgOut::Done(job.key)),
+                    Err(e) => e.into_inner().push(ImgOut::Done(job.key)),
+                }
             }
         });
     }
-    tx
+    q
 }
 
 /// 解码图片为 tiny-skia 需要的预乘 RGBA Pixmap。
@@ -1200,18 +1556,6 @@ pub fn decode_pixmap_op(
     }
     let p = Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(w, h)?)?;
     Some((p, opaque))
-}
-
-/// 与 `decode_pixmap` 同口径墨迹化，但返回非预乘 RGBA（给 egui 纹理用）。
-pub fn decode_rgba_ink(
-    bytes: &[u8],
-    ink: Option<([u8; 3], [u8; 3])>,
-) -> Option<(Vec<u8>, u32, u32)> {
-    let (mut data, w, h) = decode_rgba(bytes)?;
-    if let Some((fg, bg)) = ink {
-        inkify(&mut data, w, h, fg, bg);
-    }
-    Some((data, w, h))
 }
 
 /// 透明底小图（gaiji 字形 / 脚注图标）按主题色重绘：白底合成色反推透明度，
@@ -1367,65 +1711,126 @@ fn axis_taps(src: usize, dst: usize) -> Vec<(usize, Vec<f32>)> {
 }
 
 /// 预乘 RGBA 的分离式 Lanczos3 重采样（先横后纵，比直接二维卷积快得多）。
+///
+/// 两个方向的每一行彼此独立，按行切块丢给几条线程：整页插图放大到 HiDPI 规格时
+/// 单线程要 400ms 以上，是预载慢帧里最大的一块。
 fn lanczos_resample(src: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Option<Vec<u8>> {
     let xt = axis_taps(w, tw);
     let yt = axis_taps(h, th);
+    let par = par_rows(tw * th);
     let mut mid = vec![0f32; tw * h * 4];
-    for y in 0..h {
-        let row = y * w * 4;
-        let drow = y * tw * 4;
-        for x in 0..tw {
-            let (lo, ws) = &xt[x];
-            let mut acc = [0f32; 4];
-            let mut si = row + lo * 4;
-            for k in 0..ws.len() {
-                let wt = ws[k];
-                acc[0] += src[si] as f32 * wt;
-                acc[1] += src[si + 1] as f32 * wt;
-                acc[2] += src[si + 2] as f32 * wt;
-                acc[3] += src[si + 3] as f32 * wt;
-                si += 4;
-            }
-            let d = drow + x * 4;
-            mid[d..d + 4].copy_from_slice(&acc);
+    let xrows = h.div_ceil(par);
+    if par <= 1 {
+        for (y, out_row) in mid.chunks_mut(tw * 4).enumerate() {
+            x_pass_row(src, w, tw, &xt, y, out_row);
         }
+    } else {
+        std::thread::scope(|s| {
+            for (i, chunk) in mid.chunks_mut(xrows * tw * 4).enumerate() {
+                let xt = &xt;
+                s.spawn(move || {
+                    let y0 = i * xrows;
+                    for (k, out_row) in chunk.chunks_mut(tw * 4).enumerate() {
+                        x_pass_row(src, w, tw, xt, y0 + k, out_row);
+                    }
+                });
+            }
+        });
     }
     let mut out = vec![0u8; tw * th * 4];
-    for y in 0..th {
-        let (lo, ws) = &yt[y];
-        let drow = y * tw * 4;
-        for x in 0..tw {
-            let mut acc = [0f32; 4];
-            let mut si = (lo * tw + x) * 4;
-            for k in 0..ws.len() {
-                let wt = ws[k];
-                acc[0] += mid[si] * wt;
-                acc[1] += mid[si + 1] * wt;
-                acc[2] += mid[si + 2] * wt;
-                acc[3] += mid[si + 3] * wt;
-                si += tw * 4;
-            }
-            let d = drow + x * 4;
-            for c in 0..3 {
-                out[d + c] = acc[c].clamp(0.0, 255.0) as u8;
-            }
-            let a = acc[3].clamp(0.0, 255.0) as u8;
-            // 预乘空间里颜色不能超过 alpha，否则透明边缘会泛白。
-            for c in 0..3 {
-                if out[d + c] > a {
-                    out[d + c] = a;
-                }
-            }
-            out[d + 3] = a;
+    let yrows = th.div_ceil(par);
+    if par <= 1 {
+        for (y, out_row) in out.chunks_mut(tw * 4).enumerate() {
+            y_pass_row(&mid, tw, &yt, y, out_row);
         }
+    } else {
+        std::thread::scope(|s| {
+            for (i, chunk) in out.chunks_mut(yrows * tw * 4).enumerate() {
+                let yt = &yt;
+                let mid = &mid;
+                s.spawn(move || {
+                    let y0 = i * yrows;
+                    for (k, out_row) in chunk.chunks_mut(tw * 4).enumerate() {
+                        y_pass_row(mid, tw, yt, y0 + k, out_row);
+                    }
+                });
+            }
+        });
     }
     Some(out)
+}
+
+/// 横向一遍：一条源行 `y` 重采样成目标行（写入 `mid` 的一行）。
+fn x_pass_row(
+    src: &[u8],
+    w: usize,
+    tw: usize,
+    xt: &[(usize, Vec<f32>)],
+    y: usize,
+    out_row: &mut [f32],
+) {
+    let row = y * w * 4;
+    for x in 0..tw {
+        let (lo, ws) = &xt[x];
+        let mut acc = [0f32; 4];
+        let mut si = row + lo * 4;
+        for &wt in ws {
+            acc[0] += src[si] as f32 * wt;
+            acc[1] += src[si + 1] as f32 * wt;
+            acc[2] += src[si + 2] as f32 * wt;
+            acc[3] += src[si + 3] as f32 * wt;
+            si += 4;
+        }
+        out_row[x * 4..x * 4 + 4].copy_from_slice(&acc);
+    }
+}
+
+/// 纵向一遍：由中间结果的一条目标行 `y` 重采样成最终像素行。
+fn y_pass_row(mid: &[f32], tw: usize, yt: &[(usize, Vec<f32>)], y: usize, out_row: &mut [u8]) {
+    let (lo, ws) = &yt[y];
+    for x in 0..tw {
+        let mut acc = [0f32; 4];
+        let mut si = (lo * tw + x) * 4;
+        for &wt in ws {
+            acc[0] += mid[si] * wt;
+            acc[1] += mid[si + 1] * wt;
+            acc[2] += mid[si + 2] * wt;
+            acc[3] += mid[si + 3] * wt;
+            si += tw * 4;
+        }
+        let d = x * 4;
+        for c in 0..3 {
+            out_row[d + c] = acc[c].clamp(0.0, 255.0) as u8;
+        }
+        let a = acc[3].clamp(0.0, 255.0) as u8;
+        // 预乘空间里颜色不能超过 alpha，否则透明边缘会泛白。
+        for c in 0..3 {
+            if out_row[d + c] > a {
+                out_row[d + c] = a;
+            }
+        }
+        out_row[d + 3] = a;
+    }
+}
+
+/// 重采样按行切块的线程数：核数的一半（另一半留给 UI 线程与插图解码线程），
+/// 大图才值得开线程，小图开了反而被调度开销拖慢。
+fn par_rows(pixels: usize) -> usize {
+    if pixels < 200_000 {
+        return 1;
+    }
+    let n = std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4);
+    (n / 2).clamp(1, 4)
 }
 
 /// 解码为未预乘 RGBA（egui 纹理用）。
 pub fn decode_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     let img = image::load_from_memory(bytes).ok()?;
-    let rgba = img.to_rgba8();
+    // `into_rgba8` 而不是 `to_rgba8`：整页插图有 700 万像素，
+    // 后者要先克隆一份再转换，白扔一次几十 MB 的拷贝。
+    let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     Some((rgba.into_raw(), w, h))
 }

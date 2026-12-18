@@ -49,6 +49,9 @@ pub struct App {
     pub notes: Highlights,
     pub note_edit: Option<ui::NoteEdit>,
     pub note_pos: Option<egui::Pos2>,
+    /// 笔记浮窗实际占的屏幕矩形：手柄命中范围放大到 26 点后会和浮窗边缘重叠，
+    /// 按在浮窗上不该误判成「抓手柄」。
+    pub note_rect: Option<egui::Rect>,
     /// 弹注正文浮窗：(正文, 屏幕位置)。
     pub aside_pop: Option<(String, egui::Pos2)>,
     /// 正在拖动的选区手柄（起点 / 终点）。
@@ -73,10 +76,11 @@ pub struct App {
     /// 的版本。后台把图解好后代数会变，画布据此重画一次补上图；
     /// 这种缺图画布也不会存进预载缓存，免得翻回来看到永久空洞。
     pub canvas_missing: Option<u64>,
-    /// 邻页预渲染缓存：`[0]/[1]` ±1 页、`[2]/[3]` ±2 页、`[4]/[5]` ±3 页、
-    /// `[6]/[7]` 下一章首页 / 上一章末页，(画布键, 纹理)。
+    /// 邻页预渲染缓存：(画布键, 纹理)，按先进先出淘汰。
     /// 空闲时先把邻页 / 邻章渲染好，翻页起手与落位直接复用，动画不会掉帧。
-    pub page_cache: [Option<(u64, egui::TextureHandle)>; 8],
+    /// 用动态表而不是固定槽位：快速连翻时页面会在槽位间错位，固定槽只能存 8 页，
+    /// 多翻几页就把刚预载好的页挤掉，翻回去又得重画。
+    pub page_cache: Vec<(u64, egui::TextureHandle)>,
     /// 预载时因插图还在后台解码而没画成的页（画布键）：等图落地再重画，
     /// 否则每帧都会把同一页的正文重排一遍，白烧 CPU。
     pub prefetch_wait: Vec<u64>,
@@ -84,6 +88,19 @@ pub struct App {
     pub prefetch_last: f64,
     /// 上次看到的插图交付代数：变了就清空缺图等待表，让缺图页重画。
     pub prefetch_gen: u64,
+    /// 最近一次翻页方向：1 = 往后翻（页号增大），-1 = 往前翻。
+    /// 插图预载窗口按它偏置——往回翻时把前面更远的页也排进解码队列，
+    /// 否则「从第 11 页往回滚到开头的彩图」永远是在彩图进了 5 页窗口之后
+    /// 才开始解码，翻到那儿只能现场等图。
+    pub nav_dir: i8,
+    /// 邻页预载工作线程：整页绘制搬到这里，UI 线程只下发任务、收成品。
+    pub prefetcher: Option<crate::render::prefetch::PagePrefetcher>,
+    /// 已下发任务对应的画布键：成品回来时按它落进 `page_cache`。
+    pub prefetch_slots: Vec<u64>,
+    /// 下发任务用的视图快照（按章缓存，避免每帧克隆整章正文）。
+    pub prefetch_view: Option<(usize, std::sync::Arc<crate::text::ReaderView>)>,
+    /// 预载线程画失败的页：不再重复下发，交给 UI 线程现场绘制兜底。
+    pub prefetch_fail: Vec<u64>,
     pub canvas_rect: Option<egui::Rect>,
     pub sidebar: bool,
     pub drag_hover: bool,
@@ -193,6 +210,7 @@ impl App {
             notes: Highlights::load(),
             note_edit: None,
             note_pos: None,
+            note_rect: None,
             aside_pop: None,
             sel_handle: None,
             sel_fixed: None,
@@ -206,10 +224,15 @@ impl App {
             canvas: None,
             canvas_key: None,
             canvas_missing: None,
-            page_cache: [None, None, None, None, None, None, None, None],
+            page_cache: Vec::new(),
             prefetch_wait: Vec::new(),
             prefetch_last: 0.0,
             prefetch_gen: 0,
+            nav_dir: 1,
+            prefetcher: None,
+            prefetch_slots: Vec::new(),
+            prefetch_view: None,
+            prefetch_fail: Vec::new(),
             canvas_rect: None,
             sidebar: false,
             drag_hover: false,
@@ -445,6 +468,11 @@ impl App {
             }
         };
         self.renderer = Some(Renderer::new(fonts));
+        // 预载线程与 UI 线程共用插图缓存：同一张大图只解码一次，
+        // 预载慢一帧时 UI 现场画也能直接命中已解好的图。
+        self.prefetcher = self.renderer.as_ref().map(|r| {
+            crate::render::prefetch::PagePrefetcher::new(r.fonts.clone(), r.store.clone())
+        });
         self.painter = Some(painter);
         self.state = Some(egui_state);
         self.gfx = Some(Gfx {
@@ -535,6 +563,8 @@ impl App {
     }
 
     fn paint(&mut self) {
+        let trace = std::env::var_os("SUMIRE_TRACE").is_some();
+        let t_ui0 = Instant::now();
         let raw_input = {
             let gfx = match &self.gfx {
                 Some(g) => g,
@@ -551,6 +581,7 @@ impl App {
         let full = ctx.run_ui(raw_input, |ui| {
             self.build_ui(ui);
         });
+        let t_ui = t_ui0.elapsed();
         let egui::FullOutput {
             platform_output,
             shapes,
@@ -590,6 +621,7 @@ impl App {
                 self.error = Some(format!("交换缓冲失败: {e}"));
             }
         }
+        let t_gl = t_ui0.elapsed() - t_ui;
 
         if self.quit {
             return;
@@ -597,7 +629,21 @@ impl App {
         self.autosave();
         // 空闲帧先把上一页 / 下一页渲染成纹理缓存，下一次翻页起手与落位
         // 直接复用，动画不会因为整页重渲染而掉帧。
+        let t_pre0 = Instant::now();
         self.prefetch_pages();
+        if trace {
+            let t_pre = t_pre0.elapsed();
+            let total = t_ui0.elapsed();
+            if total.as_millis() >= 20 {
+                eprintln!(
+                    "帧 breakdown: ui={:.1}ms gl={:.1}ms pre={:.1}ms total={:.1}ms",
+                    t_ui.as_secs_f64() * 1000.0,
+                    t_gl.as_secs_f64() * 1000.0,
+                    t_pre.as_secs_f64() * 1000.0,
+                    total.as_secs_f64() * 1000.0
+                );
+            }
+        }
         if let Some(r) = &self.reader {
             if r.press.is_some() {
                 self.redraw();
@@ -643,9 +689,13 @@ impl ApplicationHandler for App {
         if self.gfx.is_none() {
             return;
         }
+        // RedrawRequested 这个事件本身也会被 egui-winit 标成「需要重画」：
+        // 照着它再 request_redraw 就会一帧接一帧地自我触发，空闲时也按屏幕刷新率
+        // 空转（实测 120Hz 白烧 20% 以上的 CPU）。这一帧已经在画了，只对其余事件请求重画。
+        let is_redraw = matches!(&event, WindowEvent::RedrawRequested);
         if let (Some(state), Some(gfx)) = (&mut self.state, &self.gfx) {
             let resp = state.on_window_event(&gfx.window, &event);
-            if resp.repaint {
+            if resp.repaint && !is_redraw {
                 gfx.window.request_redraw();
             }
         }
@@ -664,7 +714,15 @@ impl ApplicationHandler for App {
                 self.redraw();
             }
             WindowEvent::RedrawRequested => {
+                let trace = std::env::var_os("SUMIRE_TRACE").is_some();
+                let t0 = Instant::now();
                 self.paint();
+                if trace {
+                    let ms = t0.elapsed().as_millis();
+                    if ms >= 28 {
+                        eprintln!("慢帧 {ms}ms");
+                    }
+                }
                 if self.quit {
                     el.exit();
                 }

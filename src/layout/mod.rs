@@ -9,7 +9,7 @@ pub mod page;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use crate::text::emph_dot_radius;
 pub use metrics::{StyleMetrics, StyleMap};
@@ -147,7 +147,7 @@ pub enum CellKind {
 }
 
 /// 行内的一个绘制单元：一段同样式文本，或一个原子盒。
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Cell {
     pub kind: CellKind,
     pub x: f32,
@@ -161,7 +161,28 @@ pub struct Cell {
     pub bottom: f32,
     pub rt_baseline: f32,
     /// 字符边界 x 坐标（首次命中测试时按需计算并缓存）。
-    pub xs: RefCell<Option<Rc<Vec<f32>>>>,
+    /// 用 `Mutex` 而不是 `RefCell`：预载工作线程持有的是页面行的副本，
+    /// 行数据必须能跨线程搬运（`Send`），只读副本上仍可各自算各自的缓存。
+    pub xs: Mutex<Option<Arc<Vec<f32>>>>,
+}
+
+impl Clone for Cell {
+    fn clone(&self) -> Self {
+        Cell {
+            kind: self.kind,
+            x: self.x,
+            width: self.width,
+            start: self.start,
+            end: self.end,
+            style: self.style.clone(),
+            text: self.text.clone(),
+            r#box: self.r#box.clone(),
+            top: self.top,
+            bottom: self.bottom,
+            rt_baseline: self.rt_baseline,
+            xs: Mutex::new(self.xs.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+        }
+    }
 }
 
 impl Cell {
@@ -178,7 +199,7 @@ impl Cell {
             top: 0.0,
             bottom: 0.0,
             rt_baseline: 0.0,
-            xs: RefCell::new(None),
+            xs: Mutex::new(None),
         }
     }
 
@@ -195,7 +216,7 @@ impl Cell {
             top: 0.0,
             bottom: 0.0,
             rt_baseline: 0.0,
-            xs: RefCell::new(None),
+            xs: Mutex::new(None),
         }
     }
 }
@@ -259,6 +280,177 @@ fn bisect_right_f32(arr: &[f32], v: f32) -> usize {
     lo
 }
 
+fn style_metrics_in<'a>(styles: &'a StyleMap, style: &str) -> Option<&'a StyleMetrics> {
+    styles
+        .get(style)
+        .or_else(|| styles.get("base"))
+        .or_else(|| styles.values().next())
+}
+
+fn char_width_in(styles: &StyleMap, style: &str, ch: char) -> f32 {
+    style_metrics_in(styles, style)
+        .map(|m| m.char_width(ch))
+        .unwrap_or(0.0)
+}
+
+fn xs_of_cell(styles: &StyleMap, cell: &Cell) -> Arc<Vec<f32>> {
+    if let Some(xs) = cell.xs.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+        return xs.clone();
+    }
+    let count = cell.text.chars().count();
+    let widths: Vec<f32> = cell
+        .text
+        .chars()
+        .map(|ch| char_width_in(styles, &cell.style, ch))
+        .collect();
+    let total: f32 = widths.iter().sum();
+    let xs = if total > 0.0 {
+        let k = cell.width / total;
+        let mut v = Vec::with_capacity(widths.len() + 1);
+        v.push(cell.x);
+        for w in &widths {
+            let last = *v.last().unwrap();
+            v.push(last + w * k);
+        }
+        v
+    } else {
+        vec![cell.x; count + 1]
+    };
+    let rc = Arc::new(xs);
+    *cell.xs.lock().unwrap_or_else(|e| e.into_inner()) = Some(rc.clone());
+    rc
+}
+
+fn x_of_offset_in_cell(styles: &StyleMap, cell: &Cell, offset: usize) -> f32 {
+    let xs = xs_of_cell(styles, cell);
+    if xs.len() < 2 {
+        return cell.x;
+    }
+    let i = (offset.saturating_sub(cell.start)).min(xs.len() - 1);
+    xs[i]
+}
+
+fn line_of_offset_in(lines: &[Line], offset: usize) -> Option<usize> {
+    if lines.is_empty() {
+        return None;
+    }
+    let mut lo = 0usize;
+    let mut hi = lines.len() - 1;
+    let mut ans = 0usize;
+    while lo <= hi {
+        let mid = (lo + hi) / 2;
+        let ln = &lines[mid];
+        if offset < ln.start {
+            if mid == 0 {
+                break;
+            }
+            hi = mid - 1;
+        } else if offset >= ln.end && mid < lines.len() - 1 {
+            lo = mid + 1;
+        } else {
+            ans = mid;
+            break;
+        }
+    }
+    Some(ans)
+}
+
+/// 显示偏移区间 -> 矩形列表 (x, y, w, h)。`lines` 可以是整章行表，也可以是一页的行快照：
+/// 行坐标与显示偏移都是绝对值，两条路径算出来的矩形完全一致。
+fn rects_in_lines(
+    lines: &[Line],
+    pad_x: f32,
+    styles: &StyleMap,
+    start: usize,
+    end: usize,
+    to_descent: bool,
+) -> Vec<(f32, f32, f32, f32)> {
+    let mut out = Vec::new();
+    if end <= start || lines.is_empty() {
+        return out;
+    }
+    let begin = match line_of_offset_in(lines, start) {
+        Some(i) => i,
+        None => return out,
+    };
+    for li in begin..lines.len() {
+        let ln = &lines[li];
+        if ln.start > end {
+            break;
+        }
+        if ln.end < start {
+            continue;
+        }
+        if ln.cells.is_empty() {
+            if start <= ln.start && ln.start < end {
+                let h = if ln.height > 0.0 { ln.height } else { 1.0 };
+                push_rect(&mut out, (pad_x, ln.y_top, 3.0, h));
+            }
+            continue;
+        }
+        for cell in &ln.cells {
+            if cell.kind == CellKind::Text {
+                let mut s = start.max(cell.start);
+                if to_descent && li == begin {
+                    // 划线不包含行首空格（首行缩进），从第一个实字起画。
+                    while s < end.min(cell.end) {
+                        match cell.text.chars().nth(s - cell.start) {
+                            Some(c) if matches!(c, ' ' | '\t' | '\u{3000}' | '\u{a0}') => {
+                                s += 1;
+                            }
+                            _ => break,
+                        }
+                    }
+                }
+                let e = end.min(cell.end);
+                if e <= s {
+                    continue;
+                }
+                let x0 = x_of_offset_in_cell(styles, cell, s);
+                let mut x1 = x_of_offset_in_cell(styles, cell, e);
+                if x1 - x0 < 0.5 {
+                    x1 = x0 + 1.0;
+                }
+                // 选区按字形实际占位取高度（ascent/descent 含 hhea 行距余量，
+                // 直接用会让文字贴在色块底端），改为按 em 比例贴着基线取带。
+                let (top, h) = match style_metrics_in(styles, &cell.style) {
+                    Some(m) if m.px > 0.0 => {
+                        let baseline = cell.bottom - m.descent;
+                        let t = baseline - m.px * 0.88;
+                        let b = if to_descent {
+                            cell.bottom
+                        } else {
+                            baseline + m.px * 0.16
+                        };
+                        (t, (b - t).max(1.0))
+                    }
+                    _ => (cell.top, (cell.bottom - cell.top).max(1.0)),
+                };
+                push_rect(&mut out, (x0, top, x1 - x0, h));
+            } else {
+                let b = match &cell.r#box {
+                    Some(b) => b,
+                    None => continue,
+                };
+                if b.kind == BoxKind::Ruby {
+                    if start <= cell.start && cell.start <= end {
+                        push_rect(
+                            &mut out,
+                            (cell.x, cell.top, cell.width, cell.bottom - cell.top),
+                        );
+                    }
+                } else if cell.start < end && cell.start + 1 > start {
+                    push_rect(
+                        &mut out,
+                        (cell.x, cell.top, cell.width, cell.bottom - cell.top),
+                    );
+                }
+            }
+        }
+    }
+    out
+}
+
 /// 一次排版的结果（不可变几何 + 可查询结构）。
 pub struct Layout {
     pub lines: Vec<Line>,
@@ -310,28 +502,7 @@ impl Layout {
 
     /// 按显示偏移二分定位所在行（空行也占一个区间）。
     pub fn line_of_offset(&self, offset: usize) -> Option<usize> {
-        if self.lines.is_empty() {
-            return None;
-        }
-        let mut lo = 0usize;
-        let mut hi = self.lines.len() - 1;
-        let mut ans = 0usize;
-        while lo <= hi {
-            let mid = (lo + hi) / 2;
-            let ln = &self.lines[mid];
-            if offset < ln.start {
-                if mid == 0 {
-                    break;
-                }
-                hi = mid - 1;
-            } else if offset >= ln.end && mid < self.lines.len() - 1 {
-                lo = mid + 1;
-            } else {
-                ans = mid;
-                break;
-            }
-        }
-        Some(ans)
+        line_of_offset_in(&self.lines, offset)
     }
 
     /// 返回覆盖 [top, bottom] 可见范围的行下标区间（上下各留 1 行余量）。
@@ -348,16 +519,11 @@ impl Layout {
     }
 
     fn style_metrics(&self, style: &str) -> Option<&StyleMetrics> {
-        self.styles
-            .get(style)
-            .or_else(|| self.styles.get("base"))
-            .or_else(|| self.styles.values().next())
+        style_metrics_in(&self.styles, style)
     }
 
     fn char_width(&self, style: &str, ch: char) -> f32 {
-        self.style_metrics(style)
-            .map(|m| m.char_width(ch))
-            .unwrap_or(0.0)
+        char_width_in(&self.styles, style, ch)
     }
 
     /// 画布坐标 -> 显示偏移。
@@ -436,32 +602,8 @@ impl Layout {
         Some(self.offset_at(x, y))
     }
 
-    fn xs_of(&self, cell: &Cell) -> Rc<Vec<f32>> {
-        if let Some(xs) = cell.xs.borrow().as_ref() {
-            return xs.clone();
-        }
-        let count = cell.text.chars().count();
-        let widths: Vec<f32> = cell
-            .text
-            .chars()
-            .map(|ch| self.char_width(&cell.style, ch))
-            .collect();
-        let total: f32 = widths.iter().sum();
-        let xs = if total > 0.0 {
-            let k = cell.width / total;
-            let mut v = Vec::with_capacity(widths.len() + 1);
-            v.push(cell.x);
-            for w in &widths {
-                let last = *v.last().unwrap();
-                v.push(last + w * k);
-            }
-            v
-        } else {
-            vec![cell.x; count + 1]
-        };
-        let rc = Rc::new(xs);
-        *cell.xs.borrow_mut() = Some(rc.clone());
-        rc
+    fn xs_of(&self, cell: &Cell) -> Arc<Vec<f32>> {
+        xs_of_cell(&self.styles, cell)
     }
 
     fn offset_in_text(&self, cell: &Cell, x: f32) -> usize {
@@ -477,15 +619,6 @@ impl Layout {
             i = xs.len() as isize - 2;
         }
         cell.start + i as usize
-    }
-
-    fn x_of_offset_in_cell(&self, cell: &Cell, offset: usize) -> f32 {
-        let xs = self.xs_of(cell);
-        if xs.len() < 2 {
-            return cell.x;
-        }
-        let i = (offset.saturating_sub(cell.start)).min(xs.len() - 1);
-        xs[i]
     }
 
     /// 显示偏移区间 -> 选区矩形列表 (x, y, w, h)。同行相邻的矩形会合并。
@@ -529,92 +662,7 @@ impl Layout {
         end: usize,
         to_descent: bool,
     ) -> Vec<(f32, f32, f32, f32)> {
-        let mut out = Vec::new();
-        if end <= start || self.lines.is_empty() {
-            return out;
-        }
-        let begin = match self.line_of_offset(start) {
-            Some(i) => i,
-            None => return out,
-        };
-        for li in begin..self.lines.len() {
-            let ln = &self.lines[li];
-            if ln.start > end {
-                break;
-            }
-            if ln.end < start {
-                continue;
-            }
-            if ln.cells.is_empty() {
-                if start <= ln.start && ln.start < end {
-                    let h = if ln.height > 0.0 { ln.height } else { 1.0 };
-                    push_rect(&mut out, (self.pad_x, ln.y_top, 3.0, h));
-                }
-                continue;
-            }
-            for cell in &ln.cells {
-                if cell.kind == CellKind::Text {
-                    let mut s = start.max(cell.start);
-                    if to_descent && li == begin {
-                        // 划线不包含行首空格（首行缩进），从第一个实字起画。
-                        while s < end.min(cell.end) {
-                            match cell.text.chars().nth(s - cell.start) {
-                                Some(c)
-                                    if matches!(c, ' ' | '\t' | '\u{3000}' | '\u{a0}') =>
-                                {
-                                    s += 1;
-                                }
-                                _ => break,
-                            }
-                        }
-                    }
-                    let e = end.min(cell.end);
-                    if e <= s {
-                        continue;
-                    }
-                    let x0 = self.x_of_offset_in_cell(cell, s);
-                    let mut x1 = self.x_of_offset_in_cell(cell, e);
-                    if x1 - x0 < 0.5 {
-                        x1 = x0 + 1.0;
-                    }
-                    // 选区按字形实际占位取高度（ascent/descent 含 hhea 行距余量，
-                    // 直接用会让文字贴在色块底端），改为按 em 比例贴着基线取带。
-                    let (top, h) = match self.style_metrics(&cell.style) {
-                        Some(m) if m.px > 0.0 => {
-                            let baseline = cell.bottom - m.descent;
-                            let t = baseline - m.px * 0.88;
-                            let b = if to_descent {
-                                cell.bottom
-                            } else {
-                                baseline + m.px * 0.16
-                            };
-                            (t, (b - t).max(1.0))
-                        }
-                        _ => (cell.top, (cell.bottom - cell.top).max(1.0)),
-                    };
-                    push_rect(&mut out, (x0, top, x1 - x0, h));
-                } else {
-                    let b = match &cell.r#box {
-                        Some(b) => b,
-                        None => continue,
-                    };
-                    if b.kind == BoxKind::Ruby {
-                        if start <= cell.start && cell.start <= end {
-                            push_rect(
-                                &mut out,
-                                (cell.x, cell.top, cell.width, cell.bottom - cell.top),
-                            );
-                        }
-                    } else if cell.start < end && cell.start + 1 > start {
-                        push_rect(
-                            &mut out,
-                            (cell.x, cell.top, cell.width, cell.bottom - cell.top),
-                        );
-                    }
-                }
-            }
-        }
-        out
+        rects_in_lines(&self.lines, self.pad_x, &self.styles, start, end, to_descent)
     }
 
     /// 返回指定显示偏移所在行的顶部 y。
@@ -623,6 +671,111 @@ impl Layout {
             Some(i) => self.lines[i].y_top,
             None => 0.0,
         }
+    }
+}
+
+/// 渲染端只读的几何查询接口。
+///
+/// `Layout`（整章，UI 线程）与 `PageGeom`（单页副本，可跨线程）都实现它，
+/// 绘制代码因此不必区分「整章版面」还是「预载页快照」。
+pub trait Geom {
+    fn lines(&self) -> &[Line];
+    fn visible_range(&self, top: f32, bottom: f32) -> (usize, usize);
+    fn rects_for_range(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)>;
+    fn underline_rects_for_range(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)>;
+}
+
+impl Geom for Layout {
+    fn lines(&self) -> &[Line] {
+        &self.lines
+    }
+
+    fn visible_range(&self, top: f32, bottom: f32) -> (usize, usize) {
+        Layout::visible_range(self, top, bottom)
+    }
+
+    fn rects_for_range(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)> {
+        Layout::rects_for_range(self, start, end)
+    }
+
+    fn underline_rects_for_range(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)> {
+        Layout::underline_rects_for_range(self, start, end)
+    }
+}
+
+impl<T: Geom + ?Sized> Geom for std::rc::Rc<T> {
+    fn lines(&self) -> &[Line] {
+        (**self).lines()
+    }
+
+    fn visible_range(&self, top: f32, bottom: f32) -> (usize, usize) {
+        (**self).visible_range(top, bottom)
+    }
+
+    fn rects_for_range(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)> {
+        (**self).rects_for_range(start, end)
+    }
+
+    fn underline_rects_for_range(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)> {
+        (**self).underline_rects_for_range(start, end)
+    }
+}
+
+impl<T: Geom + ?Sized> Geom for std::sync::Arc<T> {
+    fn lines(&self) -> &[Line] {
+        (**self).lines()
+    }
+
+    fn visible_range(&self, top: f32, bottom: f32) -> (usize, usize) {
+        (**self).visible_range(top, bottom)
+    }
+
+    fn rects_for_range(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)> {
+        (**self).rects_for_range(start, end)
+    }
+
+    fn underline_rects_for_range(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)> {
+        (**self).underline_rects_for_range(start, end)
+    }
+}
+
+/// 一页的行快照：预载工作线程按它绘制，不依赖 UI 线程的版面缓存。
+///
+/// 行下标在快照内从 0 起，行坐标（`y_top` / `baseline` / `cell.x`）仍是整章的绝对值，
+/// 绘制端照常按 `scroll` 平移，因此与 UI 线程现场绘制的成品逐像素一致。
+pub struct PageGeom {
+    lines: Vec<Line>,
+    pad_x: f32,
+    styles: Arc<StyleMap>,
+}
+
+impl PageGeom {
+    /// 直接给出行表与样式：工作线程按任务下发的行数据构造。
+    pub fn new(lines: Vec<Line>, pad_x: f32, styles: Arc<StyleMap>) -> Self {
+        PageGeom {
+            lines,
+            pad_x,
+            styles,
+        }
+    }
+}
+
+impl Geom for PageGeom {
+    fn lines(&self) -> &[Line] {
+        &self.lines
+    }
+
+    /// 快照只装一页：可见范围恒为整段（调用方总会显式给出 `page`）。
+    fn visible_range(&self, _top: f32, _bottom: f32) -> (usize, usize) {
+        (0, self.lines.len().saturating_sub(1))
+    }
+
+    fn rects_for_range(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)> {
+        rects_in_lines(&self.lines, self.pad_x, &self.styles, start, end, false)
+    }
+
+    fn underline_rects_for_range(&self, start: usize, end: usize) -> Vec<(f32, f32, f32, f32)> {
+        rects_in_lines(&self.lines, self.pad_x, &self.styles, start, end, true)
     }
 }
 
@@ -970,7 +1123,7 @@ impl<'a> LineBuilder<'a> {
         blank_at: Option<usize>,
         hard: bool,
     ) -> f32 {
-        let y = self.y;
+        let mut y = self.y;
         let mut ascent = self.ascent;
         let mut descent = self.descent;
         let mut linespace = self.linespace;
@@ -1014,6 +1167,19 @@ impl<'a> LineBuilder<'a> {
                 }
             }
         }
+        // 注音带多占的高度如果正好落在「段落分隔的空行」下面，就从那行空行里扣掉：
+        // 空行只是段间距，被注音吃掉一部分不会挤到正文，段与段的视觉间距也不会被撑大。
+        if extra_top > half_gap {
+            if let Some(last) = self.lines.last_mut() {
+                if last.cells.is_empty() {
+                    let keep = self.linespace * 0.4;
+                    let spare = (last.height - keep).max(0.0);
+                    let steal = (extra_top - half_gap).min(spare);
+                    last.height -= steal;
+                    y -= steal;
+                }
+            }
+        }
         let mut baseline = y + extra_top + ascent;
         let mut top_shift = 0.0f32;
         for cell in &cells {
@@ -1039,7 +1205,7 @@ impl<'a> LineBuilder<'a> {
             if cell.kind == CellKind::Text {
                 cell.top = baseline - ascent;
                 cell.bottom = baseline + descent;
-                *cell.xs.borrow_mut() = None;
+                *cell.xs.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 continue;
             }
             let b = match &cell.r#box {

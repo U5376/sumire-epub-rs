@@ -48,6 +48,17 @@ impl Archive {
         Some(buf)
     }
 
+    /// 只读条目开头若干字节（原样字节，不做 UTF-8 解码）。
+    /// 探测图片宽高只需要文件头，整条读出来在大图上要解压几十 MB。
+    pub fn read_prefix(&self, name: &str, limit: u64) -> Option<Vec<u8>> {
+        let real = self.find(name)?;
+        let mut zip = self.inner.borrow_mut();
+        let f = zip.by_name(&real).ok()?;
+        let mut buf = Vec::new();
+        f.take(limit).read_to_end(&mut buf).ok()?;
+        Some(buf)
+    }
+
     pub fn read_text(&self, name: &str) -> Option<String> {
         let buf = self.read(name)?;
         Some(decode_utf8(&buf))

@@ -118,17 +118,32 @@ impl Book {
         self.archive.read_text(&ch.name)
     }
 
+    /// 资源在 zip 里的候选条目名（相对写法 + 原写法），供后台线程自行读取。
+    /// 与 `read_relative` 的查找顺序一致：先按章节相对路径，再按原写法。
+    pub fn resource_names(&self, chapter: usize, src: &str) -> (String, String) {
+        let base = self.chapters.get(chapter).map(|c| dir_of(&c.name)).unwrap_or_default();
+        (normalize_path(&base, src), src.to_string())
+    }
+
     /// 按章节相对路径读资源（图片 `src` 多为相对写法）。
     pub fn read_relative(&self, chapter: usize, src: &str) -> Option<Vec<u8>> {
-        let base = self.chapters.get(chapter).map(|c| dir_of(&c.name)).unwrap_or_default();
-        let full = normalize_path(&base, src);
+        let (full, raw) = self.resource_names(chapter, src);
         self.archive
             .read(&full)
-            .or_else(|| self.archive.read(src))
+            .or_else(|| self.archive.read(&raw))
     }
 
     pub fn cover_bytes(&self) -> Option<Vec<u8>> {
         self.archive.read(self.cover.as_deref()?)
+    }
+
+    /// 只读资源开头若干字节：探测图片宽高只需要文件头，不必把整张图解压出来。
+    pub fn read_prefix_relative(&self, chapter: usize, src: &str, limit: u64) -> Option<Vec<u8>> {
+        let base = self.chapters.get(chapter).map(|c| dir_of(&c.name)).unwrap_or_default();
+        let full = normalize_path(&base, src);
+        self.archive
+            .read_prefix(&full, limit)
+            .or_else(|| self.archive.read_prefix(src, limit))
     }
 
     /// 按目录里的 href（可能带锚点/相对路径）定位章节下标。
