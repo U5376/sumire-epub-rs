@@ -9,6 +9,8 @@ use std::collections::{HashMap, HashSet};
 use crate::text::{is_wide, is_zero_w};
 
 pub type MeasureFn = Box<dyn Fn(&str) -> f32 + Send>;
+/// 按字符串量取字形墨迹 (上缘, 下缘)（相对基线，均为正值）。
+pub type InkFn = Box<dyn Fn(&str) -> (f32, f32) + Send>;
 
 /// 样式名 -> 度量。引擎与版面共享同一份（宽度缓存跨章/跨窗口复用）。
 pub type StyleMap = HashMap<String, StyleMetrics>;
@@ -20,7 +22,15 @@ pub struct StyleMetrics {
     pub ascent: f32,
     pub descent: f32,
     pub linespace: f32,
+    /// 字形墨迹上缘（基线之上，正值）。字身 ascent 通常比墨迹高出 20%~25%，
+    /// 注音带按墨迹排才不会在注音与正文之间空出半行。
+    pub ink_ascent: f32,
+    /// 字形墨迹下缘（基线之下，正值）。
+    pub ink_descent: f32,
     measure_fn: MeasureFn,
+    /// 按实际字符串量墨迹（渲染端提供；缺失时退回采样的 ink_ascent / ink_descent）。
+    ink_fn: Option<InkFn>,
+    ink_cache: RefCell<HashMap<String, (f32, f32)>>,
     pub char_w: RefCell<HashMap<char, f32>>,
     pub str_w: RefCell<HashMap<String, f32>>,
     /// 全角字宽一致性探测结果（预填缓存用；Rust 端当前按需量宽，保留字段供后续加速）。
@@ -43,12 +53,57 @@ impl StyleMetrics {
             ascent,
             descent,
             linespace,
+            ink_ascent: ascent,
+            ink_descent: descent,
             measure_fn: Box::new(measure),
+            ink_fn: None,
+            ink_cache: RefCell::new(HashMap::new()),
             char_w: RefCell::new(HashMap::new()),
             str_w: RefCell::new(HashMap::new()),
             wide_ok: RefCell::new(None),
             wide_w: RefCell::new(0.0),
         }
+    }
+
+    /// 写入实测字形墨迹高度（渲染端按字体 outline 采样得到）。
+    pub fn set_ink(&mut self, ascent: f32, descent: f32) {
+        if ascent > 0.0 {
+            self.ink_ascent = ascent;
+        }
+        if descent > 0.0 {
+            self.ink_descent = descent;
+        }
+    }
+
+    /// 写入「按字符串量墨迹」的实现（渲染端持有字体，排版端只能通过这个闭包问）。
+    pub fn set_ink_fn(&mut self, f: impl Fn(&str) -> (f32, f32) + Send + 'static) {
+        self.ink_fn = Some(Box::new(f));
+        self.ink_cache.borrow_mut().clear();
+    }
+
+    /// 该字符串的实际墨迹 (上缘, 下缘)；量不出字形时退回采样值。
+    ///
+    /// 采样值是固定字集的最大值，逐串用实际字形量才能让注音与底字的
+    /// 视觉间距处处一致（否则有的行偏松、有的行偏紧）。
+    pub fn string_ink(&self, text: &str) -> (f32, f32) {
+        if text.is_empty() {
+            return (self.ink_ascent, self.ink_descent);
+        }
+        if let Some(v) = self.ink_cache.borrow().get(text) {
+            return *v;
+        }
+        let f = match &self.ink_fn {
+            Some(f) => f,
+            None => return (self.ink_ascent, self.ink_descent),
+        };
+        let (a, d) = f(text);
+        let v = if a <= 0.0 && d <= 0.0 {
+            (self.ink_ascent, self.ink_descent)
+        } else {
+            (if a > 0.0 { a } else { self.ink_ascent }, d)
+        };
+        self.ink_cache.borrow_mut().insert(text.to_string(), v);
+        v
     }
 
     /// 单字宽度（查缓存，缺失时量一次并填缓存；零宽字符直接给 0，不发起量宽）。

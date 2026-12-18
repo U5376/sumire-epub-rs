@@ -17,9 +17,6 @@ pub use metrics::{StyleMetrics, StyleMap};
 /// 断行比较的容差（宽度超出 0.5px 以内不换行）。
 pub const EPS: f32 = 0.5;
 
-/// 注音最多能把行顶抬高「行高」的这个比例；超出的注音带允许与上一行底部留白重叠。
-pub const RUBY_TOP_RATIO: f32 = 0.4;
-
 /// 行首禁则：这些字符不出现在行首。
 pub const NO_START: &str = "、。，．,.!?！？：；:;)]}）〕】》」』〉”’々〻…―ー～%‰℃";
 /// 行尾禁则：这些字符不留在行尾。
@@ -764,6 +761,7 @@ impl LayoutEngine {
             cells: Vec::new(),
             x: pad_x,
             y: pad_y,
+            prev_text_bottom: None,
             last_char: '\0',
             run_text: String::new(),
             run_len: 0,
@@ -799,6 +797,9 @@ struct LineBuilder<'a> {
     cells: Vec<Cell>,
     x: f32,
     y: f32,
+    /// 上一行正文的底边（无正文的空行为 `None`）：注音带不许压到上一行的正文，
+    /// 段内自动换行时只能把本行撑高。
+    prev_text_bottom: Option<f32>,
     last_char: char,
     run_text: String,
     run_len: usize,
@@ -850,50 +851,89 @@ impl<'a> LineBuilder<'a> {
     }
 
     /// 收掉当前行：有 cell 就成行，空行按 blank_at 记一个可点击偏移。
-    fn flush_line(&mut self, blank_at: Option<usize>) {
+    /// `hard` 表示这行是被硬换行（`<br>` / 段落结束）收掉的，下一行属于新段落。
+    fn flush_line(&mut self, blank_at: Option<usize>, hard: bool) {
         self.flush_run();
         if self.cells.is_empty() {
             if blank_at.is_none() {
                 return;
             }
             let cells = Vec::new();
-            self.y = self.finish_line(cells, blank_at);
+            self.y = self.finish_line(cells, blank_at, hard);
             self.x = self.pad_x;
             self.run_w = 0.0;
             return;
         }
         let cells = std::mem::take(&mut self.cells);
-        self.y = self.finish_line(cells, blank_at);
+        self.y = self.finish_line(cells, blank_at, hard);
         self.x = self.pad_x;
         self.run_w = 0.0;
     }
 
-    fn rt_ascent(&self, _b: &InlineBox) -> f32 {
+    /// 解析注音实际使用的样式名（粗体底字用 rt_bold，与 `box_width` 同口径）。
+    fn rt_style_name(&self, style: &str) -> &str {
+        let base = if self.engine.styles.contains_key(style) {
+            style
+        } else {
+            "base"
+        };
+        if is_bold_style(base) && self.engine.styles.contains_key("rt_bold") {
+            return "rt_bold";
+        }
+        if self.engine.styles.contains_key(self.rt_style) {
+            self.rt_style
+        } else if self.engine.styles.contains_key("rt") {
+            "rt"
+        } else {
+            "base"
+        }
+    }
+
+    /// 底字样式的墨迹上缘（基线之上）；`text` 非空时按实际字形量，否则用采样值。
+    fn ink_ascent(&self, style: &str, text: &str) -> f32 {
         self.engine
-            .styles
-            .get("rt")
-            .or_else(|| self.engine.styles.get("base"))
-            .map(|m| m.ascent)
+            .style_metrics(style)
+            .map(|m| m.string_ink(text).0)
             .unwrap_or(self.ascent)
     }
 
+    /// 注音样式的墨迹上缘 / 下缘（相对基线，正值）；按实际注音字形量。
+    fn rt_ink(&self, style: &str, text: &str) -> (f32, f32) {
+        self.engine
+            .style_metrics(self.rt_style_name(style))
+            .map(|m| m.string_ink(text))
+            .unwrap_or((self.ascent, self.descent))
+    }
+
+    /// 注音墨迹带在基线之上的总高：底字墨迹上缘 + 间隙 + 注音墨迹高。
+    ///
+    /// 按墨迹（而不是字身 ascent + 字身 descent）算，注音才贴着正文排；
+    /// 字身盒比墨迹高出 20% 以上，按字身排会在注音与底字之间空出半行。
+    ///
+    /// 这里用采样墨迹（字集最大值）而不是逐串实测值：采样值对所有注音行都一样，
+    /// 行高才处处一致（逐串量会让行高随注音字形起伏，行距忽松忽紧）。
+    fn ruby_band(&self, style: &str) -> f32 {
+        let (ra, rd) = self
+            .engine
+            .style_metrics(self.rt_style_name(style))
+            .map(|m| (m.ink_ascent, m.ink_descent))
+            .unwrap_or((self.ascent, self.descent));
+        let ba = self
+            .engine
+            .style_metrics(style)
+            .map(|m| m.ink_ascent)
+            .unwrap_or(self.ascent);
+        ba + self.ruby_gap + rd + ra
+    }
+
     /// 取原子盒（注音/图片/分隔线）宽度：首次计算后缓存到盒子上。
-    fn box_width(&self, b: &mut InlineBox, style: &str, rt_style: &str) -> f32 {
-        let mut default_style = style;
-        if !self.engine.styles.contains_key(default_style) {
-            default_style = "base";
-        }
-        let mut rt_style = rt_style;
-        if is_bold_style(default_style) && self.engine.styles.contains_key("rt_bold") {
-            rt_style = "rt_bold";
-        }
-        if !self.engine.styles.contains_key(rt_style) {
-            rt_style = if self.engine.styles.contains_key("rt") {
-                "rt"
-            } else {
-                "base"
-            };
-        }
+    fn box_width(&self, b: &mut InlineBox, style: &str, _rt_style: &str) -> f32 {
+        let default_style = if self.engine.styles.contains_key(style) {
+            style
+        } else {
+            "base"
+        };
+        let rt_style = self.rt_style_name(default_style);
         if b.width != 0.0 {
             return b.width;
         }
@@ -924,7 +964,12 @@ impl<'a> LineBuilder<'a> {
     }
 
     /// 收尾一行：定基线/行高/注音上浮空间，写入 Line 并返回下一行的 y。
-    fn finish_line(&mut self, mut cells: Vec<Cell>, blank_at: Option<usize>) -> f32 {
+    fn finish_line(
+        &mut self,
+        mut cells: Vec<Cell>,
+        blank_at: Option<usize>,
+        hard: bool,
+    ) -> f32 {
         let y = self.y;
         let mut ascent = self.ascent;
         let mut descent = self.descent;
@@ -949,16 +994,19 @@ impl<'a> LineBuilder<'a> {
         let half_gap = extra_gap / 2.0;
         let mut extra_top = half_gap;
         let extra_bottom = half_gap;
-        // 注音带：先吃行距余量，剩下的按行高的一定比例抬高行顶，超出部分
-        // 允许与上一行底部的留白（descent 区）重叠。否则只要行内出现注音，
-        // 该行行高就会翻一倍，段落之间看起来像多插了一个空行。
-        let ruby_cap = half_gap + linespace * RUBY_TOP_RATIO;
+        // 注音带：按墨迹高度整体排进本行（行顶抬高注音带越出行顶的那部分）。
+        // 段内自动换行与段落首行用同一套规则，注音行的行高处处一致；
+        // 只有上一行的墨迹（图片/分隔线等）伸到本行行顶以下时，才额外再抬高，
+        // 保证注音带顶不压到上一行墨迹。
+        let clearance = match self.prev_text_bottom {
+            Some(pb) => (pb + 2.0 - y).max(0.0),
+            None => 0.0,
+        };
         for cell in &cells {
             if cell.kind == CellKind::Box {
                 if let Some(b) = &cell.r#box {
                     if b.kind == BoxKind::Ruby && !b.rt_text.is_empty() {
-                        let need = b.rt_height + self.ruby_gap;
-                        let want = need.min(ruby_cap);
+                        let want = (self.ruby_band(&cell.style) - ascent).max(0.0) + clearance;
                         if want > extra_top {
                             extra_top = want;
                         }
@@ -1004,8 +1052,15 @@ impl<'a> LineBuilder<'a> {
                     cell.top = baseline - ascent;
                     cell.bottom = baseline + descent;
                 } else {
-                    let rt_top = baseline - ascent - self.ruby_gap - b.rt_height;
-                    cell.rt_baseline = rt_top + self.rt_ascent(&b);
+                    // 注音墨迹底边压在底字墨迹顶边之上 `ruby_gap` 处：
+                    // rt 基线 = 底字墨迹顶 - 间隙 - 注音墨迹下缘，盒顶即墨迹上缘。
+                    let (ra, rd) = self.rt_ink(&cell.style, &b.rt_text);
+                    let rt_top = baseline
+                        - self.ink_ascent(&cell.style, &b.base_text)
+                        - self.ruby_gap
+                        - rd
+                        - ra;
+                    cell.rt_baseline = rt_top + ra;
                     cell.top = rt_top;
                     cell.bottom = baseline + descent;
                 }
@@ -1035,17 +1090,10 @@ impl<'a> LineBuilder<'a> {
                             .map_or(false, |b| b.kind == BoxKind::Ruby && !b.rt_text.is_empty())
                 });
                 let (need, dot_off) = if has_ruby {
-                    // 着重点要落在注音带里，注音带高度按字身高度算（与 rt_height 同口径）。
-                    let rt_ls = self
-                        .engine
-                        .styles
-                        .get("rt")
-                        .map(|m| m.ascent + m.descent)
-                        .unwrap_or(linespace);
-                    (
-                        y + self.ruby_gap + rt_ls / 2.0 + emph_r + 1.0,
-                        self.ruby_gap + rt_ls / 2.0,
-                    )
+                    // 着重点落在注音带正中：注音带顶就是行顶，从行顶往下半个注音带高。
+                    let (ra, rd) = self.rt_ink(self.default_style, "");
+                    let off = ((baseline - ascent - y) - (ra + rd) / 2.0).max(0.0);
+                    (y + emph_r + 1.0, off)
                 } else {
                     (y + emph_r * 2.0 + 2.0, emph_r + 1.0)
                 };
@@ -1065,6 +1113,28 @@ impl<'a> LineBuilder<'a> {
                 emph_y = baseline - ascent - dot_off;
             }
         }
+        // 记下本行正文的墨迹底边：下一行的注音带据此判断能上浮多少。
+        // 正文按基线算（CJK 字形基本贴基线收笔，只让到 descent 里仍会蹭到字），
+        // 图片 / 分隔线按盒底边算；空行与硬换行后的新段落记 None（头顶是段间距）。
+        let mut ink_bottom: Option<f32> = None;
+        for c in &cells {
+            let bottom = if c.kind == CellKind::Box {
+                match &c.r#box {
+                    Some(b) if b.kind != BoxKind::Ruby => c.bottom,
+                    _ => baseline,
+                }
+            } else {
+                if c.text.is_empty() {
+                    continue;
+                }
+                baseline
+            };
+            ink_bottom = Some(match ink_bottom {
+                Some(v) => v.max(bottom),
+                None => bottom,
+            });
+        }
+        self.prev_text_bottom = if hard { None } else { ink_bottom };
         let height = extra_top + linespace + extra_bottom;
         let (start, end) = if !cells.is_empty() {
             (cells[0].start, cells[cells.len() - 1].end)
@@ -1102,14 +1172,14 @@ impl<'a> LineBuilder<'a> {
                 self.flush_run();
                 if bx.kind == BoxKind::Hr {
                     if !self.cells.is_empty() {
-                        self.flush_line(None);
+                        self.flush_line(None, true);
                     }
                     bx.width = (self.limit - self.pad_x).max(1.0);
                 }
                 let st = self.style_at(i);
                 let w = self.box_width(&mut bx, &st, self.rt_style);
                 if !self.cells.is_empty() && self.x + w > self.limit + EPS {
-                    self.flush_line(None);
+                    self.flush_line(None, false);
                 }
                 let span = bx.span;
                 let cell = Cell::atomic(self.x, w, bx.offset, bx.offset + span, st, bx);
@@ -1132,9 +1202,9 @@ impl<'a> LineBuilder<'a> {
                         self.default_style.to_string(),
                         String::new(),
                     ));
-                    self.flush_line(None);
+                    self.flush_line(None, true);
                 } else {
-                    self.flush_line(Some(i));
+                    self.flush_line(Some(i), true);
                 }
                 i += 1;
                 self.last_char = '\0';
@@ -1204,7 +1274,7 @@ impl<'a> LineBuilder<'a> {
                             && !NO_END.contains(self.last_char)
                         {
                             self.flush_run();
-                            self.flush_line(None);
+                            self.flush_line(None, false);
                         }
                         if self.run_len > 0 && self.run_style != st {
                             self.flush_run();
@@ -1254,14 +1324,14 @@ impl<'a> LineBuilder<'a> {
                             piece.clone(),
                         ));
                         self.x += w;
-                        self.flush_line(None);
+                        self.flush_line(None, false);
                         pos = nxt;
                         continue;
                     }
                     let first = piece.chars().next().unwrap_or('\0');
                     if !NO_START.contains(first) && !NO_END.contains(self.last_char) {
                         self.flush_run();
-                        self.flush_line(None);
+                        self.flush_line(None, false);
                     }
                 }
                 if self.run_len > 0 && self.run_style != st {
@@ -1280,7 +1350,7 @@ impl<'a> LineBuilder<'a> {
             }
             i = j;
         }
-        self.flush_line(None);
+        self.flush_line(None, true);
     }
 }
 
@@ -1319,7 +1389,16 @@ mod tests {
     }
 
     fn layout(text: &str, boxes: Vec<InlineBox>, ranges: Vec<(usize, usize, String)>) -> Layout {
-        let engine = LayoutEngine::new(styles());
+        layout_with(styles(), text, boxes, ranges)
+    }
+
+    fn layout_with(
+        styles: StyleMap,
+        text: &str,
+        boxes: Vec<InlineBox>,
+        ranges: Vec<(usize, usize, String)>,
+    ) -> Layout {
+        let engine = LayoutEngine::new(styles);
         let chars: Vec<char> = text.chars().collect();
         engine.layout(
             &chars,
@@ -1366,28 +1445,125 @@ mod tests {
         assert!((cell.width - 26.67).abs() < 0.01);
     }
 
-    /// 注音盒抬高行顶：rt_top = baseline - ascent - gap - rt_height。
-    /// 抬高量受 RUBY_TOP_RATIO 限制，超出的注音带与上一行底部留白重叠，避免行高翻倍。
+    /// 注音盒抬高行顶：rt_top = baseline - 底字墨迹顶 - gap - 注音墨迹高。
+    /// 注音带整体排进本行（行顶抬到注音带顶），行高只多出注音带越出字身的那部分。
     #[test]
     fn ruby_box_raises_line_top() {
         let lay = layout("\u{fffc}", vec![InlineBox::ruby(0, "雨", "あめ")], Vec::new());
         let line = &lay.lines[0];
         let cell = &line.cells[0];
         let b = cell.r#box.as_ref().unwrap();
+        // 测试样式墨迹 = 字身高度：盒顶 = 基线 - 底字墨迹顶(16) - gap(1) - rt 墨迹高(12)
         let expect_top = line.baseline - 16.0 - 1.0 - b.rt_height;
         assert!((cell.top - expect_top).abs() < 0.01);
-        // 行高 = 行距 + 受限的注音抬高量：不能随注音带完整高度翻倍。
-        let normal = 21.85;
-        let cap = normal * RUBY_TOP_RATIO;
+        // 注音带顶正好落在行顶：行高只多出注音带越出字身 ascent 的那部分。
         assert!(
-            line.height <= normal + cap + 0.01,
-            "注音行高 {} 超过上限 {}",
-            line.height,
-            normal + cap
+            (cell.top - line.y_top).abs() < 0.01,
+            "注音带顶 {} 应贴行顶 {}",
+            cell.top,
+            line.y_top
         );
-        assert!(line.height > normal, "注音行仍需略微加高");
-        // 注音带顶可以越出行顶（与上一行底部留白重叠）
-        assert!(cell.top <= line.y_top + 0.01);
+        let normal = 21.85;
+        let band = 1.0 + b.rt_height;
+        assert!(
+            (line.height - (normal + band)).abs() < 0.01,
+            "注音行高 {} 应为 {}",
+            line.height,
+            normal + band
+        );
+    }
+
+    /// 段内自动换行的注音行：上一行正文就在头顶，注音带不许压上去，
+    /// 只能把本行撑高（行高变大，注音带顶仍在上一行正文之下）。
+    #[test]
+    fn wrapped_ruby_line_does_not_overlap_previous_text() {
+        let text = format!("{}\u{fffc}{}", "甲".repeat(36), "乙".repeat(8));
+        let lay = layout(
+            &text,
+            vec![InlineBox::ruby(36, "雨", "あめ")],
+            Vec::new(),
+        );
+        assert!(lay.lines.len() >= 2, "样本必须换行");
+        let prev = &lay.lines[0];
+        let cur = &lay.lines[1];
+        let ruby = cur
+            .cells
+            .iter()
+            .find(|c| {
+                c.r#box
+                    .as_ref()
+                    .is_some_and(|b| b.kind == BoxKind::Ruby && !b.rt_text.is_empty())
+            })
+            .expect("换行行首应为注音盒");
+        assert!(
+            ruby.top >= prev.baseline - 0.01,
+            "注音带顶 {} 压到了上一行正文基线 {}",
+            ruby.top,
+            prev.baseline
+        );
+        // 撑高后行高必须大于普通行，注音带才装得进本行。
+        let normal = 21.85;
+        assert!(
+            cur.height > normal + 0.5,
+            "注音行高 {} 没撑开，注音带无处安放",
+            cur.height
+        );
+    }
+
+    /// 段落（硬换行）首行带注音 vs 段内自动换行带注音：两种情形行高必须一致，
+    /// 否则相邻注音行的注音与底字间距、行距看上去一高一低。
+    #[test]
+    fn ruby_line_height_same_wrapped_or_paragraph_start() {
+        // 真实字体的字身 ascent/descent 比字形墨迹大得多（为符号/变音留余量），
+        // 这里按实测墨迹重建样式：注音带必须按墨迹排，rt 才会贴着 rb。
+        fn styles_with_ink() -> StyleMap {
+            let mut m = styles();
+            m.get_mut("base").unwrap().set_ink(12.8, 1.6);
+            m.get_mut("rt").unwrap().set_ink(8.0, 1.0);
+            m
+        }
+        let wrapped = format!("{}\u{fffc}{}", "甲".repeat(36), "乙".repeat(8));
+        let lay1 = layout_with(
+            styles_with_ink(),
+            &wrapped,
+            vec![InlineBox::ruby(36, "雨", "あめ")],
+            Vec::new(),
+        );
+        assert!(lay1.lines.len() >= 2, "样本必须换行");
+        let para = format!("{}\n\u{fffc}", "甲".repeat(8));
+        let lay2 = layout_with(
+            styles_with_ink(),
+            &para,
+            vec![InlineBox::ruby(9, "雨", "あめ")],
+            Vec::new(),
+        );
+        assert_eq!(lay2.lines.len(), 2, "硬换行必须分成两行");
+        let h1 = lay1.lines[1].height;
+        let h2 = lay2.lines[1].height;
+        assert!(
+            (h1 - h2).abs() < 0.01,
+            "段内换行注音行高 {h1} 与段首注音行高 {h2} 不一致"
+        );
+        // 行高一致还不够：注音与底字之间的实际间距也必须一样。
+        for (name, lay) in [("段内换行", &lay1), ("段首", &lay2)] {
+            let line = &lay.lines[1];
+            let cell = line
+                .cells
+                .iter()
+                .find(|c| {
+                    c.r#box
+                        .as_ref()
+                        .is_some_and(|b| b.kind == BoxKind::Ruby && !b.rt_text.is_empty())
+                })
+                .expect("第二行应有注音盒");
+            let base_ink_top = line.baseline - 12.8;
+            let rt_ink_bottom = cell.rt_baseline + 1.0;
+            let gap = base_ink_top - rt_ink_bottom;
+            assert!(
+                (gap - 1.0).abs() < 0.01,
+                "{name}的 rt 与 rb 墨迹间距为 {gap}，应与 ruby_gap=1.0 一致"
+            );
+        }
     }
 
     /// 选区带按字号贴基线：不覆盖整行行距余量，底端略低于基线。

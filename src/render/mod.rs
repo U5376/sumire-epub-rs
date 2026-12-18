@@ -17,6 +17,11 @@ use crate::text::{is_zero_w, ReaderView};
 
 pub const H_SCALES: [f32; 6] = [1.45, 1.30, 1.18, 1.10, 1.04, 1.0];
 
+/// 单字墨迹缓存键：(字号位模式, 字符)。跨样式共享，同一字号只量一次。
+type CharInkKey = (u32, char);
+/// 单字墨迹缓存值：(上缘, 下缘)（相对基线，正值）。
+type CharInkMap = Arc<Mutex<HashMap<CharInkKey, (f32, f32)>>>;
+
 /// 弹注锚点（iReader 风格）的蓝色：文字与下划线同色。
 pub const NOTE_BLUE: [u8; 3] = [26, 106, 194];
 
@@ -30,6 +35,10 @@ pub fn py_round(v: f32) -> f32 {
         f
     }
 }
+
+/// 插图缓存预算（按显示尺寸的 RGBA 字节数计）。整本图的插图远超这个量，
+/// 预算给足一些，往前翻时才不会把刚看过的图淘汰掉又去重解码。
+const IMG_BUDGET: usize = 192 << 20;
 
 pub struct Renderer {
     pub fonts: Arc<glyph::Fonts>,
@@ -98,6 +107,17 @@ fn scale_of(fr: &Frame) -> f32 {
         fr.scale
     } else {
         1.0
+    }
+}
+
+/// 插图缓存键：图源 + 目标像素尺寸 + 主题墨迹化参数。
+fn image_key(src: &str, tw: u32, th: u32, ink: Option<([u8; 3], [u8; 3])>) -> String {
+    match ink {
+        Some((fg, bg)) => format!(
+            "{}|{}x{}|i{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+            src, tw, th, fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
+        ),
+        None => format!("{}|{}x{}", src, tw, th),
     }
 }
 
@@ -237,6 +257,43 @@ impl Renderer {
         }
     }
 
+    /// 预解码一批插图：只把后台队列填上（不产出纹理），供跨章翻页前把
+    /// 邻章边界页的插图提前解好，翻过去时不会一页一停地等图。
+    /// `srcs` 为 (图源, 目标宽, 目标高)，缓存键与 `image()` 同口径。
+    pub fn prewarm_images(
+        &mut self,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        ink: Option<([u8; 3], [u8; 3])>,
+        srcs: &[(String, u32, u32)],
+    ) -> bool {
+        let mut queued = false;
+        for (src, tw, th) in srcs {
+            let (tw, th) = ((*tw).max(1), (*th).max(1));
+            let key = image_key(src, tw, th, ink);
+            if self.images.contains_key(&key) || self.img_pending.iter().any(|k| k == &key) {
+                continue;
+            }
+            let bytes = match load(src) {
+                Some(b) => b,
+                None => continue,
+            };
+            let ready = self.img_ready.clone();
+            let tx = self.img_tx.get_or_insert_with(|| spawn_img_worker(ready));
+            let job = ImgJob {
+                key: key.clone(),
+                bytes,
+                ink,
+                tw,
+                th,
+            };
+            if tx.send(job).is_ok() {
+                self.img_pending.push(key);
+                queued = true;
+            }
+        }
+        queued
+    }
+
     /// 把后台线程解好的插图收进缓存，返回这一轮是否收到新图。
     pub fn poll_images(&mut self) -> bool {
         let batch = match self.img_ready.lock() {
@@ -262,7 +319,7 @@ impl Renderer {
                 self.img_bytes += pm.width() as usize * pm.height() as usize * 4;
             }
             self.img_order.push(key.clone());
-            while self.img_bytes > 96 << 20 && self.img_order.len() > 1 {
+            while self.img_bytes > IMG_BUDGET && self.img_order.len() > 1 {
                 let old = self.img_order.remove(0);
                 if let Some(Some(pm)) = self.images.remove(&old) {
                     self.img_bytes = self
@@ -319,14 +376,49 @@ impl Renderer {
             pxmap.insert(format!("h{}", i + 1), h_pt * pt);
         }
         let mut map: StyleMap = HashMap::new();
+        let char_ink: CharInkMap = Arc::new(Mutex::new(HashMap::new()));
         for (name, px) in pxmap.iter() {
             let fonts = self.fonts.clone();
             let p = *px;
             let ascent = fonts.ascent_at(p);
             let descent = -fonts.descent_at(p);
             let linespace = (ascent + descent + fonts.line_gap_at(p)) * spacing;
-            let m = StyleMetrics::new(p, ascent, descent, linespace, move |t: &str| {
+            let (ink_asc, ink_desc) = fonts.ink_extents(p);
+            let mut m = StyleMetrics::new(p, ascent, descent, linespace, move |t: &str| {
                 measure(&fonts, p, t)
+            });
+            m.set_ink(ink_asc, ink_desc);
+            let ink_fonts = self.fonts.clone();
+            let ink_cache = char_ink.clone();
+            m.set_ink_fn(move |t: &str| {
+                let mut a = 0.0f32;
+                let mut d = 0.0f32;
+                for ch in t.chars() {
+                    if ch.is_whitespace() || is_zero_w(ch) {
+                        continue;
+                    }
+                    let key = (p.to_bits(), ch);
+                    let (ca, cd) = {
+                        let mut g = ink_cache.lock().unwrap_or_else(|e| e.into_inner());
+                        match g.get(&key) {
+                            Some(v) => *v,
+                            None => {
+                                let v = ink_fonts
+                                    .outline_at(p, ch)
+                                    .map(|q| {
+                                        let b = q.bounds();
+                                        (-b.top(), b.bottom())
+                                    })
+                                    .unwrap_or((0.0, 0.0));
+                                g.insert(key, v);
+                                v
+                            }
+                        }
+                    };
+                    a = a.max(ca);
+                    d = d.max(cd);
+                }
+                (a, d)
             });
             map.insert(name.clone(), m);
         }
@@ -370,31 +462,32 @@ impl Renderer {
         tw: u32,
         th: u32,
     ) -> Option<(Rc<Pixmap>, bool)> {
-        let key = match ink {
-            Some((fg, bg)) => format!(
-                "{}|{}x{}|i{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
-                src, tw, th, fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
-            ),
-            None => format!("{}|{}x{}", src, tw, th),
-        };
+        let key = image_key(src, tw, th, ink);
         self.poll_images();
         if let Some(v) = self.images.get(&key) {
             let opaque = self.img_flags.get(&key).copied().unwrap_or(false);
+            // 命中的图挪到淘汰队尾：刚看过的插图不该被下一张新图挤掉，
+            // 否则往前翻一页就得重新解码，看起来就是「图没全加载、往前翻不顺」。
+            if let Some(pos) = self.img_order.iter().position(|k| k == &key) {
+                let k = self.img_order.remove(pos);
+                self.img_order.push(k);
+            }
             return v.clone().map(|pm| (pm, opaque));
         }
+        let bytes = match load(src) {
+            Some(b) => b,
+            // 读不到图（损坏条目 / 缺文件）：按无图处理，别把这一页永远挂在等待表里。
+            None => {
+                self.images.insert(key.clone(), None);
+                self.img_flags.insert(key, false);
+                return None;
+            }
+        };
         // 预载渲染：解码丢给后台线程，本帧先不画这张图，等图好了再重画一次。
-        // 这样翻页动画里不会有几百毫秒的同步解码。小图（行内图标 / gaiji）解码
-        // 只要几毫秒，为它闪一帧空洞不划算，仍旧当场解码。
-        if self.async_imgs && tw as u64 * th as u64 > 200_000 {
-            let bytes = match load(src) {
-                Some(b) => b,
-                // 读不到图（损坏条目 / 缺文件）：按无图处理，别把这一页永远挂在等待表里。
-                None => {
-                    self.images.insert(key.clone(), None);
-                    self.img_flags.insert(key, false);
-                    return None;
-                }
-            };
+        // 这样翻页动画里不会有几百毫秒的同步解码。行内小图标 / gaiji 解码只要
+        // 几毫秒，为它闪一帧空洞不划算，仍旧当场解码；但源文件本身很大时
+        // （大图缩成小尺寸显示）解码仍要几十上百毫秒，一样得丢给后台。
+        if self.async_imgs && (tw as u64 * th as u64 > 200_000 || bytes.len() > 256_000) {
             let queued = if self.img_pending.iter().any(|k| k == &key) {
                 true
             } else {
@@ -423,7 +516,7 @@ impl Renderer {
             self.img_missed = true;
             return None;
         }
-        let (p, opaque) = match load(src).and_then(|b| decode_pixmap_op(&b, ink)) {
+        let (p, opaque) = match decode_pixmap_op(&bytes, ink) {
             Some((p, o)) => (resize_pixmap(&p, tw, th), o),
             None => (None, false),
         };
@@ -432,8 +525,8 @@ impl Renderer {
             self.img_bytes += pm.width() as usize * pm.height() as usize * 4;
         }
         self.img_order.push(key.clone());
-        // 预算 96MB：一本书的插图远超这个量，按插入顺序淘汰最旧的，不做整表清空。
-        while self.img_bytes > 96 << 20 && self.img_order.len() > 1 {
+        // 预算见 IMG_BUDGET：一本书的插图远超这个量，按插入顺序淘汰最旧的，不做整表清空。
+        while self.img_bytes > IMG_BUDGET && self.img_order.len() > 1 {
             let old = self.img_order.remove(0);
             if let Some(Some(pm)) = self.images.remove(&old) {
                 self.img_bytes = self
@@ -1045,18 +1138,36 @@ impl Renderer {
     }
 }
 
-/// 起一条后台解码线程：一次只做一张图，做完把结果塞回 UI 线程。
+/// 起后台解码线程：多条线程并行解码（队列 FIFO），做完把结果塞回 UI 线程。
+/// 彩页章节连续几页都是大图，单线程排队解码会让翻页一页一停地等图。
 fn spawn_img_worker(ready: Arc<Mutex<Vec<(String, Option<(Pixmap, bool)>)>>>) -> Sender<ImgJob> {
     let (tx, rx) = mpsc::channel::<ImgJob>();
-    std::thread::spawn(move || {
-        while let Ok(job) = rx.recv() {
+    let rx = Arc::new(Mutex::new(rx));
+    let n = (std::thread::available_parallelism()
+        .map(|v| v.get())
+        .unwrap_or(4)
+        / 2)
+        .clamp(1, 2);
+    for _ in 0..n {
+        let rx = rx.clone();
+        let ready = ready.clone();
+        std::thread::spawn(move || loop {
+            // 取任务时短暂持锁，解码期间不占锁，几条线程才能真正并行。
+            let job = match rx.lock() {
+                Ok(g) => g.recv(),
+                Err(_) => break,
+            };
+            let job = match job {
+                Ok(j) => j,
+                Err(_) => break,
+            };
             let p = decode_pixmap_op(&job.bytes, job.ink)
                 .and_then(|(p, o)| resize_pixmap(&p, job.tw, job.th).map(|r| (r, o)));
             if let Ok(mut q) = ready.lock() {
                 q.push((job.key, p));
             }
-        }
-    });
+        });
+    }
     tx
 }
 

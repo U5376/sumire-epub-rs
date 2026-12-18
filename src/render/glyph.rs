@@ -304,6 +304,24 @@ impl Fonts {
         self.cjk.as_scaled(s).ascent()
     }
 
+    /// 采样一组代表字形，返回该字号下字形的墨迹上缘 / 下缘（相对基线，均为正值）。
+    ///
+    /// 字身 ascent 比真实墨迹高出 20% 以上（字体为容纳符号/变音留的余量），
+    /// 注音带按字身排会在注音与正文之间空出一大截；排版端用这里的实测值定位注音。
+    pub fn ink_extents(&self, px: f32) -> (f32, f32) {
+        const SAMPLE: &[char] = &['漢', 'あ', 'ゃ', 'ふ', 'A', 'ー', '。'];
+        let mut asc = 0.0f32;
+        let mut desc = 0.0f32;
+        for &ch in SAMPLE {
+            if let Some(p) = self.outline_at(px, ch) {
+                let b = p.bounds();
+                asc = asc.max(-b.top());
+                desc = desc.max(b.bottom());
+            }
+        }
+        (asc, desc)
+    }
+
     pub fn descent_at(&self, px: f32) -> f32 {
         let s = em_scale(&self.cjk, px);
         self.cjk.as_scaled(s).descent()

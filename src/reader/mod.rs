@@ -1369,6 +1369,22 @@ impl Reader {
         ))
     }
 
+    /// 选区所有行矩形的并集（排版坐标）：浮窗靠它避让，别压住选区。
+    pub fn selection_rect(&self) -> Option<(f32, f32, f32, f32)> {
+        let (a, b) = self.sel?;
+        let rects = self.layout.rects_for_range(a, b);
+        let first = *rects.first()?;
+        let (mut x0, mut y0) = (first.0, first.1);
+        let (mut x1, mut y1) = (first.0 + first.2, first.1 + first.3);
+        for r in &rects[1..] {
+            x0 = x0.min(r.0);
+            y0 = y0.min(r.1);
+            x1 = x1.max(r.0 + r.2);
+            y1 = y1.max(r.1 + r.3);
+        }
+        Some((x0, y0, x1 - x0, y1 - y0))
+    }
+
     pub fn selection_text(&self) -> String {
         match self.sel {
             Some(s) => selection::selection_text(&self.view, s),
@@ -1384,6 +1400,164 @@ mod tests {
     use crate::render::glyph;
 
     const BOOK: &str = "dist/books/混合测试用.epub";
+    /// 用户反馈注音间距问题的真实书（只存在于 release 目录）。
+    const BOOK_REAL: &str =
+        "target/release/books/[佐伯さん] お隣の天使様にいつの間にか駄目人間にされていた件　椎名真昼ｓｉｄｅ (GA文庫).epub";
+
+    /// 真实书里逐行核对：注音墨迹底边到正文墨迹顶边的距离必须处处等于 `RUBY_GAP`，
+    /// 段内自动换行与段落首行不能有差别（用户反馈段内换行的注音偏高就是这里不一致）。
+    #[test]
+    fn ruby_gap_uniform_across_all_lines() {
+        let mut r = match reader_of(BOOK_REAL, 600.0, 800.0)
+            .or_else(|| reader_of(BOOK, 600.0, 800.0))
+        {
+            Some(r) => r,
+            None => return,
+        };
+        let mut checked = 0usize;
+        let mut soft = (0usize, f32::MAX, f32::MIN);
+        let mut hard = (0usize, f32::MAX, f32::MIN);
+        for ch in 0..r.book.chapters.len() {
+            if !r.load_chapter(ch) {
+                continue;
+            }
+            let lines = r.layout.lines.clone();
+            for (li, line) in lines.iter().enumerate() {
+                let base_ink_top = |style: &str, text: &str| {
+                    r.styles
+                        .get(style)
+                        .map(|m| m.string_ink(text).0)
+                        .unwrap_or(0.0)
+                };
+                let rt_ink_desc = |style: &str, text: &str| {
+                    let rt = if style.contains("bold") && r.styles.contains_key("rt_bold") {
+                        "rt_bold"
+                    } else if r.styles.contains_key("rt") {
+                        "rt"
+                    } else {
+                        "base"
+                    };
+                    r.styles
+                        .get(rt)
+                        .map(|m| m.string_ink(text).1)
+                        .unwrap_or(0.0)
+                };
+                let mut line_gap: Option<f32> = None;
+                for cell in &line.cells {
+                    let b = match &cell.r#box {
+                        Some(b) if b.kind == BoxKind::Ruby && !b.rt_text.is_empty() => b,
+                        _ => continue,
+                    };
+                    let gap = (line.baseline - base_ink_top(&cell.style, &b.base_text))
+                        - (cell.rt_baseline + rt_ink_desc(&cell.style, &b.rt_text));
+                    line_gap = Some(gap);
+                    checked += 1;
+                }
+                let gap = match line_gap {
+                    Some(g) => g,
+                    None => continue,
+                };
+                // 段内换行：上一行与本行文本偏移相接且中间没有硬换行；否则视为段落首行。
+                let is_soft = li > 0
+                    && lines[li - 1].end >= line.start
+                    && line.start > 0
+                    && r.view.text.get(line.start - 1) != Some(&'\n');
+                let slot = if is_soft { &mut soft } else { &mut hard };
+                slot.0 += 1;
+                slot.1 = slot.1.min(gap);
+                slot.2 = slot.2.max(gap);
+                assert!(
+                    (gap - RUBY_GAP).abs() < 0.05,
+                    "第 {ch} 章第 {li} 行注音间距 {gap} != {RUBY_GAP}（{}）",
+                    if is_soft { "段内换行" } else { "段落首行" }
+                );
+            }
+        }
+        assert!(checked > 0, "样本里应存在注音行");
+        println!(
+            "注音盒 {checked} 个；段内换行 {:?}；段落首行 {:?}（章数 {}）",
+            soft,
+            hard,
+            r.book.chapters.len()
+        );
+        if soft.0 > 0 && hard.0 > 0 {
+            assert!(
+                (soft.2 - hard.2).abs() < 0.05 && (soft.1 - hard.1).abs() < 0.05,
+                "段内换行注音间距 {:?} 与段落首行 {:?} 不一致",
+                soft,
+                hard
+            );
+        }
+    }
+
+    /// 逐字形核对「视觉」注音间距：排版按实际字形墨迹落位，
+    /// 每个注音盒的 rt 墨迹底边到 rb 墨迹顶边都应等于 `RUBY_GAP`。
+    /// 用采样墨迹（字集最大值）落位时这里会出现 1~4px 的波动，肉眼看就是有的行偏松。
+    #[test]
+    fn ruby_visual_gap_uniform() {
+        let mut r = match reader_of(BOOK_REAL, 600.0, 800.0)
+            .or_else(|| reader_of(BOOK, 600.0, 800.0))
+        {
+            Some(r) => r,
+            None => return,
+        };
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
+            Some(f) => f,
+            None => return,
+        };
+        let base_px = r.styles.get("base").map(|m| m.px).unwrap_or(25.0);
+        let rt_px = r.styles.get("rt").map(|m| m.px).unwrap_or(21.0);
+        let ink = |px: f32, s: &str| -> (f32, f32) {
+            let mut a = 0.0f32;
+            let mut d = 0.0f32;
+            for ch in s.chars() {
+                if ch.is_whitespace() {
+                    continue;
+                }
+                if let Some(p) = fonts.outline_at(px, ch) {
+                    let b = p.bounds();
+                    a = a.max(-b.top());
+                    d = d.max(b.bottom());
+                }
+            }
+            (a, d)
+        };
+        let (mut lo, mut hi, mut sum, mut n) = (f32::MAX, f32::MIN, 0.0f32, 0usize);
+        for ch in 0..r.book.chapters.len() {
+            if !r.load_chapter(ch) {
+                continue;
+            }
+            let lines = r.layout.lines.clone();
+            for line in &lines {
+                for cell in &line.cells {
+                    let b = match &cell.r#box {
+                        Some(b) if b.kind == BoxKind::Ruby && !b.rt_text.is_empty() => b,
+                        _ => continue,
+                    };
+                    let (ba, _) = ink(base_px, &b.base_text);
+                    let (_, rd) = ink(rt_px, &b.rt_text);
+                    let gap = (line.baseline - ba) - (cell.rt_baseline + rd);
+                    lo = lo.min(gap);
+                    hi = hi.max(gap);
+                    sum += gap;
+                    n += 1;
+                }
+            }
+        }
+        if n == 0 {
+            return;
+        }
+        println!(
+            "实际墨迹间距 {n} 个：min {lo:.2} max {hi:.2} 平均 {:.2}",
+            sum / n as f32
+        );
+        assert!(
+            (lo - RUBY_GAP).abs() < 0.05 && (hi - RUBY_GAP).abs() < 0.05,
+            "实际墨迹间距应在 {RUBY_GAP} 附近且处处一致，实测 {lo:.2}~{hi:.2}"
+        );
+    }
 
     /// 用系统字体 + 真实 EPUB 建一个阅读器（与 App 初始化同一条路径）。
     fn reader_of(path: &str, w: f32, h: f32) -> Option<Reader> {

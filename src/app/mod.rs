@@ -122,8 +122,6 @@ pub struct App {
     pub anim: Option<(f32, f64)>,
     /// 仿真翻页的实时状态（拖动跟手，松手后判定完成或回弹）。
     pub flip: Option<ui::Flip>,
-    /// 本帧画布实际的水平位移（点）：页眉页脚要跟着页面一起滑动。
-    pub paint_dx: f32,
     /// 设置面板当前的水平位移（逻辑像素，向左为负）：拖动时跟手，松手后补完。
     pub panel_off: f32,
     /// 设置面板切页补完动画：(起始位移, 目标位移, 起始时间)。
@@ -131,6 +129,9 @@ pub struct App {
     /// 进度条正在拖动时的预览进度（0..1）：拖动中只画滑钮与浮窗，松手才真正跳页，
     /// 否则每帧都要重新排版目标章，拖动会卡成一跳一跳。
     pub seek_drag: Option<f32>,
+    /// 进度条跳转前的位置：(章号, 章内页号, 跳转时刻)。
+    /// 跳转后浮窗保留几秒并带一个返回按钮，点它回到跳转前的位置。
+    pub seek_from: Option<(usize, usize, f64)>,
     /// 返回书架动画的起始时间（画布下滑淡出后关书）。
     pub exit_anim: Option<f64>,
     /// 书签手势提示动画：(是否添加, 起始时间)。
@@ -241,10 +242,10 @@ impl App {
             drag_last: None,
             anim: None,
             flip: None,
-            paint_dx: 0.0,
             panel_off: 0.0,
             panel_anim: None,
             seek_drag: None,
+            seek_from: None,
             exit_anim: None,
             mark_anim: None,
             v_drag: None,
