@@ -1,0 +1,684 @@
+//! 桌面外壳：winit + glutin + egui_glow，阅读区画布由 tiny-skia 合成。
+
+pub mod ui;
+
+use std::num::NonZeroU32;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use egui_glow::glow;
+use glutin::config::ConfigTemplateBuilder;
+use glutin::context::{
+    ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext,
+};
+use glutin::display::{Display, GetGlDisplay, GlDisplay};
+use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
+use glutin_winit::DisplayBuilder;
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::raw_window_handle::HasWindowHandle;
+use winit::window::{Window, WindowId};
+
+use crate::epub::Book;
+use crate::library::Library;
+use crate::reader::Reader;
+use crate::render::{glyph, Renderer};
+use crate::settings::{books_dir, Bookmarks, Highlights, Progress, Settings};
+
+pub struct Gfx {
+    pub window: Window,
+    pub gl: Arc<glow::Context>,
+    pub context: PossiblyCurrentContext,
+    pub surface: Surface<WindowSurface>,
+    pub _display: Display,
+}
+
+pub struct App {
+    pub gfx: Option<Gfx>,
+    pub ctx: egui::Context,
+    pub state: Option<egui_winit::State>,
+    pub painter: Option<egui_glow::Painter>,
+    pub settings: Settings,
+    pub lib: Library,
+    pub progress: Progress,
+    pub marks: Bookmarks,
+    pub notes: Highlights,
+    pub note_edit: Option<ui::NoteEdit>,
+    pub note_pos: Option<egui::Pos2>,
+    /// 弹注正文浮窗：(正文, 屏幕位置)。
+    pub aside_pop: Option<(String, egui::Pos2)>,
+    /// 正在拖动的选区手柄（起点 / 终点）。
+    pub sel_handle: Option<ui::SelHandle>,
+    /// 拖手柄时另一端的固定偏移（跨过另一端后仍保持不变）。
+    pub sel_fixed: Option<usize>,
+    /// 界面大小滑条是否正在拖动：拖动期间不应用缩放，避免整屏闪烁。
+    pub ui_scale_dragging: bool,
+    /// 本次按压是否已由长按接管（松手时不再当作点击处理）。
+    pub long_sel: bool,
+    /// 本次按压锁定的手势方向：1 = 横向翻页，-1 = 竖向拖动，None = 还没定。
+    /// 一次按压只认一个轴，斜着划时两个方向都不触发，避免横向翻页顺手弹一下。
+    pub drag_axis: Option<i8>,
+    /// 笔记浮窗刚因点击空白处关闭：同帧的这次点击不再当作翻页手势。
+    pub note_closed: bool,
+    pub cur_key: String,
+    pub reader: Option<Reader>,
+    pub renderer: Option<Renderer>,
+    pub canvas: Option<egui::TextureHandle>,
+    pub canvas_key: Option<u64>,
+    /// 邻页预渲染缓存：`[0]/[1]` ±1 页、`[2]/[3]` ±2 页、`[4]/[5]` ±3 页、
+    /// `[6]/[7]` 下一章首页 / 上一章末页，(画布键, 纹理)。
+    /// 空闲时先把邻页 / 邻章渲染好，翻页起手与落位直接复用，动画不会掉帧。
+    pub page_cache: [Option<(u64, egui::TextureHandle)>; 8],
+    /// 预载时因插图还在后台解码而没画成的页（画布键）：等图落地再重画，
+    /// 否则每帧都会把同一页的正文重排一遍，白烧 CPU。
+    pub prefetch_wait: Vec<u64>,
+    /// 上一次预载渲染的时间戳：手势进行中限速，避免和拖动抢帧。
+    pub prefetch_last: f64,
+    /// 上次看到的插图交付代数：变了就清空缺图等待表，让缺图页重画。
+    pub prefetch_gen: u64,
+    pub canvas_rect: Option<egui::Rect>,
+    pub sidebar: bool,
+    pub drag_hover: bool,
+    pub menu: Option<egui::Pos2>,
+    pub covers: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// 主题色卡缩略图纹理（下标 0..16 为日间主题，16.. 为夜间主题）。
+    pub theme_tex: Vec<Option<egui::TextureHandle>>,
+    pub shelf_drag: Option<usize>,
+    pub shelf_rects: Vec<(usize, egui::Rect)>,
+    pub shelf_press: Option<(usize, f64)>,
+    pub shelf_recent: bool,
+    pub shelf_folder: Option<String>,
+    pub fonts_list: Vec<String>,
+    pub lib_rx: Option<Receiver<Library>>,
+    pub last_save: Instant,
+    pub bars_hidden: bool,
+    pub show_settings: bool,
+    /// 阅读设置面板（底部横向分页：亮度/字号/主题/字体 + 翻页动画）。
+    pub show_panel: bool,
+    /// 设置面板当前页（0 / 1）。
+    pub panel_page: usize,
+    pub show_search: bool,
+    pub search_q: String,
+    pub search_hits: Vec<(usize, usize)>,
+    pub search_idx: usize,
+    pub search_ch: Option<usize>,
+    pub search_dirty: bool,
+    pub error: Option<String>,
+    /// 轻提示浮窗：(提示文字, 起始时间)。到时自动淡出，不打断阅读。
+    pub toast: Option<(String, f64)>,
+    pub pending_open: Option<PathBuf>,
+    pub font_db: Arc<fontdb::Database>,
+    pub quit: bool,
+    pub toc_tab: u8,
+    pub zoom: Option<ui::Zoom>,
+    pub zoom_press: Option<(String, f64)>,
+    pub drag_last: Option<(f32, f32)>,
+    /// 翻页滑入动画：(起始水平偏移, 起始时间)。
+    pub anim: Option<(f32, f64)>,
+    /// 仿真翻页的实时状态（拖动跟手，松手后判定完成或回弹）。
+    pub flip: Option<ui::Flip>,
+    /// 本帧画布实际的水平位移（点）：页眉页脚要跟着页面一起滑动。
+    pub paint_dx: f32,
+    /// 设置面板当前的水平位移（逻辑像素，向左为负）：拖动时跟手，松手后补完。
+    pub panel_off: f32,
+    /// 设置面板切页补完动画：(起始位移, 目标位移, 起始时间)。
+    pub panel_anim: Option<(f32, f32, f64)>,
+    /// 返回书架动画的起始时间（画布下滑淡出后关书）。
+    pub exit_anim: Option<f64>,
+    /// 书签手势提示动画：(是否添加, 起始时间)。
+    pub mark_anim: Option<(bool, f64)>,
+    /// 竖向拖拽的橡皮筋位移（画布跟随手指的原始位移，绘制时再做阻尼）。
+    pub v_drag: Option<f32>,
+    /// 竖向拖拽松手后的回弹：(起始位移, 起始时间)。
+    pub v_anim: Option<(f32, f64)>,
+    /// 返回书架动画的起始位移（从上一次的橡皮筋位移接续下滑，避免跳变）。
+    pub exit_from: f32,
+    /// 侧边栏抽屉动画进度与起点。
+    pub drawer: f32,
+    pub drawer_from: f32,
+    pub drawer_goal: f32,
+    pub drawer_t0: f64,
+}
+
+impl App {
+    pub fn new() -> App {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let db = Arc::new(db);
+        let settings = Settings::load();
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(Library::scan());
+        });
+        let ctx = egui::Context::default();
+        let ui_pref = if settings.font.is_empty() {
+            None
+        } else {
+            Some(settings.font.clone())
+        };
+        ui::install_fonts(&ctx, &db, ui_pref.as_deref());
+        let fonts_list = ui::font_families(&db);
+        App {
+            gfx: None,
+            ctx,
+            state: None,
+            painter: None,
+            settings,
+            lib: Library::default(),
+            progress: Progress::load(),
+            marks: Bookmarks::load(),
+            notes: Highlights::load(),
+            note_edit: None,
+            note_pos: None,
+            aside_pop: None,
+            sel_handle: None,
+            sel_fixed: None,
+            ui_scale_dragging: false,
+            long_sel: false,
+            drag_axis: None,
+            note_closed: false,
+            cur_key: String::new(),
+            reader: None,
+            renderer: None,
+            canvas: None,
+            canvas_key: None,
+            page_cache: [None, None, None, None, None, None, None, None],
+            prefetch_wait: Vec::new(),
+            prefetch_last: 0.0,
+            prefetch_gen: 0,
+            canvas_rect: None,
+            sidebar: false,
+            drag_hover: false,
+            menu: None,
+            covers: std::collections::HashMap::new(),
+            theme_tex: Vec::new(),
+            shelf_drag: None,
+            shelf_rects: Vec::new(),
+            shelf_press: None,
+            shelf_recent: false,
+            shelf_folder: None,
+            fonts_list,
+            lib_rx: Some(rx),
+            last_save: Instant::now(),
+            bars_hidden: false,
+            show_settings: false,
+            show_panel: false,
+            panel_page: 0,
+            show_search: false,
+            search_q: String::new(),
+            search_hits: Vec::new(),
+            search_idx: 0,
+            search_ch: None,
+            search_dirty: false,
+            error: None,
+            toast: None,
+            pending_open: None,
+            font_db: db,
+            quit: false,
+            toc_tab: 0,
+            zoom: None,
+            zoom_press: None,
+            drag_last: None,
+            anim: None,
+            flip: None,
+            paint_dx: 0.0,
+            panel_off: 0.0,
+            panel_anim: None,
+            exit_anim: None,
+            mark_anim: None,
+            v_drag: None,
+            v_anim: None,
+            exit_from: 0.0,
+            drawer: 0.0,
+            drawer_from: 0.0,
+            drawer_goal: 0.0,
+            drawer_t0: 0.0,
+        }
+    }
+
+    fn apply_top(&self) {
+        if let Some(g) = &self.gfx {
+            let level = if self.settings.top {
+                winit::window::WindowLevel::AlwaysOnTop
+            } else {
+                winit::window::WindowLevel::Normal
+            };
+            g.window.set_window_level(level);
+        }
+    }
+
+    fn poll_library(&mut self) {
+        if let Some(rx) = &self.lib_rx {
+            if let Ok(lib) = rx.try_recv() {
+                self.lib = lib;
+                self.lib_rx = None;
+                self.redraw();
+            }
+        }
+    }
+
+    fn autosave(&mut self) {
+        if self.reader.is_none() {
+            return;
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_save) < Duration::from_secs(2) {
+            return;
+        }
+        let changed = match &self.reader {
+            Some(r) => {
+                let id = r.book.id.clone();
+                let ch = r.chapter;
+                let off = r
+                    .layout
+                    .lines
+                    .get(r.layout.line_index_at_y(r.scroll + 14.0).unwrap_or(0))
+                    .map(|l| l.start)
+                    .unwrap_or(0);
+                match self.progress.get(&id) {
+                    Some((c0, o0)) => c0 != ch || o0 != off,
+                    None => true,
+                }
+            }
+            None => false,
+        };
+        if changed {
+            self.last_save = now;
+            self.persist();
+        }
+    }
+
+    /// 记录窗口位置与大小（逻辑像素），退出时随设置一起落盘。
+    fn track_geometry(&mut self) {
+        let gfx = match &self.gfx {
+            Some(g) => g,
+            None => return,
+        };
+        if gfx.window.is_minimized().unwrap_or(false) {
+            return;
+        }
+        let size = gfx.window.inner_size();
+        if size.width < 200 || size.height < 150 {
+            return;
+        }
+        let scale = gfx.window.scale_factor() as f32;
+        let scale = if scale > 0.1 { scale } else { 1.0 };
+        let pos = gfx.window.outer_position().unwrap_or_default();
+        let x = (pos.x as f32 / scale).round() as i32;
+        let y = (pos.y as f32 / scale).round() as i32;
+        let w = (size.width as f32 / scale).round() as i32;
+        let h = (size.height as f32 / scale).round() as i32;
+        self.settings.win = Some([x, y, w, h]);
+    }
+
+    fn create_window(&mut self, el: &ActiveEventLoop) {
+        let mut attrs = Window::default_attributes()
+            .with_title("Sumire")
+            .with_inner_size(LogicalSize::new(900.0, 780.0))
+            .with_min_inner_size(LogicalSize::new(480.0, 420.0));
+        if let Some([x, y, w, h]) = self.settings.win {
+            attrs = attrs
+                .with_inner_size(LogicalSize::new(w as f32, h as f32))
+                .with_position(LogicalPosition::new(x as f32, y as f32));
+        }
+
+        let template = ConfigTemplateBuilder::new().with_alpha_size(8);
+        let picked = DisplayBuilder::new()
+            .with_window_attributes(Some(attrs))
+            .build(el, template, |mut cfgs| cfgs.next().unwrap());
+        let (window, gl_config) = match picked {
+            Ok(v) => v,
+            Err(e) => {
+                self.error = Some(format!("无法初始化 OpenGL: {e}"));
+                return;
+            }
+        };
+        let window = match window {
+            Some(w) => w,
+            None => {
+                self.error = Some("无法创建窗口".to_string());
+                return;
+            }
+        };
+
+        let raw = match window.window_handle() {
+            Ok(h) => h.as_raw(),
+            Err(e) => {
+                self.error = Some(format!("窗口句柄不可用: {e}"));
+                return;
+            }
+        };
+        let display = gl_config.display();
+
+        let ctx_attrs = ContextAttributesBuilder::new().build(Some(raw));
+        let not_current = match unsafe { display.create_context(&gl_config, &ctx_attrs) } {
+            Ok(c) => c,
+            Err(e) => {
+                self.error = Some(format!("创建 GL 上下文失败: {e}"));
+                return;
+            }
+        };
+
+        let size = window.inner_size();
+        let sw = NonZeroU32::new(size.width.max(1)).unwrap();
+        let sh = NonZeroU32::new(size.height.max(1)).unwrap();
+        let surf_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(raw, sw, sh);
+        let surface = match unsafe { display.create_window_surface(&gl_config, &surf_attrs) } {
+            Ok(s) => s,
+            Err(e) => {
+                self.error = Some(format!("创建 GL 表面失败: {e}"));
+                return;
+            }
+        };
+        let context = match not_current.make_current(&surface) {
+            Ok(c) => c,
+            Err(e) => {
+                self.error = Some(format!("GL 上下文置为当前失败: {e}"));
+                return;
+            }
+        };
+        let _ = surface.set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
+
+        let gl = Arc::new(unsafe {
+            glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s))
+        });
+
+        let egui_state = egui_winit::State::new(
+            self.ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+
+        let painter = match egui_glow::Painter::new(gl.clone(), "", None, false) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(format!("egui 渲染器初始化失败: {e}"));
+                return;
+            }
+        };
+
+        let base_px = self.settings.size * (96.0 / 72.0);
+        let fam = if self.settings.font.is_empty() {
+            None
+        } else {
+            Some(self.settings.font.as_str())
+        };
+        // 英文也优先用所选字体自带的拉丁字形，缺字时才回退系统字体。
+        let fonts = glyph::load(self.font_db.clone(), base_px, fam, fam);
+        let fonts = match fonts {
+            Some(f) => f,
+            None => {
+                self.error = Some("找不到可用字体".to_string());
+                return;
+            }
+        };
+        self.renderer = Some(Renderer::new(fonts));
+        self.painter = Some(painter);
+        self.state = Some(egui_state);
+        self.gfx = Some(Gfx {
+            window,
+            gl,
+            context,
+            surface,
+            _display: display.clone(),
+        });
+        self.apply_top();
+    }
+
+    pub fn open_path(&mut self, path: &Path) {
+        if self.lib_rx.is_some() {
+            self.lib_rx = None;
+            self.lib = Library::scan();
+        }
+        let path = if path.starts_with(books_dir()) {
+            path.to_path_buf()
+        } else {
+            match self.lib.add(path) {
+                Some(p) => p,
+                None => {
+                    self.error = Some("不是 EPUB 文件".to_string());
+                    return;
+                }
+            }
+        };
+        let book = match Book::open(&path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.error = Some(format!("打开失败: {e}"));
+                return;
+            }
+        };
+        let renderer = match &mut self.renderer {
+            Some(r) => r,
+            None => return,
+        };
+        let styles = renderer.build_styles(self.settings.size, self.settings.spacing);
+        let (w, h) = match &self.gfx {
+            Some(g) => {
+                let s = g.window.inner_size();
+                (s.width as f32, s.height as f32)
+            }
+            None => (900.0, 720.0),
+        };
+        let id = book.id.clone();
+        self.cur_key = if id.is_empty() {
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        } else {
+            id.clone()
+        };
+        let mut reader = Reader::new(book, styles, w, h.max(1.0));
+        reader.spacing = self.settings.spacing;
+        reader.img_ratio = self.settings.img_ratio;
+        reader.zone = self.settings.zone;
+        let resume = self.progress.get(&id).unwrap_or((0, 0));
+        if !reader.load_chapter(resume.0) {
+            reader.load_chapter(0);
+        }
+        reader.relayout(Some(resume.1));
+        reader.snap_to_page();
+        self.reader = Some(reader);
+        self.canvas_key = None;
+        self.sidebar = false;
+        self.bars_hidden = true;
+        self.lib.touch_open(&path);
+    }
+
+    fn resize_surface(&mut self) {
+        let gfx = match &self.gfx {
+            Some(g) => g,
+            None => return,
+        };
+        let size = gfx.window.inner_size();
+        let w = match NonZeroU32::new(size.width) {
+            Some(v) => v,
+            None => return,
+        };
+        let h = match NonZeroU32::new(size.height) {
+            Some(v) => v,
+            None => return,
+        };
+        gfx.surface.resize(&gfx.context, w, h);
+    }
+
+    fn paint(&mut self) {
+        let raw_input = {
+            let gfx = match &self.gfx {
+                Some(g) => g,
+                None => return,
+            };
+            let state = match &mut self.state {
+                Some(s) => s,
+                None => return,
+            };
+            state.take_egui_input(&gfx.window)
+        };
+
+        let ctx = self.ctx.clone();
+        let full = ctx.run_ui(raw_input, |ui| {
+            self.build_ui(ui);
+        });
+        let egui::FullOutput {
+            platform_output,
+            shapes,
+            textures_delta,
+            pixels_per_point,
+            ..
+        } = full;
+
+        if let (Some(state), Some(gfx)) = (&mut self.state, &self.gfx) {
+            state.handle_platform_output(&gfx.window, platform_output);
+        }
+
+        let prims = ctx.tessellate(shapes, pixels_per_point);
+        let (size, gl) = match &self.gfx {
+            Some(g) => (g.window.inner_size(), g.gl.clone()),
+            None => return,
+        };
+        let painter = match &mut self.painter {
+            Some(p) => p,
+            None => return,
+        };
+
+        unsafe {
+            use glow::HasContext;
+            gl.clear_color(0.10, 0.10, 0.11, 1.0);
+            gl.clear(glow::COLOR_BUFFER_BIT);
+        }
+        let mut textures_delta = textures_delta;
+        painter.paint_and_update_textures(
+            [size.width, size.height],
+            pixels_per_point,
+            &prims,
+            &mut textures_delta,
+        );
+        if let Some(gfx) = &self.gfx {
+            if let Err(e) = gfx.surface.swap_buffers(&gfx.context) {
+                self.error = Some(format!("交换缓冲失败: {e}"));
+            }
+        }
+
+        if self.quit {
+            return;
+        }
+        self.autosave();
+        // 空闲帧先把上一页 / 下一页渲染成纹理缓存，下一次翻页起手与落位
+        // 直接复用，动画不会因为整页重渲染而掉帧。
+        self.prefetch_pages();
+        if let Some(r) = &self.reader {
+            if r.press.is_some() {
+                self.redraw();
+            }
+        }
+    }
+
+    fn redraw(&self) {
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+    }
+
+    fn persist(&mut self) {
+        self.track_geometry();
+        if let Some(r) = &mut self.reader {
+            let id = r.book.id.clone();
+            let path = r.book.path.clone();
+            let ch = r.chapter;
+            let off = r.top_offset();
+            let pct = r.book_percent();
+            self.progress.set(&id, ch, off, pct);
+            self.lib.touch_open(&path);
+        }
+        self.settings.save();
+    }
+}
+
+impl ApplicationHandler for App {
+    fn resumed(&mut self, el: &ActiveEventLoop) {
+        if self.gfx.is_none() {
+            self.create_window(el);
+        }
+        if let Some(p) = self.pending_open.take() {
+            self.open_path(&p);
+        }
+        if let Some(g) = &self.gfx {
+            g.window.request_redraw();
+        }
+    }
+
+    fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        if self.gfx.is_none() {
+            return;
+        }
+        if let (Some(state), Some(gfx)) = (&mut self.state, &self.gfx) {
+            let resp = state.on_window_event(&gfx.window, &event);
+            if resp.repaint {
+                gfx.window.request_redraw();
+            }
+        }
+        match event {
+            WindowEvent::CloseRequested => {
+                self.track_geometry();
+                self.persist();
+                el.exit();
+            }
+            WindowEvent::Moved(_) => {
+                self.track_geometry();
+            }
+            WindowEvent::Resized(_) => {
+                self.track_geometry();
+                self.resize_surface();
+                self.redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                self.paint();
+                if self.quit {
+                    el.exit();
+                }
+            }
+            WindowEvent::HoveredFile(_) => {
+                self.drag_hover = true;
+                self.redraw();
+            }
+            WindowEvent::HoveredFileCancelled => {
+                self.drag_hover = false;
+                self.redraw();
+            }
+            WindowEvent::DroppedFile(path) => {
+                self.drag_hover = false;
+                self.open_path(&path);
+                self.redraw();
+            }
+            WindowEvent::ScaleFactorChanged { .. } => {
+                self.resize_surface();
+                self.redraw();
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        if self.ctx.has_requested_repaint() {
+            if let Some(g) = &self.gfx {
+                g.window.request_redraw();
+            }
+        }
+    }
+}
+
+pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App::new();
+    app.pending_open = path;
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}

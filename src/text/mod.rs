@@ -1,0 +1,582 @@
+//! 显示文本变换（1:1 移植 `reader_view.py` 的 build_reader_view 管线）。
+//!
+//! 文本以「字符」为单位索引（`Vec<char>`），`src_map` 的值是源码中的**字符偏移**，
+//! 与 Python 版一致（Python 字符串下标同样是字符）。
+
+pub mod ruby;
+pub mod rules;
+pub mod styles;
+pub mod tags;
+
+use std::collections::{HashMap, HashSet};
+
+pub const RB_START: char = '\u{2}';
+pub const RB_END: char = '\u{3}';
+pub const RT_START: char = '\u{4}';
+pub const RT_END: char = '\u{5}';
+pub const H_END: char = '\u{14}';
+pub const IMG_MARK: char = '\u{15}';
+pub const PARA_MARK: char = '\u{16}';
+pub const BR_MARK: char = '\u{17}';
+pub const HR_MARK: char = '\u{18}';
+pub const SOFT_BREAK: char = '\u{19}';
+
+pub const SO_BOLD_OPEN: char = '\u{1a}';
+pub const SO_BOLD_CLOSE: char = '\u{1b}';
+pub const SO_ITALIC_OPEN: char = '\u{1c}';
+pub const SO_ITALIC_CLOSE: char = '\u{1d}';
+pub const SO_UNDER_OPEN: char = '\u{1e}';
+pub const SO_UNDER_CLOSE: char = '\u{1f}';
+pub const SO_STRIKE_OPEN: char = '\u{7}';
+pub const SO_STRIKE_CLOSE: char = '\u{8}';
+pub const SO_EMPH_OPEN: char = '\u{6}';
+pub const SO_EMPH_CLOSE: char = '\u{1}';
+
+pub const IMG_PH: char = '\u{FFFC}';
+pub const RULE_PH: char = '\u{FFFD}';
+
+/// 管线内部标记（构建视图末尾统一剥离，不会进入排版文本）：
+/// 弹注锚点（`a[epub:type=noteref]` / zy-footnote 图标）与折叠标签摘要。
+pub const NOTEREF_START: char = '\u{E000}';
+pub const NOTEREF_END: char = '\u{E001}';
+/// 标记序号编码起始码位（私有区，剥离前不参与排版）。
+pub const MARK_IDX_BASE: u32 = 0xE100;
+
+pub fn mark_idx_char(i: usize) -> char {
+    char::from_u32(MARK_IDX_BASE + i as u32).unwrap_or('\u{E0FF}')
+}
+
+pub fn mark_idx_of(ch: char) -> Option<usize> {
+    let v = ch as u32;
+    if v >= MARK_IDX_BASE && v < MARK_IDX_BASE + 0x100 {
+        Some((v - MARK_IDX_BASE) as usize)
+    } else {
+        None
+    }
+}
+
+pub const H_CHARS: [char; 6] = [
+    '\u{0e}', '\u{0f}', '\u{10}', '\u{11}', '\u{12}', '\u{13}',
+];
+
+#[derive(Clone, Debug)]
+pub struct RubyUnit {
+    pub start: usize,
+    pub base: String,
+    /// base 里 gaiji 图片的 src（按出现顺序，与 base 中的 IMG_MARK 一一对应）。
+    pub base_srcs: Vec<String>,
+    pub rt: String,
+    pub src: u32,
+    pub src_end: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ReaderView {
+    pub text: Vec<char>,
+    pub src_map: Vec<u32>,
+    pub rubies: Vec<RubyUnit>,
+    pub headings: Vec<(usize, usize, u8)>,
+    pub images: Vec<(usize, String)>,
+    pub rules: Vec<usize>,
+    pub img_inline: HashSet<usize>,
+    pub styles: Vec<(usize, usize, String)>,
+    pub deco: Vec<(usize, usize, String)>,
+    pub emph: Vec<(usize, usize)>,
+    /// 弹注锚点：(起, 止, 注释正文)。
+    pub noterefs: Vec<(usize, usize, String)>,
+}
+
+impl ReaderView {
+    pub fn text_string(&self) -> String {
+        self.text.iter().collect()
+    }
+}
+
+const WIDE_RANGES: &[(u32, u32)] = &[
+    (0x1100, 0x115F),
+    (0x2E80, 0x303E),
+    (0x3041, 0x33FF),
+    (0x3400, 0x4DBF),
+    (0x4E00, 0x9FFF),
+    (0xA000, 0xA4CF),
+    (0xAC00, 0xD7A3),
+    (0xF900, 0xFAFF),
+    (0xFE30, 0xFE4F),
+    (0xFF00, 0xFF60),
+    (0xFFE0, 0xFFE6),
+    (0x20000, 0x3FFFD),
+];
+
+/// 全角（CJK/假名/全角标点）判定：这类字符同一样式下 advance 恒为 1em。
+pub fn is_wide(ch: char) -> bool {
+    let o = ch as u32;
+    WIDE_RANGES.iter().any(|&(lo, hi)| lo <= o && o <= hi)
+}
+
+/// 零宽字符（控制符/换行/变体选择符/双向控制等）：advance 恒为 0，不进入字形光栅。
+pub fn is_zero_w(ch: char) -> bool {
+    let o = ch as u32;
+    o < 0x09
+        || (0x0A..0x20).contains(&o)
+        || o == 0x7F
+        || o == 0xAD
+        || (0x200B..0x2010).contains(&o)
+        || (0x2028..0x202F).contains(&o)
+        || (0x2060..0x2065).contains(&o)
+        || (0xFE00..0xFE10).contains(&o)
+        || o == 0xFEFF
+}
+
+pub fn so_chars() -> &'static [char] {
+    &[
+        SO_BOLD_OPEN,
+        SO_BOLD_CLOSE,
+        SO_ITALIC_OPEN,
+        SO_ITALIC_CLOSE,
+        SO_UNDER_OPEN,
+        SO_UNDER_CLOSE,
+        SO_STRIKE_OPEN,
+        SO_STRIKE_CLOSE,
+        SO_EMPH_OPEN,
+        SO_EMPH_CLOSE,
+    ]
+}
+
+pub fn is_so_char(ch: char) -> bool {
+    so_chars().contains(&ch)
+}
+
+pub fn is_line_blank_char(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\r' | '\n' | '\u{3000}' | '\u{a0}' | IMG_PH | RULE_PH | HR_MARK)
+        || is_so_char(ch)
+}
+
+/// 傍点半径：随正文行高微调（12pt 正文行高 16px → 半径约 2.2px）。
+///
+/// 系数乘法走 f64（参考实现为 Python 双精度），f32 直接乘会因 0.14 的表示误差
+/// 让 17.25 * 0.14 落到 2.41499996 而不是 2.415，两位小数显示差 0.01。
+pub fn emph_dot_radius(linespace: f32) -> f32 {
+    (linespace as f64 * 0.14).max(1.6) as f32
+}
+
+/// 生成阅读视图：显示文本 + 源码偏移映射 + 注音/标题/图片/样式区间。
+pub fn build_reader_view(source: &str) -> ReaderView {
+    let src: Vec<char> = source.chars().collect();
+    if src.is_empty() {
+        return ReaderView::default();
+    }
+
+    // 弹注正文（aside）先抽出并从源码里抹掉（等长替换，偏移不变），
+    // 这样注释内容不会混进正文流，点锚点时再按 id 取正文。
+    let (src, footnotes) = blank_footnotes(&src);
+    let mut note_srcs: Vec<String> = Vec::new();
+
+    let body_open = find_body_open(&src);
+    let mut raw: Vec<char> = Vec::new();
+    let mut raw_map: Vec<u32> = Vec::new();
+    let mut ctx = tags::TransformCtx {
+        notes: &mut note_srcs,
+    };
+
+    match body_open {
+        None => tags::transform(&src, 0, &mut ctx, &mut raw, &mut raw_map),
+        Some((open_end, _)) => {
+            tags::transform(&src[..open_end], 0, &mut ctx, &mut raw, &mut raw_map);
+            let close = find_body_close(&src, open_end);
+            let body_end = close.unwrap_or(src.len());
+            tags::transform(&src[open_end..body_end], open_end as u32, &mut ctx, &mut raw, &mut raw_map);
+            if close.is_some() {
+                tags::transform(&src[body_end..], body_end as u32, &mut ctx, &mut raw, &mut raw_map);
+            }
+        }
+    }
+
+    let (raw, raw_map) = tags::normalize_breaks(&raw, &raw_map);
+    let (text, map) = tags::indent_lines(&raw, &raw_map);
+    let (text, map, rubies) = ruby::extract_rubies(&text, &map, &src);
+    let (text, map, rubies, headings) = styles::extract_headings(&text, &map, &rubies);
+    let (text, map, rubies, headings, font_ranges, deco, emph) =
+        styles::extract_inline_styles(&text, &map, &rubies, &headings);
+    let (text, map, rubies, headings, font_ranges, deco, emph) =
+        ruby::kenten_to_emph(&text, &map, &rubies, &headings, &font_ranges, &deco, &emph);
+
+    let mut font_ranges_all = font_ranges;
+    for &(a, b, lv) in &headings {
+        font_ranges_all.push((a, b, format!("h{}", lv)));
+    }
+    let merged = styles::merge_font_ranges(&font_ranges_all);
+
+    let (text, map, rubies, headings, images, img_inline) =
+        rules::extract_images(&text, &map, &src, &rubies, &headings);
+    let (text, map, rules) = rules::extract_rules(&text, &map);
+
+    let mut view = ReaderView {
+        text,
+        src_map: map,
+        rubies,
+        headings,
+        images,
+        rules,
+        img_inline,
+        styles: merged,
+        deco,
+        emph,
+        noterefs: Vec::new(),
+    };
+    // 剥离内部标记并把标记区间换成真正的显示偏移。
+    strip_markers(&mut view, &note_srcs, &footnotes);
+    view
+}
+
+/// 抽取 aside 弹注正文（id -> 纯文本），并把源码里的 aside 整段抹成空白
+/// （等长替换，`src_map` 的源码偏移保持有效）。
+fn blank_footnotes(src: &[char]) -> (Vec<char>, HashMap<String, String>) {
+    let mut out = src.to_vec();
+    let mut map: HashMap<String, String> = HashMap::new();
+    let n = src.len();
+    let mut i = 0usize;
+    while i < n {
+        if src[i] != '<' {
+            i += 1;
+            continue;
+        }
+        let gt = match src[i..].iter().position(|&c| c == '>') {
+            Some(p) => i + p,
+            None => break,
+        };
+        let info = match tags::tag_info(&src[i..=gt]) {
+            Some(v) => v,
+            None => {
+                i = gt + 1;
+                continue;
+            }
+        };
+        if info.closing || info.selfclose || info.name != "aside" {
+            i = gt + 1;
+            continue;
+        }
+        let token = &src[i..=gt];
+        let kind = tags::find_attr(token, "epub:type").unwrap_or_default().to_lowercase();
+        let cls = tags::find_attr(token, "class").unwrap_or_default().to_lowercase();
+        if !kind.contains("footnote") && !cls.contains("footnote") {
+            i = gt + 1;
+            continue;
+        }
+        // 找配对的 </aside>
+        let mut depth = 1usize;
+        let mut j = gt + 1;
+        let mut close_at: Option<usize> = None;
+        while j < n {
+            if src[j] == '<' {
+                if let Some(p) = src[j..].iter().position(|&c| c == '>') {
+                    let g2 = j + p;
+                    if let Some(ti) = tags::tag_info(&src[j..=g2]) {
+                        if ti.name == "aside" {
+                            if ti.closing {
+                                depth -= 1;
+                                if depth == 0 {
+                                    close_at = Some(g2);
+                                    break;
+                                }
+                            } else if !ti.selfclose {
+                                depth += 1;
+                            }
+                        }
+                    }
+                    j = g2 + 1;
+                    continue;
+                }
+                break;
+            }
+            j += 1;
+        }
+        let close = match close_at {
+            Some(c) => c,
+            None => {
+                i = gt + 1;
+                continue;
+            }
+        };
+        let id = tags::find_attr(token, "id").unwrap_or_default();
+        let id = id.trim().to_string();
+        let text = plain_text(&src[gt + 1..close]);
+        if !id.is_empty() && !text.is_empty() {
+            map.insert(id, text);
+        }
+        for k in i..=close {
+            if out[k] != '\n' {
+                out[k] = ' ';
+            }
+        }
+        i = close + 1;
+    }
+    (out, map)
+}
+
+/// 去标签、解实体后的纯文本（弹注正文）。
+fn plain_text(seg: &[char]) -> String {
+    let mut out: Vec<char> = Vec::new();
+    let mut map: Vec<u32> = Vec::new();
+    let mut i = 0usize;
+    while i < seg.len() {
+        if seg[i] == '<' {
+            match seg[i..].iter().position(|&c| c == '>') {
+                Some(p) => {
+                    i = i + p + 1;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let end = seg[i..]
+            .iter()
+            .position(|&c| c == '<')
+            .map(|p| i + p)
+            .unwrap_or(seg.len());
+        tags::append_text(&mut out, &mut map, &seg[i..end], 0);
+        i = end;
+    }
+    out.iter()
+        .map(|&c| if c == '\n' || c == '\t' || c == '\r' { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 剥离管线内部标记，生成弹注锚点与折叠标签摘要的显示区间，并同步修正所有偏移。
+fn strip_markers(view: &mut ReaderView, note_srcs: &[String], footnotes: &HashMap<String, String>) {
+    let n = view.text.len();
+    let mut deleted: Vec<usize> = Vec::new();
+    let mut noterefs: Vec<(usize, usize, String)> = Vec::new();
+
+    let mut i = 0usize;
+    while i < n {
+        if view.text[i] != NOTEREF_START {
+            i += 1;
+            continue;
+        }
+        let idx = view.text.get(i + 1).copied().and_then(mark_idx_of);
+        let mut j = i + 1;
+        let mut end_at: Option<usize> = None;
+        while j < n {
+            if view.text[j] == NOTEREF_END {
+                end_at = Some(j);
+                break;
+            }
+            j += 1;
+        }
+        deleted.push(i);
+        if idx.is_some() {
+            deleted.push(i + 1);
+        }
+        if let (Some(e), Some(k)) = (end_at, idx) {
+            deleted.push(e);
+            let content = note_srcs.get(k).cloned().unwrap_or_default();
+            let (id, fb) = match content.split_once('\u{1F}') {
+                Some((a, b)) => (a.to_string(), b.to_string()),
+                None => (content, String::new()),
+            };
+            let text = match footnotes.get(&id) {
+                Some(t) => t.clone(),
+                None if !fb.is_empty() => fb,
+                None => String::new(),
+            };
+            if !text.is_empty() {
+                noterefs.push((i, e, text));
+            }
+            i = e + 1;
+        } else {
+            i += 1;
+        }
+    }
+    if deleted.is_empty() {
+        return;
+    }
+    // 兜底：嵌套标记（如 summary 里的弹注锚点）残留的起止标记与序号一并删除。
+    for i in 0..n {
+        if matches!(view.text[i], NOTEREF_START | NOTEREF_END) {
+            deleted.push(i);
+            if i + 1 < n && mark_idx_of(view.text[i + 1]).is_some() {
+                deleted.push(i + 1);
+            }
+        }
+    }
+    // 标记若独占一行，剥离后这一行只剩缩进空白，会多出一行排版；整行一并删掉，
+    // 并合并两侧的段落间隔。只认明确的标记字符，避免误删私用区文字（外字）。
+    let mut line_start = 0usize;
+    let mut i = 0usize;
+    while i <= n {
+        let at_end = i == n;
+        if at_end || view.text[i] == '\n' {
+            let line = &view.text[line_start..i];
+            let mut only_marks = !line.is_empty();
+            let mut has_mark = false;
+            let mut k = 0usize;
+            while k < line.len() {
+                let c = line[k];
+                if matches!(
+                    c,
+                    NOTEREF_START
+                        | NOTEREF_END
+                ) {
+                    has_mark = true;
+                    k += 1;
+                    if k < line.len() && mark_idx_of(line[k]).is_some() {
+                        k += 1;
+                    }
+                    continue;
+                }
+                if matches!(c, ' ' | '\t' | '\u{3000}') {
+                    k += 1;
+                    continue;
+                }
+                only_marks = false;
+                break;
+            }
+            if has_mark && only_marks {
+                for d in line_start..i {
+                    deleted.push(d);
+                }
+                if at_end {
+                    // 末尾残留行：连前面的段落间隔一起去掉，等价于排版末尾裁掉空行。
+                    let mut j = line_start;
+                    while j > 0 && view.text[j - 1] == '\n' {
+                        j -= 1;
+                        deleted.push(j);
+                    }
+                } else {
+                    deleted.push(i);
+                    // 行后紧跟的段落间隔合并成一个，避免多出空行。
+                    if i + 1 < n && view.text[i + 1] == '\n' {
+                        deleted.push(i + 1);
+                    }
+                }
+            }
+            line_start = i + 1;
+        }
+        i += 1;
+    }
+    deleted.sort_unstable();
+    deleted.dedup();
+    let shift = |v: usize| v.saturating_sub(bisect_left_usize(&deleted, v));
+    let mut text: Vec<char> = Vec::with_capacity(n);
+    let mut map: Vec<u32> = Vec::with_capacity(n);
+    let mut k = 0usize;
+    for i in 0..n {
+        if k < deleted.len() && deleted[k] == i {
+            k += 1;
+            continue;
+        }
+        text.push(view.text[i]);
+        map.push(*view.src_map.get(i).unwrap_or(&0));
+    }
+    view.text = text;
+    view.src_map = map;
+
+    for u in &mut view.rubies {
+        u.start = shift(u.start);
+    }
+    for h in &mut view.headings {
+        h.0 = shift(h.0);
+        h.1 = shift(h.1);
+    }
+    for r in &mut view.styles {
+        r.0 = shift(r.0);
+        r.1 = shift(r.1);
+    }
+    for r in &mut view.deco {
+        r.0 = shift(r.0);
+        r.1 = shift(r.1);
+    }
+    for r in &mut view.emph {
+        r.0 = shift(r.0);
+        r.1 = shift(r.1);
+    }
+    for im in &mut view.images {
+        im.0 = shift(im.0);
+    }
+    for r in &mut view.rules {
+        *r = shift(*r);
+    }
+    let inline = std::mem::take(&mut view.img_inline);
+    view.img_inline = inline.into_iter().map(shift).collect();
+    view.noterefs = noterefs
+        .into_iter()
+        .map(|(a, b, t)| (shift(a), shift(b), t))
+        .collect();
+}
+
+fn find_body_open(src: &[char]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == '<' {
+            let rest = lower_prefix(src, i, 5);
+            if rest == "<body" {
+                let mut j = i + 5;
+                while j < src.len() && src[j] != '>' {
+                    j += 1;
+                }
+                if j < src.len() {
+                    return Some((i, j + 1));
+                }
+                return None;
+            }
+            if let Some(gt) = src[i..].iter().position(|&c| c == '>') {
+                i = i + gt + 1;
+                continue;
+            }
+            return None;
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_body_close(src: &[char], from: usize) -> Option<usize> {
+    let mut i = from;
+    while i < src.len() {
+        if src[i] == '<' {
+            if lower_prefix(src, i, 7) == "</body" {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+pub fn lower_prefix(src: &[char], at: usize, len: usize) -> String {
+    src[at..(at + len).min(src.len())]
+        .iter()
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+pub fn bisect_left(arr: &[u32], v: u32) -> usize {
+    let mut lo = 0usize;
+    let mut hi = arr.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if arr[mid] < v {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+pub fn bisect_left_usize(arr: &[usize], v: usize) -> usize {
+    let mut lo = 0usize;
+    let mut hi = arr.len();
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if arr[mid] < v {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}

@@ -1,0 +1,6004 @@
+//! egui 界面：书架、工具栏、目录树、设置、阅读画布（tiny-skia 纹理）。
+
+use std::sync::Arc;
+
+use egui::{pos2, vec2, Align, Color32, FontData, FontDefinitions, FontFamily, Key, Layout, Pos2, Rect, RichText, Sense};
+
+use crate::app::App;
+use crate::epub::TocNode;
+use crate::library::SortMode;
+use crate::reader::{self, Zone};
+use crate::render::{theme, Frame};
+use crate::settings::{
+    FONT_SIZE_MAX, FONT_SIZE_MIN, SPACING_MAX, SPACING_MIN, UI_SCALE_MAX, UI_SCALE_MIN, ZONE_MAX,
+    ZONE_MIN,
+};
+
+/// 翻页滑入动画时长（秒）。
+const ANIM_SECS: f64 = 0.22;
+/// 翻页手势松手后补完（或回弹）的时长（秒）。
+const FLIP_SECS: f64 = 0.24;
+/// 翻页手势判定：横向位移超过该值才进入跟手翻页（逻辑像素）。
+const FLIP_SLOP: f32 = 10.0;
+/// 竖向手势判定：纵向位移超过该值才起手上下拖动（逻辑像素）。
+const V_DRAG_SLOP: f32 = 12.0;
+/// 手势方向锁的斜率阈值：横 / 竖位移比达到 1.8 倍才认定方向，
+/// 斜着划时两个方向都不算，页面保持不动，避免「横向翻页顺手弹一下」。
+const AXIS_RATIO: f32 = 1.8;
+/// 翻页手势判定：松手时越过页宽的该比例即完成翻页。
+/// 0.22 要拖走近半屏才翻，而点击本身就能翻页，拖动这么长很反直觉；
+/// 0.12 是「拖过一小段就认」的手感，剩下的由快速轻扫的速度豁免兜住。
+const FLIP_COMMIT: f32 = 0.12;
+/// 邻页纹理序号：同名纹理会被 egui 判重，这里保证每次渲染名字唯一。
+static FLIP_TEX_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 返回书架时画布下滑淡出时长（秒）。
+const EXIT_SECS: f64 = 0.26;
+/// 书签手势提示动画时长（秒）。
+const MARK_SECS: f64 = 1.4;
+/// 复制等轻提示浮窗的停留时长（秒），到时自动淡出消失。
+const TOAST_SECS: f64 = 1.2;
+/// 侧边栏抽屉滑入动画时长（秒）。
+const DRAWER_SECS: f64 = 0.22;
+/// 设置面板展开 / 收起与切页补完动画时长（秒）。
+const PANEL_SECS: f32 = 0.16;
+
+/// 阅读菜单（顶栏 / 进度条 / 工具栏 / 设置面板）里可触发的动作。
+#[derive(Clone)]
+enum BarAct {
+    Back,
+    Toc,
+    Search,
+    Pin,
+    /// 打开设置面板并切到指定页（0 亮度字号字体主题 / 1 翻页排版）。
+    Panel(usize),
+    /// 设置面板切页。
+    Page(usize),
+    ChPrev,
+    ChNext,
+    Seek(f32),
+    Bright(f32),
+    Font(f32),
+    Spacing(f32),
+    ImgH(f32),
+    Theme(u8),
+    /// 选择夜间主题（独立于日间主题表）。
+    NightTheme(u8),
+    /// 日间 / 夜间模式切换。
+    Night(bool),
+    Anim(u8),
+    SwipeBack,
+    /// 选择字体（空串表示「自动」）。
+    FontPick(String),
+}
+
+const UI_STACK: &[&str] = &[
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "SimSun",
+    "Noto Sans CJK SC",
+    "Source Han Sans SC",
+    "Meiryo",
+    "MS Gothic",
+    "Segoe UI",
+];
+
+/// 目录/界面里出现的 emoji、符号字形的回退字体（系统字体，按优先级）。
+const EMOJI_STACK: &[&str] = &[
+    "Segoe UI Emoji",
+    "Segoe UI Symbol",
+    "Noto Color Emoji",
+    "Noto Emoji",
+    "Apple Color Emoji",
+    "Symbola",
+];
+
+/// 把一个系统字体族注册进 egui 的字体表（`at` 为在 Proportional 回退链里的插入位置）。
+fn add_ui_family(
+    defs: &mut FontDefinitions,
+    db: &fontdb::Database,
+    family: &str,
+    key: &str,
+    at: Option<usize>,
+) -> bool {
+    let id = match db.query(&fontdb::Query {
+        families: &[fontdb::Family::Name(family)],
+        ..Default::default()
+    }) {
+        Some(id) => id,
+        None => return false,
+    };
+    let bytes = match db.with_face_data(id, |d, _i| d.to_vec()) {
+        Some(b) if !b.is_empty() => b,
+        _ => return false,
+    };
+    defs.font_data
+        .insert(key.to_string(), Arc::new(FontData::from_owned(bytes)));
+    let fam = defs
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default();
+    match at {
+        Some(i) if i <= fam.len() => fam.insert(i, key.to_string()),
+        _ => fam.push(key.to_string()),
+    }
+    true
+}
+
+pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Option<&str>) {
+    let mut defs = FontDefinitions::default();
+    let mut at = 0usize;
+    // 设置里选定的正文字体优先用于界面，保证 UI 与正文观感一致。
+    if let Some(f) = preferred.filter(|f| !f.is_empty()) {
+        if add_ui_family(&mut defs, db, f, "ui-pref", Some(0)) {
+            defs.families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push("ui-pref".to_string());
+            at = 1;
+        }
+    }
+    if let Some(fam) = UI_STACK.iter().find(|f| {
+        db.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(f)],
+            ..Default::default()
+        })
+        .is_some()
+    }) {
+        if add_ui_family(&mut defs, db, fam, "ui-cjk", Some(at)) {
+            defs.families
+                .entry(FontFamily::Monospace)
+                .or_default()
+                .push("ui-cjk".to_string());
+            at += 1;
+            for (i, emoji) in EMOJI_STACK.iter().enumerate() {
+                let key = format!("ui-emoji-{i}");
+                if add_ui_family(&mut defs, db, emoji, &key, Some(at)) {
+                    at += 1;
+                }
+            }
+        }
+    }
+    ctx.set_fonts(defs);
+}
+
+/// 图片放大查看状态（长按图片打开，可缩放 / 原尺寸 / 适配窗口）。
+pub struct Zoom {
+    pub tex: Option<egui::TextureHandle>,
+    pub natural: (u32, u32),
+    pub scale: f32,
+    pub fit: bool,
+    pub offset: egui::Vec2,
+    /// 底部工具条显示截止时间（鼠标静止数秒后自动隐藏）。
+    pub ui_until: f64,
+}
+
+/// 翻页手势的实时状态：跟手位移 + 松手补完动画 + 邻页纹理。
+pub struct Flip {
+    /// 翻页方向：1 = 下一页（向左拖），-1 = 上一页（向右拖）。
+    pub dir: i8,
+    /// 当前位移（逻辑像素；与 dir 同向为正，已做阻尼）。
+    pub dx: f32,
+    /// 松手补完动画：(起始位移, 起始时间, 目标位移, 时长秒)。
+    /// 时长按「还剩多少没走完」缩短：拖到九成再松手，补完的那一下几乎立刻到位。
+    pub release: Option<(f32, f64, f32, f64)>,
+    /// 邻页纹理（本次手势内缓存，避免每帧重渲染）。
+    pub tex: Option<egui::TextureHandle>,
+    /// 正在等后台解码插图的那一页：(缓存键, 当时的插图交付代数)。
+    /// 代数一变就说明新图落地，可以重画；等图期间不再逐帧重排正文。
+    pub wait: Option<(u64, u64)>,
+    /// 手势起手时的页码：落位时页码已变（滚轮 / 快捷键翻页）就不重复翻页。
+    pub from: usize,
+    /// 起手时手指靠哪一头：1 = 底角卷起，0 = 顶角卷起。
+    pub corner: f32,
+}
+
+/// 划线笔记浮窗的编辑状态（区间 + 附注 + 该条划线的颜色与样式）。
+#[derive(Clone, Debug)]
+pub struct NoteEdit {
+    pub a: usize,
+    pub b: usize,
+    pub text: String,
+    pub color: [u8; 3],
+    pub style: u8,
+}
+
+/// 选区手柄：起点 / 终点。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SelHandle {
+    Start,
+    End,
+}
+
+fn accent(th: theme::Theme) -> Color32 {
+    if th.dark {
+        Color32::from_rgb(0x8a, 0xb4, 0xf8)
+    } else {
+        Color32::from_rgb(0x3f, 0x6a, 0xb8)
+    }
+}
+
+/// 在给定底色上选一个能看清的字色：优先用主题字色，对比度不够就反过来取
+/// 深底配浅字 / 浅底配深字。夜间主题的 `fg` 本来就贴近底色（#333 画在 #000 上），
+/// 直接拿来画页眉页脚会「看不见」。
+fn ink_on(bg: Color32, prefer: Color32) -> Color32 {
+    let lum = |c: Color32| 0.299 * c.r() as f32 + 0.587 * c.g() as f32 + 0.114 * c.b() as f32;
+    let (lp, lb) = (lum(prefer), lum(bg));
+    if (lp - lb).abs() >= 70.0 {
+        prefer
+    } else if lb < 128.0 {
+        Color32::from_rgb(0xE6, 0xE6, 0xE6)
+    } else {
+        Color32::from_rgb(0x33, 0x33, 0x33)
+    }
+}
+
+/// 设置页里「左侧标签 + 右侧数值」的一行滑条。
+fn slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0));
+        let mut changed = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            changed = ui
+                .add_sized(
+                    [168.0, 18.0],
+                    egui::Slider::new(value, range).step_by(step),
+                )
+                .changed();
+        });
+        changed
+    })
+    .inner
+}
+
+/// 设置页里「左侧标签 + 右侧数值」的一行滑条（百分比显示）。
+fn slider_row_pct(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0));
+        let mut changed = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            changed = ui
+                .add_sized(
+                    [168.0, 18.0],
+                    egui::Slider::new(value, range)
+                        .step_by(step)
+                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                )
+                .changed();
+        });
+        changed
+    })
+    .inner
+}
+
+/// 橡皮筋阻尼：位移越大越吃力，永远拉不过上限（iReader 式过伸手感）。
+fn rubber(d: f32) -> f32 {
+    const CAP: f32 = 120.0;
+    let a = d.abs();
+    if a < 0.01 {
+        return 0.0;
+    }
+    d.signum() * (CAP * a / (a + CAP))
+}
+
+/// 仿真翻页的折痕横坐标：从起手的那一角先卷起（corner = 1 底角、0 顶角），
+/// 另一头滞后，进度到 1 时两头一起收拢到对边，翻完不留残角。
+fn fold_x(rect: Rect, dir: i8, p: f32, yn: f32, corner: f32) -> f32 {
+    const LEAD: f32 = 0.5;
+    // 离起手角越远滞后越多，折痕因此是斜的：手指按在哪一头，那一头就先翻起来。
+    let near = 1.0 - (corner - yn).abs();
+    let a = (p * (1.0 - LEAD * (1.0 - near) * (1.0 - p))).clamp(0.0, 1.0);
+    if dir > 0 {
+        rect.right() - a * rect.width()
+    } else {
+        rect.left() + a * rect.width()
+    }
+}
+
+/// 系统字体族列表（按 family 去重，优先含中日文字形的族）。
+pub fn font_families(db: &fontdb::Database) -> Vec<String> {
+    let mut v: Vec<String> = Vec::new();
+    for f in db.faces() {
+        for (n, _lang) in &f.families {
+            if n.is_empty() || n.starts_with('.') {
+                continue;
+            }
+            if !v.iter().any(|x| x == n) {
+                v.push(n.clone());
+            }
+        }
+    }
+    v.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    v
+}
+
+fn canvas_key(
+    r: &reader::Reader,
+    theme_key: u16,
+    hl: &[(usize, usize, [u8; 3], u8, bool)],
+    scale: f32,
+) -> u64 {
+    page_key(r, r.scroll, r.sel, theme_key, hl, scale)
+}
+
+/// 任意一页的画布缓存键：`scroll` / `sel` 由调用方指定，
+/// 这样预渲染邻页与实时绘制当前页能共用同一套键（命中即复用纹理）。
+fn page_key(
+    r: &reader::Reader,
+    scroll: f32,
+    sel: Option<(usize, usize)>,
+    theme_key: u16,
+    hl: &[(usize, usize, [u8; 3], u8, bool)],
+    scale: f32,
+) -> u64 {
+    page_key_of(
+        r.chapter,
+        r.layout.lines.len(),
+        scroll,
+        r.w,
+        r.h,
+        sel,
+        theme_key,
+        hl,
+        scale,
+    )
+}
+
+/// 按「章节 + 行数 + 滚动 + 视口」组缓存键：预载邻章的页面纹理时当前章还没切过去，
+/// 只能拿预载版面的行数当参数，因此把组键逻辑单独抽出来共用。
+#[allow(clippy::too_many_arguments)]
+fn page_key_of(
+    chapter: usize,
+    lines: usize,
+    scroll: f32,
+    w: f32,
+    h: f32,
+    sel: Option<(usize, usize)>,
+    theme_key: u16,
+    hl: &[(usize, usize, [u8; 3], u8, bool)],
+    scale: f32,
+) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hh = std::collections::hash_map::DefaultHasher::new();
+    chapter.hash(&mut hh);
+    ((scroll * 4.0) as i64).hash(&mut hh);
+    ((w * 2.0) as i64).hash(&mut hh);
+    ((h * 2.0) as i64).hash(&mut hh);
+    ((scale * 100.0) as i64).hash(&mut hh);
+    sel.hash(&mut hh);
+    lines.hash(&mut hh);
+    hl.hash(&mut hh);
+    theme_key.hash(&mut hh);
+    hh.finish()
+}
+
+/// 邻章要落的那一页：章节号、缓存键、页顶滚动量与行区间。
+/// 预载邻章纹理和跨章跟手翻页露出的邻页都用它，保证两边算出的键完全一致。
+struct ChapterPage {
+    ch: usize,
+    key: u64,
+    top: f32,
+    range: Option<(usize, usize)>,
+    hl: Vec<(usize, usize, [u8; 3], u8, bool)>,
+}
+
+/// 选区手柄的命中半径与显示半径（点）。
+const HANDLE_HIT: f32 = 16.0;
+const HANDLE_R: f32 = 5.5;
+
+/// 拖动选区手柄时在手指上方弹出的放大镜：直接放大画布纹理的局部区域。
+/// 采用左右长条造型（横向比纵向宽），更贴合一行文字的阅读范围。
+fn magnifier(p: &egui::Painter, tex: egui::TextureId, canvas: Rect, at: Pos2, acc: Color32) {
+    const ZOOM: f32 = 2.2;
+    const W: f32 = 150.0;
+    const H: f32 = 58.0;
+    let src_w = W / ZOOM;
+    let src_h = H / ZOOM;
+    let src_c = pos2(at.x, at.y - H * 0.12);
+    let center = pos2(at.x, at.y - H * 2.0 - 16.0);
+    let rect = Rect::from_center_size(center, vec2(W, H));
+    let uv = |q: Pos2| {
+        pos2(
+            ((q.x - canvas.left()) / canvas.width()).clamp(0.0, 1.0),
+            ((q.y - canvas.top()) / canvas.height()).clamp(0.0, 1.0),
+        )
+    };
+    let uvr = Rect::from_min_max(
+        uv(pos2(src_c.x - src_w * 0.5, src_c.y - src_h * 0.5)),
+        uv(pos2(src_c.x + src_w * 0.5, src_c.y + src_h * 0.5)),
+    );
+    p.add(egui::Shape::Rect(
+        egui::epaint::RectShape::new(
+            rect,
+            12.0,
+            Color32::WHITE,
+            egui::Stroke::NONE,
+            egui::StrokeKind::Inside,
+        )
+        .with_texture(tex, uvr),
+    ));
+    // 中央竖线标记放大区域对应的字符位置。
+    p.line_segment(
+        [pos2(center.x, rect.top() + 6.0), pos2(center.x, rect.bottom() - 6.0)],
+        egui::Stroke::new(1.5, acc),
+    );
+    p.rect_stroke(
+        rect.expand(1.0),
+        13.0,
+        egui::Stroke::new(1.5, Color32::WHITE),
+        egui::StrokeKind::Outside,
+    );
+    p.rect_stroke(
+        rect.expand(2.5),
+        14.0,
+        egui::Stroke::new(1.0, Color32::from_black_alpha(70)),
+        egui::StrokeKind::Outside,
+    );
+}
+
+/// 划线预设色（参照 iReader 的取色条，触屏上比调色盘好点）。
+const HL_PRESETS: [[u8; 3]; 5] = [
+    [0xE8, 0xB0, 0x4B],
+    [0x4C, 0xAF, 0x50],
+    [0x2B, 0x6C, 0xB0],
+    [0xC0, 0x50, 0x4D],
+    [0x8E, 0x5A, 0xC8],
+];
+
+/// 章节标题（取不到标题时用「未命名章节」，不再按章序号臆造「第 N 章」）。
+fn chapter_name(r: &reader::Reader, ch: usize) -> String {
+    let t = r.title_at(ch).trim();
+    if t.is_empty() {
+        "未命名章节".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// 书签条目文案：章节名 + 本章页码（页码按当前排版现算，重绘后依然对得上）。
+fn mark_label(r: &reader::Reader, off: usize) -> String {
+    mark_label_at(r, r.chapter, r.chapter, off)
+}
+
+/// 指定章节书签的文案：同章时附页码，其他章节只有标题（页码需按该章排版另算）。
+fn mark_label_at(r: &reader::Reader, cur: usize, ch: usize, off: usize) -> String {
+    let title = chapter_name(r, ch);
+    if ch == cur {
+        format!("{title} · 第{}页", r.page_no_at(off).0)
+    } else {
+        title
+    }
+}
+
+/// 侧边栏书签条目显示文案：标题按章节现取，同章书签的页码按当前排版现算。
+fn mark_row_label(
+    m: &crate::settings::Bookmark,
+    cur: usize,
+    r: Option<&reader::Reader>,
+) -> String {
+    match r {
+        Some(rd) => mark_label_at(rd, cur, m.chapter, m.offset),
+        None => {
+            if m.label.is_empty() {
+                "未命名章节".to_string()
+            } else {
+                m.label.clone()
+            }
+        }
+    }
+}
+
+/// 点击划线尾端的笔记标识（仅带笔记的划线才有）打开对应笔记浮窗。
+fn note_dots_at(
+    list: &[crate::settings::Highlight],
+    r: &reader::Reader,
+    x: f32,
+    y: f32,
+) -> Option<(usize, usize)> {
+    let yy = y + r.scroll;
+    list.iter()
+        .filter(|h| h.chapter == r.chapter && !h.note.is_empty())
+        .find_map(|h| {
+            let (bx, by, bw, bh) = crate::render::note_badge_rect(&r.layout, r.w, h.start, h.end)?;
+            // 标识在满行时会缩进页边，点按区域补足到一个最小可点尺寸，别让小方块难点中。
+            let (hx, hw) = (bx - 5.0, (bw + 10.0).max(20.0));
+            let (hy, hh) = (by - 6.0, (bh + 12.0).max(20.0));
+            if x >= hx && x <= hx + hw && yy >= hy && yy <= hy + hh {
+                Some((h.start, h.end))
+            } else {
+                None
+            }
+        })
+}
+
+impl App {
+    fn th(&self) -> theme::Theme {
+        self.settings.theme()
+    }
+
+    pub fn build_ui(&mut self, ui: &mut egui::Ui) {
+        self.poll_library();
+        let ctx = ui.ctx().clone();
+        // 界面缩放只在滑条松手后应用：拖动过程中逐帧改 zoom_factor 会让整屏反复重排、闪烁。
+        if !self.show_settings {
+            self.ui_scale_dragging = false;
+        }
+        if !self.ui_scale_dragging {
+            ctx.set_zoom_factor(self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX));
+        }
+        // 书架固定浅色控件风格：阅读主题只在阅读区生效，回到书架不跟着变暗。
+        let dark = self.reader.is_some() && self.settings.is_dark();
+        ctx.set_visuals(if dark {
+            egui::Visuals::dark()
+        } else {
+            egui::Visuals::light()
+        });
+        ctx.all_styles_mut(|s| {
+            s.animation_time = 0.2;
+            // egui 0.38 默认允许在 Label 上拖选文字：在设置窗口里拖滑条、拖标题栏
+            // 会顺手把旁边的标签选成蓝色高亮，看起来像「误触选中文本」。
+            // 正文选字是我们自己实现的，这里一律关掉 egui 的标签选择。
+            s.interaction.selectable_labels = false;
+            s.interaction.multi_widget_text_select = false;
+        });
+
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if self.show_panel {
+                self.show_panel = false;
+            } else if self.show_settings {
+                self.show_settings = false;
+            } else if self.show_search {
+                self.show_search = false;
+            } else if self.menu.is_some() {
+                self.menu = None;
+            } else if self.zoom.is_some() {
+                self.zoom = None;
+            } else if self.bars_hidden {
+                self.bars_hidden = false;
+            } else if let Some(r) = &mut self.reader {
+                if r.sel.is_some() {
+                    r.sel = None;
+                    r.anchor = None;
+                    self.canvas_key = None;
+                } else {
+                    self.sidebar = false;
+                }
+            } else {
+                self.sidebar = false;
+            }
+        }
+
+        if self.reader.is_some() {
+            self.reader_keys(&ctx);
+        }
+
+        if self.reader.is_none() {
+            self.shelf(ui);
+        } else {
+            self.reader_ui(ui);
+        }
+
+        self.settings_window(&ctx);
+        self.note_window(&ctx);
+        self.aside_popup(&ctx);
+        self.error_toast(&ctx);
+        self.context_menu(&ctx);
+        self.drag_overlay(&ctx);
+    }
+
+    fn reader_keys(&mut self, ctx: &egui::Context) {
+        if ctx.memory(|m| m.focused().is_some()) {
+            return;
+        }
+        // 设置 / 搜索窗口开着时不响应翻页快捷键：在窗口里按方向键不该顺手翻页。
+        if self.show_settings || self.show_search {
+            return;
+        }
+        let mut next = false;
+        let mut prev = false;
+        let mut copy = false;
+        let mut find = false;
+        let mut immersive = false;
+        let mut bookmark = false;
+        ctx.input(|i| {
+            if i.key_pressed(Key::PageDown) || i.key_pressed(Key::ArrowRight) {
+                next = true;
+            }
+            if i.key_pressed(Key::PageUp) || i.key_pressed(Key::ArrowLeft) {
+                prev = true;
+            }
+            if i.key_pressed(Key::ArrowDown) {
+                next = true;
+            }
+            if i.key_pressed(Key::ArrowUp) {
+                prev = true;
+            }
+            if i.key_pressed(Key::Space) {
+                if i.modifiers.shift {
+                    prev = true;
+                } else {
+                    next = true;
+                }
+            }
+            if i.key_pressed(Key::C) && i.modifiers.command {
+                copy = true;
+            }
+            if i.key_pressed(Key::F) && i.modifiers.command {
+                find = true;
+            }
+            if i.key_pressed(Key::B) && i.modifiers.command {
+                bookmark = true;
+            }
+            if i.key_pressed(Key::F11) {
+                immersive = true;
+            }
+        });
+        if bookmark {
+            if let Some(r) = &self.reader {
+                let off = match r.sel {
+                    Some((a, _)) => a,
+                    _ => r.top_offset(),
+                };
+                let key = self.cur_key.clone();
+                let label = mark_label(r, off);
+                self.marks.add(&key, r.chapter, off, label);
+                self.error = Some("已添加书签".to_string());
+            }
+        }
+        if find {
+            self.show_search = true;
+            self.search_dirty = true;
+        }
+        if immersive {
+            self.bars_hidden = !self.bars_hidden;
+        }
+        if copy {
+            if let Some(r) = &self.reader {
+                let txt = r.selection_text();
+                if !txt.is_empty() {
+                    ctx.copy_text(txt);
+                    let t = ctx.input(|i| i.time);
+                    self.toast = Some(("已复制".to_string(), t));
+                }
+            }
+        }
+        // 键盘翻页也走翻页动画，和点按/拖动的手感保持一致。
+        let t = ctx.input(|i| i.time);
+        if next {
+            self.turn_page(true, t);
+        } else if prev {
+            self.turn_page(false, t);
+        }
+    }
+
+    fn shelf(&mut self, ui: &mut egui::Ui) {
+        // 书架固定用浅色外观：阅读主题（含夜间模式）只作用于阅读区，不影响书架。
+        let th = theme::SHELF;
+        let bg = th.bg;
+        let bgc = Color32::from_rgb(bg[0], bg[1], bg[2]);
+        let acc = accent(th);
+        let ctx = ui.ctx().clone();
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(bgc))
+            .show(ui, |ui| {
+                ui.add_space(24.0);
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    ui.label(RichText::new("Sumire").size(26.0).color(acc).strong());
+                    ui.add_space(10.0);
+                    ui.label(
+                        RichText::new(format!("{} 本", self.lib.entries.len()))
+                            .size(12.0)
+                            .weak(),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add_space(24.0);
+                        if ui.button("设置").clicked() {
+                            self.show_settings = true;
+                        }
+                        ui.add_space(6.0);
+                        let mut sort = self.lib.sort;
+                        egui::ComboBox::from_id_salt("shelf_sort")
+                            .selected_text(sort.name())
+                            .width(96.0)
+                            .show_ui(ui, |ui| {
+                                for s in [
+                                    SortMode::Recent,
+                                    SortMode::Title,
+                                    SortMode::Added,
+                                    SortMode::Manual,
+                                ] {
+                                    ui.selectable_value(&mut sort, s, s.name());
+                                }
+                            });
+                        if sort != self.lib.sort {
+                            self.lib.set_sort(sort);
+                        }
+                        ui.label(RichText::new("排序").size(12.0).weak());
+                    });
+                });
+                ui.add_space(6.0);
+                let folders: Vec<String> = {
+                    let mut v: Vec<String> = self
+                        .lib
+                        .entries
+                        .iter()
+                        .filter_map(|e| e.folder.clone())
+                        .collect();
+                    v.sort();
+                    v.dedup();
+                    v
+                };
+                ui.horizontal(|ui| {
+                    ui.add_space(24.0);
+                    if ui
+                        .selectable_label(!self.shelf_recent, RichText::new("全部").size(12.0))
+                        .clicked()
+                    {
+                        self.shelf_recent = false;
+                    }
+                    if ui
+                        .selectable_label(self.shelf_recent, RichText::new("最近阅读").size(12.0))
+                        .clicked()
+                    {
+                        self.shelf_recent = true;
+                    }
+                    ui.add_space(8.0);
+                    let mut pick: Option<Option<String>> = None;
+                    egui::ComboBox::from_id_salt("shelf_folder")
+                        .selected_text(match &self.shelf_folder {
+                            Some(f) => truncate_chars(f, 16),
+                            None => "全部分类".to_string(),
+                        })
+                        .width(120.0)
+                        .show_ui(ui, |ui| {
+                            if ui
+                                .selectable_label(self.shelf_folder.is_none(), "全部分类")
+                                .clicked()
+                            {
+                                pick = Some(None);
+                            }
+                            for f in &folders {
+                                let on = self.shelf_folder.as_deref() == Some(f.as_str());
+                                if ui.selectable_label(on, f).clicked() {
+                                    pick = Some(Some(f.clone()));
+                                }
+                            }
+                        });
+                    if let Some(p) = pick {
+                        self.shelf_folder = p;
+                        self.shelf_recent = false;
+                    }
+                    ui.add_space(12.0);
+                    ui.label(RichText::new("把 EPUB 拖进窗口即可导入").size(12.0).weak());
+                });
+                ui.add_space(14.0);
+
+                if self.lib.entries.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(80.0);
+                        ui.label(RichText::new("书库还是空的").size(16.0));
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("拖入 .epub 文件即可加入书库").size(12.0).weak());
+                    });
+                    return;
+                }
+
+                let mut entries = self.lib.entries.clone();
+                if let Some(f) = &self.shelf_folder {
+                    entries.retain(|e| e.folder.as_deref() == Some(f.as_str()));
+                }
+                let allow_drag = !self.shelf_recent && self.shelf_folder.is_none();
+                if self.shelf_recent {
+                    entries.retain(|e| e.last > 0);
+                    entries.sort_by(|a, b| b.last.cmp(&a.last));
+                    if entries.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            ui.label(RichText::new("还没有阅读记录").size(12.0).weak());
+                        });
+                        return;
+                    }
+                }
+                let avail = ui.available_width() - 48.0;
+                let gap = 14.0;
+                let cols = ((avail / 156.0).floor() as usize).clamp(3, 6);
+                let cell_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
+                    .max(90.0);
+                let cover_h = cell_w * 1.5;
+                let mut open: Option<std::path::PathBuf> = None;
+                self.shelf_rects.clear();
+                let now_t = ui.input(|i| i.time);
+
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.add_space(2.0);
+                        let mut i = 0usize;
+                        while i < entries.len() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(24.0);
+                                for c in 0..cols {
+                                    let idx = i + c;
+                                    if idx >= entries.len() {
+                                        break;
+                                    }
+                                    let e = &entries[idx];
+                                    let pct = self.progress.percent(&e.id).unwrap_or(0.0);
+                                    let key = format!("{}#{idx}", e.path.to_string_lossy());
+                                    let tex = self.cover_tex(&ctx, &e.path, &key);
+                                    ui.allocate_ui_with_layout(
+                                        vec2(cell_w, cover_h + 74.0),
+                                        Layout::top_down(Align::Min),
+                                        |ui| {
+                                            let resp = self.shelf_cell(
+                                                ui, e, pct, tex, cell_w, cover_h, th.dark, acc,
+                                            );
+                                            let r = Rect::from_min_size(
+                                                resp.rect.min,
+                                                vec2(cell_w, cover_h + 74.0),
+                                            );
+                                            self.shelf_rects.push((idx, r));
+                                            if resp.clicked() {
+                                                open = Some(e.path.clone());
+                                            }
+                                            if resp.is_pointer_button_down_on()
+                                                && self.shelf_press.is_none()
+                                            {
+                                                self.shelf_press = Some((idx, now_t));
+                                            }
+                                            if resp.dragged() {
+                                                if let Some((pi, pt)) = self.shelf_press {
+                                                    if pi == idx && now_t - pt >= 0.4 && allow_drag
+                                                    {
+                                                        self.shelf_drag = Some(idx);
+                                                    }
+                                                }
+                                            }
+                                            if self.shelf_drag == Some(idx) {
+                                                ui.painter().rect_stroke(
+                                                    r,
+                                                    4.0,
+                                                    egui::Stroke::new(2.0, acc),
+                                                    egui::StrokeKind::Outside,
+                                                );
+                                            }
+                                        },
+                                    );
+                                    if c + 1 < cols {
+                                        ui.add_space(gap);
+                                    }
+                                }
+                            });
+                            ui.add_space(gap + 4.0);
+                            i += cols;
+                        }
+                        ui.add_space(24.0);
+                    });
+
+                if ui.input(|i| i.pointer.any_released()) {
+                    if let Some(from) = self.shelf_drag.take() {
+                        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                            let target = self
+                                .shelf_rects
+                                .iter()
+                                .find(|(_, r)| r.contains(p))
+                                .map(|(i, _)| *i);
+                            if let Some(to) = target {
+                                if to != from {
+                                    self.lib.reorder(from, to);
+                                }
+                            }
+                        }
+                    }
+                    self.shelf_press = None;
+                }
+
+                if let Some(p) = open {
+                    self.open_path(&p);
+                }
+            });
+    }
+
+    fn shelf_cell(
+        &self,
+        ui: &mut egui::Ui,
+        e: &crate::library::Entry,
+        pct: f32,
+        tex: Option<egui::TextureHandle>,
+        cell_w: f32,
+        cover_h: f32,
+        dark: bool,
+        acc: Color32,
+    ) -> egui::Response {
+        let sense = Sense::click_and_drag();
+        let (rect, resp) = ui.allocate_exact_size(vec2(cell_w, cover_h + 74.0), sense);
+        let p = ui.painter();
+        let card = Rect::from_min_size(rect.min, vec2(cell_w, cover_h));
+        p.rect_filled(
+            card,
+            4.0,
+            if dark {
+                Color32::from_rgb(0x2a, 0x2a, 0x2a)
+            } else {
+                Color32::from_rgb(0xe9, 0xe9, 0xe9)
+            },
+        );
+        match tex {
+            Some(t) => {
+                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                p.image(t.id(), card, uv, Color32::WHITE);
+            }
+            None => {
+                p.text(
+                    card.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "无封面",
+                    egui::FontId::proportional(12.0),
+                    if dark {
+                        Color32::from_gray(120)
+                    } else {
+                        Color32::from_gray(150)
+                    },
+                );
+            }
+        }
+        let title = truncate_chars(&e.title, 34);
+        let tp = rect.min + vec2(0.0, cover_h + 6.0);
+        p.text(
+            tp,
+            egui::Align2::LEFT_TOP,
+            title,
+            egui::FontId::proportional(13.0),
+            if dark {
+                Color32::from_gray(230)
+            } else {
+                Color32::from_gray(30)
+            },
+        );
+        let ap = tp + vec2(0.0, 38.0);
+        p.text(
+            ap,
+            egui::Align2::LEFT_TOP,
+            truncate_chars(&e.creator, 20),
+            egui::FontId::proportional(11.0),
+            if dark {
+                Color32::from_gray(150)
+            } else {
+                Color32::from_gray(110)
+            },
+        );
+        let bar = Rect::from_min_size(ap + vec2(0.0, 18.0), vec2(cell_w, 4.0));
+        p.rect_filled(
+            bar,
+            2.0,
+            if dark {
+                Color32::from_gray(70)
+            } else {
+                Color32::from_gray(210)
+            },
+        );
+        let mut fill = bar;
+        fill.set_width((cell_w * pct.clamp(0.0, 1.0)).max(0.0));
+        if pct > 0.001 {
+            p.rect_filled(fill, 2.0, acc);
+        }
+        p.text(
+            bar.left_bottom() + vec2(0.0, 3.0),
+            egui::Align2::LEFT_TOP,
+            format!("{:.0}%", pct * 100.0),
+            egui::FontId::proportional(10.0),
+            if dark {
+                Color32::from_gray(140)
+            } else {
+                Color32::from_gray(120)
+            },
+        );
+        if resp.hovered() {
+            p.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(1.0, acc.gamma_multiply(0.7)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        resp
+    }
+
+    fn cover_tex(
+        &mut self,
+        ctx: &egui::Context,
+        path: &std::path::Path,
+        key: &str,
+    ) -> Option<egui::TextureHandle> {
+        if let Some(v) = self.covers.get(key) {
+            return v.clone();
+        }
+        let tex = crate::epub::Book::open(path)
+            .ok()
+            .and_then(|b| b.cover_bytes())
+            .and_then(|bytes| crate::render::decode_rgba(&bytes))
+            .map(|(data, w, h)| {
+                let img =
+                    egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &data);
+                ctx.load_texture(format!("cover:{key}"), img, egui::TextureOptions::LINEAR)
+            });
+        self.covers.insert(key.to_string(), tex.clone());
+        tex
+    }
+
+    fn reader_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+        let th = self.th();
+        let bg = th.bg;
+        let bgc = Color32::from_rgb(bg[0], bg[1], bg[2]);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(bgc))
+            .show(ui, |ui| {
+                let avail = ui.available_size();
+                let (rect, resp) =
+                    ui.allocate_exact_size(avail, Sense::click_and_drag());
+                self.canvas_paint(ui, rect);
+                self.canvas_input(ui, &resp, rect);
+            });
+
+        self.page_overlay(&ctx, th);
+        self.selection_overlay(&ctx, th);
+        self.reader_bars(&ctx, th);
+        self.toc_drawer(&ctx, th);
+        self.zoom_overlay(&ctx, th);
+        self.mark_toast(&ctx, th);
+        self.copy_toast(&ctx, th);
+
+        self.search_window(&ctx);
+    }
+
+    /// 页眉页脚（仿 iReader）：左上章节标题，左下页码，右下时间 | 电量。
+    fn page_overlay(&mut self, ctx: &egui::Context, th: theme::Theme) {
+        let base = match self.canvas_rect {
+            Some(r) => r,
+            None => return,
+        };
+        // 页眉页脚用正文字色；夜间主题的字色本来就贴近纸色（#333 on #000），
+        // 照搬会看不见，这时换成浅色。有底图的主题按浅底处理，保留原字色。
+        // 菜单展开时页脚压在深灰菜单条（#2C2C2C）上，日间主题的深色字会直接糊掉，
+        // 这时固定用白色，和菜单里的文字同色；页眉在纸面上，始终用正文字色。
+        let ink = if th.bg_img.is_some() {
+            Color32::from_rgb(th.fg[0], th.fg[1], th.fg[2])
+        } else {
+            ink_on(
+                Color32::from_rgb(th.bg[0], th.bg[1], th.bg[2]),
+                Color32::from_rgb(th.fg[0], th.fg[1], th.fg[2]),
+            )
+        };
+        let color = if !self.bars_hidden {
+            Color32::from_rgb(0xFF, 0xFF, 0xFF)
+        } else {
+            ink
+        };
+        let (title, pages, pending) = match &mut self.reader {
+            Some(r) => {
+                let t = r.chapter_title().to_string();
+                let t = if t.is_empty() {
+                    r.book.title.clone()
+                } else {
+                    t
+                };
+                let (cur, total) = r.book_page();
+                (t, page_label(cur, total), r.pages_pending())
+            }
+            None => return,
+        };
+        if pending {
+            ctx.request_repaint();
+        }
+        // 翻页动画中邻页已经滑进来，它的页眉页脚要跟着一起走：
+        // 章节名与页码提前算好（邻章标题来自目录、页码来自页数统计），
+        // 跨章翻页时就不会先顶着上一章的标题、落位后才跳变。
+        // 滑动样式两页并排平移；仿真样式邻页铺在当前页底下原地露出，
+        // 页眉页脚按翻页进度交叉淡入淡出，和纸面一起切换。
+        // 书签角标同样预载：当前页与邻页各判一次，翻页时跟着页面平移，
+        // 只在真正有书签的那一页出现，不做淡入淡出。
+        let marks = self.marks.list(&self.cur_key).to_vec();
+        let marked_cur = match &self.reader {
+            Some(r) => r.page_marked(&marks),
+            None => false,
+        };
+        let w_pt = base.width().max(1.0);
+        let mut lanes: Vec<(f32, String, String, f32, bool)> = Vec::new();
+        match &self.flip {
+            Some(f) => {
+                let prog = ((-(f.dir as f32) * f.dx) / w_pt).clamp(0.0, 1.0);
+                let (t, cur, total) = match &mut self.reader {
+                    Some(r) => r.neighbor_labels(f.dir as i32),
+                    None => (String::new(), None, None),
+                };
+                let marked_nb = match &self.reader {
+                    Some(r) => r.neighbor_marked(f.dir as i32, &marks),
+                    None => false,
+                };
+                let nb = page_label(cur, total);
+                if self.settings.anim == 1 {
+                    // 仿真：邻页在下面，页眉页脚原位置交叉淡化。
+                    if prog > 0.0 {
+                        lanes.push((0.0, t, nb, prog, marked_nb));
+                    }
+                    lanes.push((0.0, title, pages, 1.0 - prog, marked_cur));
+                } else {
+                    let nx = f.dx + f.dir as f32 * w_pt;
+                    if nx.abs() < w_pt - 1.0 {
+                        lanes.push((nx, t, nb, 1.0, marked_nb));
+                    }
+                    lanes.push((f.dx, title, pages, 1.0, marked_cur));
+                }
+            }
+            None => lanes.push((self.paint_dx, title, pages, 1.0, marked_cur)),
+        }
+        let clock = clock_text();
+        let foot = match battery_text() {
+            Some(b) => format!("{clock} | {b}"),
+            None => clock,
+        };
+        let layer =
+            egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("page_overlay"));
+        let p = ctx.layer_painter(layer);
+        // 书签画在 Middle：工具栏展开时压在上面，角标本身不跟着菜单移动。
+        let mark_layer =
+            egui::LayerId::new(egui::Order::Middle, egui::Id::unique("page_mark"));
+        let pm = ctx.layer_painter(mark_layer);
+        let font = egui::FontId::proportional(11.0);
+        // 章节名和正文同一款字（常规字重），只把字号放大一点，贴着页面顶边 2px。
+        let head_font = egui::FontId::proportional(13.0);
+        let left = base.left() + reader::PAD_X;
+        let right = base.right() - reader::PAD_X;
+        // 顶栏标题只在沉浸模式（工具栏隐藏）时画；平时标题由工具栏承载，避免与工具栏重叠。
+        let max_chars = ((base.width() - 2.0 * reader::PAD_X) / 13.0) as usize;
+        for (off, t, pg, a, mk) in lanes.iter() {
+            let k = a.clamp(0.0, 1.0);
+            if k <= 0.01 {
+                continue;
+            }
+            // 角标不做透明度过渡：仿真样式两页同位，只在完全落位的那一页画。
+            if *mk && k >= 0.99 {
+                let x1 = right + *off;
+                let x0 = x1 - 13.0;
+                let y0 = base.top();
+                let y1 = y0 + 24.0;
+                let mx = (x0 + x1) * 0.5;
+                let red = Color32::from_rgb(214, 48, 49);
+                let mut m = egui::Mesh::default();
+                m.colored_vertex(pos2(x0, y0), red);
+                m.colored_vertex(pos2(x1, y0), red);
+                m.colored_vertex(pos2(x1, y1), red);
+                m.colored_vertex(pos2(mx, y1 - 7.0), red);
+                m.colored_vertex(pos2(x0, y1), red);
+                m.add_triangle(0, 1, 2);
+                m.add_triangle(0, 2, 3);
+                m.add_triangle(0, 3, 4);
+                pm.add(egui::Shape::mesh(m));
+            }
+            let c = if k >= 0.99 {
+                color
+            } else {
+                Color32::from_rgba_unmultiplied(
+                    color.r(),
+                    color.g(),
+                    color.b(),
+                    (color.a() as f32 * k) as u8,
+                )
+            };
+            if self.bars_hidden {
+                p.text(
+                    pos2(left + off, base.top() + 2.0),
+                    egui::Align2::LEFT_TOP,
+                    truncate_chars(t, max_chars.max(6)),
+                    head_font.clone(),
+                    c,
+                );
+            }
+            p.text(
+                pos2(left + off, base.bottom() - 6.0),
+                egui::Align2::LEFT_BOTTOM,
+                pg,
+                font.clone(),
+                c,
+            );
+        }
+        // 时间 / 电量是状态信息，不随页面滑动：只画一次，钉在右角。
+        let foot_off = lanes.last().map(|l| l.0).unwrap_or(0.0);
+        p.text(
+            pos2(right + foot_off, base.bottom() - 6.0),
+            egui::Align2::RIGHT_BOTTOM,
+            &foot,
+            font.clone(),
+            color,
+        );
+    }
+
+    /// 阅读页中央呼出面板（仿 iReader 6.8）：顶栏（返回 + 书名 + 搜索）、
+    /// 底部进度条与四图标工具栏、上滑展开的分页设置面板与圆点指示器。
+    fn reader_bars(&mut self, ctx: &egui::Context, _th: theme::Theme) {
+        let base = match self.canvas_rect {
+            Some(r) => r,
+            None => return,
+        };
+        let t = ctx.animate_bool(egui::Id::unique("bars_anim"), !self.bars_hidden);
+        // 工具栏收起时顺带收起设置面板，避免下次呼出时停在半开状态。
+        if self.bars_hidden {
+            self.show_panel = false;
+            self.panel_off = 0.0;
+            self.panel_anim = None;
+        }
+        // 设置面板高度用动画展开 / 收起，避免整条菜单瞬间跳高跳矮。
+        let panel_t = ctx.animate_bool_with_time(
+            egui::Id::unique("panel_open"),
+            self.show_panel,
+            PANEL_SECS,
+        );
+        if t <= 0.0 {
+            return;
+        }
+        let (percent, pending) = match &mut self.reader {
+            Some(r) => {
+                let percent = r.book_percent();
+                let pending = r.pages_pending();
+                (percent, pending)
+            }
+            None => return,
+        };
+        if pending {
+            ctx.request_repaint();
+        }
+        let a = (t * 255.0) as u8;
+        // iReader 的菜单底色是中性深灰（#2C2C2C），不是纯黑，正文透出来也不发灰。
+        let bar = Color32::from_rgba_unmultiplied(44, 44, 44, a);
+        let c = BarCols {
+            fg: Color32::from_rgba_unmultiplied(255, 255, 255, a),
+            // 次级文字（图标下的标签、滑条数值）用 88% 白：再低在 #2C2C2C 上就发灰，
+            // 日间主题下看着像「没点亮」，用户会以为字色没生效。
+            dim: Color32::from_rgba_unmultiplied(255, 255, 255, (a as f32 * 0.88) as u8),
+            faint: Color32::from_rgba_unmultiplied(255, 255, 255, (a as f32 * 0.30) as u8),
+            hover: Color32::from_rgba_unmultiplied(255, 255, 255, (a as f32 * 0.10) as u8),
+            accent: Color32::from_rgba_unmultiplied(214, 132, 66, a),
+        };
+        let BarCols {
+            fg,
+            dim,
+            faint,
+            hover,
+            accent,
+        } = c;
+        let top_h = 50.0;
+        let row_prog = 56.0;
+        let row_tool = 64.0;
+        let panel_content = 232.0;
+        let dots_h = 40.0;
+        let panel_h = panel_content + dots_h;
+        let base_h = row_prog + row_tool;
+        let pinned = self.settings.top;
+        let night_mode = self.settings.night_mode;
+        let mut act: Option<BarAct> = None;
+
+        // 面板切页的位移补完统一在绘制之前推进：动画结束的这一帧就切到目标页，
+        // 否则最后一帧还会画旧页，看起来像闪一下。
+        if let Some((from, to, t0)) = self.panel_anim {
+            let k = ((ctx.input(|i| i.time) - t0) / PANEL_SECS as f64) as f32;
+            if k >= 1.0 {
+                self.panel_anim = None;
+                self.panel_off = 0.0;
+                if to.abs() > 0.5 {
+                    let cur = self.panel_page.min(1);
+                    self.panel_page = if to < 0.0 {
+                        (cur + 1).min(1)
+                    } else {
+                        cur.saturating_sub(1)
+                    };
+                }
+            } else {
+                let e = 1.0 - (1.0 - k).powi(3);
+                self.panel_off = from + (to - from) * e;
+                ctx.request_repaint();
+            }
+        }
+
+        // 切页动画推进完再取当前页，保证这一帧画的就是动画终点那一页。
+        let page = self.panel_page.min(1);
+
+        // 菜单弹出时覆盖阅读区：只能点一下收起菜单，不能选字 / 翻页 / 点正文。
+        // 这里只铺一层透明的点击拦截区，绝不压暗正文——菜单不该改变阅读区的颜色。
+        let mut mask_close = false;
+        if t > 0.001 {
+            // 遮罩必须压在工具栏下面（Middle < Foreground），否则它会把菜单点击全吞掉；
+            // 点击判定也只取两条工具栏之间的正文区域，绝不覆盖工具栏本身。
+            let click_area = Rect::from_min_max(
+                pos2(base.left(), base.top() + top_h),
+                pos2(base.right(), base.bottom() - base_h - panel_h * panel_t),
+            );
+            egui::Area::new(egui::Id::unique("panel_mask"))
+                .order(egui::Order::Middle)
+                .fixed_pos(base.min)
+                .show(ctx, |ui| {
+                    ui.allocate_exact_size(base.size(), Sense::hover());
+                    let resp = ui.interact(
+                        click_area,
+                        ui.scope_id().with("panel_mask_click"),
+                        Sense::click(),
+                    );
+                    if resp.clicked() {
+                        mask_close = true;
+                    }
+                });
+        }
+
+        // 拖动进度条时的浮窗要露出到菜单上方（菜单 Area 会把超出部分裁掉），
+        // 先把内容攒在这里，等菜单画完再用顶层画笔单独画。
+        let mut seek_pop: Option<(String, String, f32, Rect)> = None;
+        // 顶栏章节名：参考 6.8 的样式，粗体居中，和页眉取同一个章节标题。
+        let head = match &self.reader {
+            Some(r) => {
+                let t = r.chapter_title().to_string();
+                if t.is_empty() {
+                    r.book.title.clone()
+                } else {
+                    t
+                }
+            }
+            None => String::new(),
+        };
+        // 顶部栏：返回书架 + 章节名 + 置顶 + 搜索（置顶紧贴搜索左侧）。
+        let y_top = base.top() - (1.0 - t) * top_h;
+        egui::Area::new(egui::Id::unique("reader_top_bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(base.left(), y_top))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(base.width(), top_h), Sense::hover());
+                let p = ui.painter().clone();
+                p.rect_filled(rect, 0.0, bar);
+                let back = Rect::from_min_size(rect.min, vec2(50.0, top_h));
+                let br = ui.interact(back, ui.scope_id().with("bar_back"), Sense::click());
+                if br.hovered() {
+                    p.rect_filled(back, 0.0, hover);
+                }
+                let bc = back.center();
+                let st = egui::Stroke::new(1.7, fg);
+                p.line_segment([pos2(bc.x + 5.0, bc.y - 6.5), pos2(bc.x - 1.5, bc.y)], st);
+                p.line_segment([pos2(bc.x - 1.5, bc.y), pos2(bc.x + 5.0, bc.y + 6.5)], st);
+                if br.clicked() {
+                    act = Some(BarAct::Back);
+                }
+                // 章节名居中；左右各让出 50px 图标区，长了就截断。
+                let room = (rect.width() - 100.0).max(40.0);
+                let max_chars = (room / 13.0) as usize;
+                p.text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    truncate_chars(&head, max_chars.max(6)),
+                    egui::FontId::proportional(13.0),
+                    fg,
+                );
+                let search = Rect::from_min_size(
+                    pos2(rect.right() - 50.0, rect.top()),
+                    vec2(50.0, top_h),
+                );
+                let pin_r = Rect::from_min_size(
+                    pos2(rect.right() - 100.0, rect.top()),
+                    vec2(50.0, top_h),
+                );
+                let sr = ui.interact(search, ui.scope_id().with("bar_search"), Sense::click());
+                if sr.hovered() {
+                    p.rect_filled(search, 0.0, hover);
+                }
+                bar_icon(&p, 2, search.center(), fg);
+                if sr.clicked() {
+                    act = Some(BarAct::Search);
+                }
+                let pr = ui.interact(pin_r, ui.scope_id().with("bar_pin"), Sense::click());
+                if pr.hovered() {
+                    p.rect_filled(pin_r, 0.0, hover);
+                }
+                bar_icon(&p, 3, pin_r.center(), if pinned { accent } else { fg });
+                if pr.clicked() {
+                    act = Some(BarAct::Pin);
+                }
+            });
+
+        // 底部：设置面板（直接切页）+ 进度条行 + 工具栏图标行。
+        let total_h = base_h + panel_h * panel_t;
+        let y_bot = base.bottom() - total_h + (1.0 - t) * base_h;
+        egui::Area::new(egui::Id::unique("reader_bottom_bar"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(base.left(), y_bot))
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(vec2(base.width(), total_h), Sense::hover());
+                let p = ui.painter().clone();
+                p.rect_filled(rect, 0.0, bar);
+                let prog_top = rect.top() + panel_h * panel_t;
+                // —— 设置面板：两页横向跟手切换（也能点圆点翻页） ——
+                if panel_t > 0.001 {
+                    let top = rect.top();
+                    let clip = Rect::from_min_max(
+                        rect.min,
+                        pos2(rect.right(), rect.top() + panel_h * panel_t),
+                    );
+                    let cp = p.with_clip_rect(clip.intersect(rect));
+                    // 拖动判定先注册：后注册的滑条 / 色卡 / 分段控件会优先接住按压，
+                    // 只有从空白处起手横向拖动才会切页。
+                    let drag_area = Rect::from_min_max(
+                        pos2(rect.left(), top),
+                        pos2(rect.right(), top + panel_content),
+                    );
+                    let dr = ui.interact(
+                        drag_area,
+                        ui.scope_id().with("panel_drag"),
+                        Sense::click_and_drag(),
+                    );
+                    // 位移保存在 App 里而不是每帧局部变量：指针停顿的那几帧不会归零回弹。
+                    if dr.dragged() {
+                        let dx = ui.input(|i| i.pointer.delta()).x;
+                        let cur = self.panel_off;
+                        // 首页只能往左拖出次页，次页只能往右拖回首页。
+                        self.panel_off = if page == 0 {
+                            (cur + dx).clamp(-rect.width(), 0.0)
+                        } else {
+                            (cur + dx).clamp(0.0, rect.width())
+                        };
+                        self.panel_anim = None;
+                        ctx.request_repaint();
+                    } else if dr.drag_stopped() {
+                        // 松手不立刻跳页，而是补完剩下的一段位移，切页才顺。
+                        let d = self.panel_off;
+                        let thr = (rect.width() * 0.12).min(90.0);
+                        let to = if page == 0 && d <= -thr {
+                            -rect.width()
+                        } else if page == 1 && d >= thr {
+                            rect.width()
+                        } else {
+                            0.0
+                        };
+                        if d.abs() > 0.5 {
+                            self.panel_anim = Some((d, to, ctx.input(|i| i.time)));
+                            ctx.request_repaint();
+                        } else {
+                            self.panel_off = 0.0;
+                        }
+                    }
+                    let shift = self.panel_off;
+                    if let Some(a) = self.draw_panel_page(ui, &cp, rect, shift, page, c, true) {
+                        act = Some(a);
+                    }
+                    if shift.abs() > 0.5 {
+                        // 拖动 / 补完过程中把相邻那页一起画出来，跟手感才成立。
+                        // 相邻页只画不接输入，避免它的控件抢走正在拖动的那一页的点击。
+                        let (np, off) = if shift < 0.0 {
+                            ((page + 1).min(1), shift + rect.width())
+                        } else {
+                            (page.saturating_sub(1), shift - rect.width())
+                        };
+                        if let Some(a) = self.draw_panel_page(ui, &cp, rect, off, np, c, false) {
+                            act = Some(a);
+                        }
+                    }
+                    // 底部圆点分页指示器。
+                    let dy = top + panel_content + dots_h * 0.5;
+                    let cx = rect.center().x;
+                    // 圆点所在整条横带都接受点击：左半区去首页、右半区去次页。
+                    let strip = Rect::from_min_max(
+                        pos2(rect.left(), dy - 16.0),
+                        pos2(rect.right(), dy + 16.0),
+                    );
+                    let sresp = ui.interact(
+                        strip,
+                        ui.scope_id().with("p_dots_strip"),
+                        Sense::click(),
+                    );
+                    if sresp.clicked() {
+                        if let Some(p) = sresp.interact_pointer_pos() {
+                            let want = if p.x < cx { 0 } else { 1 };
+                            if want != page {
+                                act = Some(BarAct::Page(want));
+                            }
+                        }
+                    }
+                    for i in 0..2usize {
+                        let x = cx + (i as f32 - 0.5) * 18.0;
+                        let on = page == i;
+                        cp.circle_filled(
+                            pos2(x, dy),
+                            if on { 4.0 } else { 3.0 },
+                            if on { accent } else { faint },
+                        );
+                    }
+                }
+                // 进度条行：章节名 + 上一章/下一章 + 全书进度。
+                if panel_t > 0.001 {
+                    // 面板与进度行之间的细分隔线，跟 iReader 一致。
+                    p.line_segment(
+                        [
+                            pos2(rect.left(), prog_top),
+                            pos2(rect.right(), prog_top),
+                        ],
+                        egui::Stroke::new(1.0, faint),
+                    );
+                }
+                // 页码不再常驻在进度条上方：菜单里只看进度，具体页码在拖动时由浮窗给出。
+                let cy = prog_top + 28.0;
+                let arrow = 34.0;
+                let prev_r = Rect::from_center_size(
+                    pos2(rect.left() + 10.0 + arrow * 0.5, cy),
+                    vec2(arrow, 28.0),
+                );
+                let next_r = Rect::from_center_size(
+                    pos2(rect.right() - 10.0 - arrow * 0.5, cy),
+                    vec2(arrow, 28.0),
+                );
+                let track = Rect::from_min_max(
+                    pos2(prev_r.right() + 8.0, cy - 1.5),
+                    pos2(next_r.left() - 8.0, cy + 1.5),
+                );
+                let pr = ui.interact(prev_r, ui.scope_id().with("bar_ch_prev"), Sense::click());
+                if pr.hovered() {
+                    p.rect_filled(prev_r, 3.0, hover);
+                }
+                let cc = prev_r.center();
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        pos2(cc.x + 3.5, cc.y - 6.0),
+                        pos2(cc.x + 3.5, cc.y + 6.0),
+                        pos2(cc.x - 3.5, cc.y),
+                    ],
+                    dim,
+                    egui::Stroke::NONE,
+                ));
+                if pr.clicked() {
+                    act = Some(BarAct::ChPrev);
+                }
+                let nr = ui.interact(next_r, ui.scope_id().with("bar_ch_next"), Sense::click());
+                if nr.hovered() {
+                    p.rect_filled(next_r, 3.0, hover);
+                }
+                let cc = next_r.center();
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        pos2(cc.x - 3.5, cc.y - 6.0),
+                        pos2(cc.x - 3.5, cc.y + 6.0),
+                        pos2(cc.x + 3.5, cc.y),
+                    ],
+                    dim,
+                    egui::Stroke::NONE,
+                ));
+                if nr.clicked() {
+                    act = Some(BarAct::ChNext);
+                }
+                p.rect_filled(track, 1.5, faint);
+                let fill_x = track.left() + track.width() * percent.clamp(0.0, 1.0);
+                p.rect_filled(Rect::from_min_max(track.min, pos2(fill_x, track.max.y)), 1.5, fg);
+                p.circle_filled(pos2(fill_x, cy), 6.0, fg);
+                let sr = ui.interact(
+                    Rect::from_min_max(
+                        pos2(track.left() - 10.0, cy - 13.0),
+                        pos2(track.right() + 10.0, cy + 13.0),
+                    ),
+                    ui.scope_id().with("bar_seek"),
+                    Sense::click_and_drag(),
+                );
+                let mut seek_preview: Option<(usize, usize, String, f32)> = None;
+                if sr.dragged() || sr.clicked() {
+                    if let Some(pos) = sr.interact_pointer_pos() {
+                        let f = ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                        if let Some(r) = self.reader.as_mut() {
+                            seek_preview =
+                                r.peek_percent(f).map(|(pg, total, t)| (pg, total, t, f));
+                        }
+                        act = Some(BarAct::Seek(f));
+                    }
+                }
+                // 拖动进度条时，在进度条上方弹出「章节名 + 当前页码/总页码」：
+                // 浮窗按文字实际宽度收紧，只做一个小标签，不要一整条宽横幅。
+                if let Some((pg, total, title, f)) = seek_preview {
+                    let hx = track.left() + track.width() * f;
+                    seek_pop = Some((truncate_chars(&title, 24), format!("{pg}/{total}"), hx, track));
+                }
+                // 工具栏：目录 / 日间·夜间主题切换 / 设置。
+                let is_dark_theme = night_mode;
+                let names = [
+                    "目录",
+                    if is_dark_theme { "日间" } else { "夜间" },
+                    "设置",
+                ];
+                let iw = (rect.width() / names.len() as f32).min(140.0);
+                let total_w = iw * names.len() as f32;
+                let x0 = rect.center().x - total_w * 0.5;
+                for (i, name) in names.iter().enumerate() {
+                    let r = Rect::from_min_size(
+                        pos2(x0 + iw * i as f32, prog_top + row_prog),
+                        vec2(iw, row_tool),
+                    );
+                    let resp = ui.interact(r, ui.scope_id().with(("bar_btn", i)), Sense::click());
+                    if resp.hovered() {
+                        p.rect_filled(r.shrink2(vec2(8.0, 6.0)), 6.0, hover);
+                    }
+                    let on = match i {
+                        1 => is_dark_theme,
+                        2 => self.show_panel,
+                        _ => false,
+                    };
+                    let col = if on { accent } else { fg };
+                    let kind = match i {
+                        0 => 0,
+                        1 => {
+                            if is_dark_theme {
+                                5
+                            } else {
+                                6
+                            }
+                        }
+                        _ => 4,
+                    };
+                    bar_icon(&p, kind, pos2(r.center().x, r.top() + 22.0), col);
+                    p.text(
+                        pos2(r.center().x, r.top() + 46.0),
+                        egui::Align2::CENTER_CENTER,
+                        name,
+                        egui::FontId::proportional(14.0),
+                        if on { accent } else { dim },
+                    );
+                    if resp.clicked() {
+                        act = Some(match i {
+                            0 => BarAct::Toc,
+                            1 => BarAct::Night(!is_dark_theme),
+                            _ => BarAct::Panel(page),
+                        });
+                    }
+                }
+            });
+
+        // 进度条拖动浮窗：画在最上层且不被菜单区域裁剪，
+        // 两行布局（上章节名 / 下页码），按文字实际宽度收紧。
+        if let Some((title, num, hx, track)) = seek_pop {
+            let pop_p = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::unique("reader_seek_pop"),
+            ));
+            let tfont = egui::FontId::proportional(11.0);
+            let nfont = egui::FontId::proportional(12.5);
+            let tgal = pop_p.layout_no_wrap(title, tfont, dim);
+            let ngal = pop_p.layout_no_wrap(num, nfont, fg);
+            let pad = vec2(9.0, 5.0);
+            let gap = 2.0;
+            let w_txt = tgal.size().x.max(ngal.size().x);
+            let tgal_h = tgal.size().y;
+            let size = vec2(w_txt, tgal_h + gap + ngal.size().y) + pad * 2.0;
+            let bx = (hx - size.x * 0.5).clamp(
+                base.left() + 6.0,
+                (base.right() - size.x - 6.0).max(base.left() + 6.0),
+            );
+            let by = track.center().y - 16.0 - size.y;
+            let pop = Rect::from_min_size(pos2(bx, by), size);
+            pop_p.rect_filled(pop, 5.0, Color32::from_rgba_unmultiplied(24, 24, 24, a));
+            let cx = pop.center().x;
+            pop_p.galley(
+                pos2(cx - tgal.size().x * 0.5, pop.top() + pad.y),
+                tgal,
+                dim,
+            );
+            pop_p.galley(
+                pos2(cx - ngal.size().x * 0.5, pop.top() + pad.y + gap + tgal_h),
+                ngal,
+                fg,
+            );
+        }
+
+        if mask_close {
+            // 点一下正文：面板和菜单一次性收起（不再分两步关）。
+            self.show_panel = false;
+            self.panel_off = 0.0;
+            self.panel_anim = None;
+            self.bars_hidden = true;
+        }
+
+        let now = ctx.input(|i| i.time);
+        match act {
+            Some(BarAct::Back) => self.begin_close(now),
+            Some(BarAct::Toc) => self.sidebar = !self.sidebar,
+            Some(BarAct::Search) => self.show_search = !self.show_search,
+            Some(BarAct::Pin) => {
+                self.settings.top = !self.settings.top;
+                self.apply_top();
+                self.settings.save();
+            }
+            Some(BarAct::Panel(i)) => {
+                let was_open = self.show_panel;
+                if was_open && self.panel_page == i {
+                    self.show_panel = false;
+                    self.panel_off = 0.0;
+                    self.panel_anim = None;
+                } else {
+                    self.show_panel = true;
+                    if self.panel_page != i {
+                        let w = base.width();
+                        self.panel_off = 0.0;
+                        if was_open {
+                            // 面板已经开着：横向平移切页，和拖动切页同一种手感。
+                            self.panel_anim =
+                                Some((0.0, if i > self.panel_page { -w } else { w }, now));
+                        } else {
+                            // 刚展开就直接落在目标页，不把展开和切页两种动画叠在一起。
+                            self.panel_page = i;
+                            self.panel_anim = None;
+                        }
+                    }
+                }
+            }
+            Some(BarAct::Page(i)) => {
+                if i != self.panel_page {
+                    let w = base.width();
+                    self.panel_off = 0.0;
+                    self.panel_anim = Some((0.0, if i > self.panel_page { -w } else { w }, now));
+                }
+            }
+            Some(BarAct::ChPrev) | Some(BarAct::ChNext) => {
+                let next = matches!(&act, Some(BarAct::ChNext));
+                let mut target = None;
+                if let Some(r) = self.reader.as_mut() {
+                    let n = r.chapter_count();
+                    let ch = r.chapter;
+                    let t = if next {
+                        if ch + 1 < n {
+                            Some(ch + 1)
+                        } else {
+                            None
+                        }
+                    } else if ch > 0 {
+                        Some(ch - 1)
+                    } else {
+                        None
+                    };
+                    if let Some(t) = t {
+                        r.jump_to(t, 0);
+                        target = Some(t);
+                    }
+                }
+                if target.is_some() {
+                    self.canvas_key = None;
+                }
+            }
+            Some(BarAct::Seek(f)) => {
+                if let Some(r) = self.reader.as_mut() {
+                    r.jump_to_percent(f);
+                }
+                self.canvas_key = None;
+            }
+            Some(BarAct::Bright(v)) => {
+                self.settings.bright = v.clamp(0.25, 1.0);
+                self.settings.save();
+            }
+            Some(BarAct::Font(v)) => {
+                self.settings.size = v.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+                self.settings.save();
+                self.apply_read_style();
+            }
+            Some(BarAct::Spacing(v)) => {
+                self.settings.spacing = v.clamp(SPACING_MIN, SPACING_MAX);
+                self.settings.save();
+                self.apply_read_style();
+            }
+            Some(BarAct::ImgH(v)) => {
+                self.settings.img_ratio = v.clamp(0.3, 1.0);
+                self.settings.save();
+                self.apply_read_style();
+            }
+            Some(BarAct::Theme(i)) => {
+                // 下标等于日间主题数量时代表「自定义」配色。
+                self.settings.theme = i.min(theme::DAY.len() as u8);
+                self.settings.night_mode = false;
+                self.settings.save();
+                self.canvas_key = None;
+                if i as usize >= theme::DAY.len() {
+                    // 点「自定义」色卡顺手弹出设置窗口：调底色 / 字色的取色器在那儿，
+                    // 不用再退出面板、点菜单找一遍。
+                    // 先把正文上的浮窗收干净，弹窗之间不叠着互相干扰。
+                    self.commit_note();
+                    self.aside_pop = None;
+                    self.menu = None;
+                    self.show_settings = true;
+                }
+            }
+            Some(BarAct::NightTheme(i)) => {
+                self.settings.night = i.min(theme::NIGHT.len() as u8 - 1);
+                self.settings.night_mode = true;
+                self.settings.save();
+                self.canvas_key = None;
+            }
+            Some(BarAct::Night(on)) => {
+                self.settings.night_mode = on;
+                self.settings.save();
+                self.canvas_key = None;
+            }
+            Some(BarAct::Anim(i)) => {
+                self.settings.anim = i.min(2);
+                self.settings.save();
+                // 切到「无动作」时把进行中的翻页动画直接落位，免得停在半路。
+                if self.settings.anim == 2 {
+                    self.flush_flip();
+                    self.anim = None;
+                }
+            }
+            Some(BarAct::SwipeBack) => {
+                self.settings.swipe_back = !self.settings.swipe_back;
+                self.settings.save();
+            }
+            Some(BarAct::FontPick(f)) => {
+                if f != self.settings.font {
+                    self.settings.font = f;
+                    self.settings.save();
+                    let px = self.settings.size * (96.0 / 72.0);
+                    let fam = if self.settings.font.is_empty() {
+                        None
+                    } else {
+                        Some(self.settings.font.as_str())
+                    };
+                    let fonts = crate::render::glyph::load(self.font_db.clone(), px, fam, fam);
+                    if let (Some(fs), Some(r)) = (fonts, self.renderer.as_mut()) {
+                        r.set_fonts(fs);
+                    }
+                    let pref = if self.settings.font.is_empty() {
+                        None
+                    } else {
+                        Some(self.settings.font.clone())
+                    };
+                    install_fonts(ctx, &self.font_db, pref.as_deref());
+                    if let Some(renderer) = &mut self.renderer {
+                        let styles = renderer.build_styles(self.settings.size, self.settings.spacing);
+                        if let Some(r) = &mut self.reader {
+                            r.styles = styles;
+                            r.img_ratio = self.settings.img_ratio;
+                            r.spacing = self.settings.spacing;
+                            r.zone = self.settings.zone;
+                            r.pages_sig = None;
+                            r.relayout(None);
+                        }
+                    }
+                    self.canvas_key = None;
+                }
+            }
+            None => {}
+        }
+    }
+    /// 画设置面板的某一页（按 off 水平偏移，供切页拖动时绘制相邻页）。
+    /// `live` 为 false 时只画不接受输入：拖动 / 补完过程中露出的那一页不该抢点击。
+    fn draw_panel_page(
+        &mut self,
+        ui: &mut egui::Ui,
+        cp: &egui::Painter,
+        base: Rect,
+        off: f32,
+        page: usize,
+        c: BarCols,
+        live: bool,
+    ) -> Option<BarAct> {
+        // 内容居中限宽：不铺到屏幕边框，两侧留白。
+        let w = (base.width() - 48.0).clamp(220.0, 420.0);
+        let left = base.center().x - w * 0.5 + off;
+        let right = left + w;
+        // 行数不同（首页 3 行、次页 4 行），整体在面板内容区里垂直居中。
+        let content_h = 232.0f32;
+        let row_h = 52.0f32;
+        let rows = if page == 0 { 3.0 } else { 4.0 };
+        let y0 = base.top() + (content_h - row_h * rows) * 0.5;
+        let row = |k: f32| {
+            Rect::from_min_max(
+                pos2(left, y0 + row_h * k),
+                pos2(right, y0 + row_h * (k + 1.0)),
+            )
+        };
+        let mut act: Option<BarAct> = None;
+        if page == 0 {
+            if let Some(v) = bar_slider(
+                ui,
+                cp,
+                row(0.0),
+                "亮度",
+                self.settings.bright,
+                0.25,
+                1.0,
+                &format!("{}%", (self.settings.bright * 100.0).round() as i32),
+                c,
+                ui.scope_id().with(("p_bright", page)),
+                live,
+            ) {
+                act = Some(BarAct::Bright(v));
+            }
+            // 字号与字体同一行：左侧字号滑条，右侧字体下拉框（不再单列「字体」标签）。
+            let sr = row(1.0);
+            let cy = sr.center().y;
+            cp.text(
+                pos2(sr.left(), cy),
+                egui::Align2::LEFT_CENTER,
+                "字号",
+                egui::FontId::proportional(13.0),
+                c.fg,
+            );
+            let combo_w = 104.0f32;
+            let track = Rect::from_min_max(
+                pos2(sr.left() + 44.0, cy - 1.5),
+                pos2(sr.right() - combo_w - 44.0, cy + 1.5),
+            );
+            let k = ((self.settings.size - FONT_SIZE_MIN) / (FONT_SIZE_MAX - FONT_SIZE_MIN))
+                .clamp(0.0, 1.0);
+            cp.rect_filled(track, 1.5, c.faint);
+            let hx = track.left() + track.width() * k;
+            cp.rect_filled(
+                Rect::from_min_max(track.min, pos2(hx, track.max.y)),
+                1.5,
+                c.accent,
+            );
+            cp.circle_filled(pos2(hx, cy), 5.5, c.fg);
+            cp.text(
+                pos2(track.right() + 22.0, cy),
+                egui::Align2::CENTER_CENTER,
+                &format!("{:.0}", self.settings.size),
+                egui::FontId::proportional(12.0),
+                c.dim,
+            );
+            let size_hit = Rect::from_min_max(
+                pos2(track.left() - 8.0, cy - 14.0),
+                pos2(track.right() + 8.0, cy + 14.0),
+            );
+            if live {
+                let size_resp = ui.interact(
+                    size_hit,
+                    ui.scope_id().with(("p_size", page)),
+                    Sense::click_and_drag(),
+                );
+                if size_resp.dragged() || size_resp.clicked() {
+                    if let Some(p) = size_resp.interact_pointer_pos() {
+                        let f = ((p.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                        act = Some(BarAct::Font(
+                            FONT_SIZE_MIN + (FONT_SIZE_MAX - FONT_SIZE_MIN) * f,
+                        ));
+                    }
+                }
+            }
+            // 字体：沿用原有的字体下拉框，靠在这同一行的右端。
+            let box_rect = Rect::from_min_max(
+                pos2(sr.right() - combo_w, cy - 13.0),
+                pos2(sr.right(), cy + 13.0),
+            );
+            let auto_on = self.settings.font.is_empty();
+            let cur = if auto_on {
+                "自动".to_string()
+            } else {
+                self.settings.font.clone()
+            };
+            let cur_font = self.settings.font.clone();
+            let list = self.fonts_list.clone();
+            let mut pick: Option<String> = None;
+            if live {
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(box_rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
+                        egui::ComboBox::from_id_salt(("panel_font", page))
+                            .selected_text(egui::RichText::new(cur.clone()).size(12.5))
+                            .width((box_rect.width() - 6.0).max(60.0))
+                            .show_ui(ui, |ui| {
+                                ui.set_min_width(170.0);
+                                if ui.selectable_label(auto_on, "自动").clicked() {
+                                    pick = Some(String::new());
+                                }
+                                egui::ScrollArea::vertical()
+                                    .max_height(240.0)
+                                    .show(ui, |ui| {
+                                        for f in &list {
+                                            let on = cur_font == *f;
+                                            if ui.selectable_label(on, f).clicked() {
+                                                pick = Some(f.clone());
+                                            }
+                                        }
+                                    });
+                            });
+                    },
+                );
+            } else {
+                // 非活动页（拖动中露出的一页）只画静态外观，但版式与下拉框保持一致，
+                // 动画落地时不会突然变样。
+                cp.rect_filled(box_rect, 5.0, c.hover);
+                cp.text(
+                    pos2(box_rect.left() + 8.0, box_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &cur,
+                    egui::FontId::proportional(12.5),
+                    c.dim,
+                );
+                let ax = box_rect.right() - 12.0;
+                let ay = box_rect.center().y;
+                cp.add(egui::Shape::convex_polygon(
+                    vec![
+                        pos2(ax - 4.0, ay - 2.0),
+                        pos2(ax + 4.0, ay - 2.0),
+                        pos2(ax, ay + 3.0),
+                    ],
+                    c.dim,
+                    egui::Stroke::NONE,
+                ));
+            }
+            if let Some(f) = pick {
+                act = Some(BarAct::FontPick(f));
+            }
+            // 主题：日间 / 夜间两套独立的色卡，一排缩略图（仿 iReader）。
+            // 有底图的主题直接显示底图，纯色主题显示底色，夜间模式只列夜间主题。
+            let tr = row(2.0);
+            let night = self.settings.night_mode;
+            let list: &'static [theme::Theme] = if night { &theme::NIGHT } else { &theme::DAY };
+            // 日间模式多一个「自定义」色卡，排在原版主题之后。
+            let n = list.len() + if night { 0 } else { 1 };
+            let cur = if night {
+                self.settings.night
+            } else {
+                self.settings.theme
+            } as usize;
+            let gap = 6.0f32;
+            // 色卡统一「正方形 + 圆角」：之前是竖长方形，一排看过去像书脊，很丑。
+            let side = (((tr.width() - gap * (n - 1) as f32) / n as f32).floor())
+                .clamp(12.0, 32.0)
+                .min(tr.height() - 8.0);
+            let total = side * n as f32 + gap * (n - 1) as f32;
+            let x0 = tr.center().x - total * 0.5;
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            for i in 0..n {
+                let r = Rect::from_min_size(
+                    pos2(x0 + (side + gap) * i as f32, tr.center().y - side * 0.5),
+                    vec2(side, side),
+                );
+                if i < list.len() {
+                    let t = &list[i];
+                    match self.theme_thumb(ui.ctx(), night, i) {
+                        Some(tex) => {
+                            cp.image(tex.id(), r, uv, Color32::WHITE);
+                        }
+                        None => {
+                            cp.rect_filled(r, 6.0, Color32::from_rgb(t.bg[0], t.bg[1], t.bg[2]));
+                        }
+                    }
+                } else {
+                    // 自定义色卡：底色 + 几道字色示意线（同样是正方形）。
+                    let b = self.settings.custom_bg;
+                    let f = self.settings.custom_fg;
+                    cp.rect_filled(r, 6.0, Color32::from_rgb(b[0], b[1], b[2]));
+                    let lh = (side / 9.0).max(1.5);
+                    for k in 0..3 {
+                        let y = r.top() + side * 0.28 + lh * 2.0 * k as f32;
+                        cp.line_segment(
+                            [pos2(r.left() + side * 0.22, y), pos2(r.right() - side * 0.22, y)],
+                            egui::Stroke::new(lh, Color32::from_rgb(f[0], f[1], f[2])),
+                        );
+                    }
+                }
+                let on = cur == i;
+                cp.rect_stroke(
+                    r,
+                    6.0,
+                    egui::Stroke::new(
+                        if on { 2.0 } else { 1.0 },
+                        if on { c.accent } else { c.faint },
+                    ),
+                    egui::StrokeKind::Inside,
+                );
+                if on {
+                    cp.rect_stroke(
+                        r.expand(2.0),
+                        8.0,
+                        egui::Stroke::new(1.5, c.accent),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+                if live {
+                    let resp = ui.interact(
+                        r.expand(3.0),
+                        ui.scope_id().with(("p_theme", night, i)),
+                        Sense::click(),
+                    );
+                    if resp.clicked() {
+                        act = Some(if night {
+                            BarAct::NightTheme(i as u8)
+                        } else {
+                            BarAct::Theme(i as u8)
+                        });
+                    }
+                }
+            }
+        } else {
+            // 翻页动画：滑动 / 仿真 / 无动作三种样式，标签在左、分段控件在右。
+            let r0 = row(0.0);
+            cp.text(
+                pos2(r0.left(), r0.center().y),
+                egui::Align2::LEFT_CENTER,
+                "翻页动画",
+                egui::FontId::proportional(13.0),
+                c.fg,
+            );
+            let gap = 6.0;
+            let pw = 54.0;
+            let x0 = r0.right() - pw * 3.0 - gap * 2.0;
+            for (i, name) in ["滑动", "仿真", "无动作"].iter().enumerate() {
+                let r = Rect::from_min_size(
+                    pos2(x0 + (pw + gap) * i as f32, r0.center().y - 14.0),
+                    vec2(pw, 28.0),
+                );
+                let on = self.settings.anim as usize == i;
+                // 选中态做过渡：在「滑动 / 仿真」之间点一下不会硬跳。
+                // 用固定 id（不跟页号绑定），切页后重新画这一页时动画不会从头重放。
+                let k = ui.ctx().animate_bool_with_time(
+                    egui::Id::unique(("panel_anim_seg", i)),
+                    on,
+                    PANEL_SECS,
+                );
+                cp.rect_filled(r, 6.0, mix(c.hover, c.accent.gamma_multiply(0.22), k));
+                cp.rect_stroke(
+                    r,
+                    6.0,
+                    egui::Stroke::new(1.0, mix(c.faint, c.accent, k)),
+                    egui::StrokeKind::Inside,
+                );
+                cp.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    name,
+                    egui::FontId::proportional(13.0),
+                    mix(c.fg, c.accent, k),
+                );
+                if live {
+                    let resp = ui.interact(r, ui.scope_id().with(("p_anim", i)), Sense::click());
+                    if resp.clicked() {
+                        act = Some(BarAct::Anim(i as u8));
+                    }
+                }
+            }
+            if let Some(v) = bar_slider(
+                ui,
+                cp,
+                row(1.0),
+                "行距",
+                self.settings.spacing,
+                SPACING_MIN,
+                SPACING_MAX,
+                &format!("{:.1}", self.settings.spacing),
+                c,
+                ui.scope_id().with(("p_space", page)),
+                live,
+            ) {
+                act = Some(BarAct::Spacing(v));
+            }
+            if let Some(v) = bar_slider(
+                ui,
+                cp,
+                row(2.0),
+                "图高",
+                self.settings.img_ratio,
+                0.3,
+                1.0,
+                &format!("{}%", (self.settings.img_ratio * 100.0).round() as i32),
+                c,
+                ui.scope_id().with(("p_img", page)),
+                live,
+            ) {
+                act = Some(BarAct::ImgH(v));
+            }
+            // 上滑手势返回书架开关。
+            let sr = row(3.0);
+            cp.text(
+                pos2(sr.left(), sr.center().y),
+                egui::Align2::LEFT_CENTER,
+                "上滑返回书架",
+                egui::FontId::proportional(13.0),
+                c.fg,
+            );
+            // 开关的滑块与轨道颜色都做过渡，点一下不会硬闪；id 固定，切页回来不重放。
+            let on_k = ui.ctx().animate_bool_with_time(
+                egui::Id::unique("panel_swipe_anim"),
+                self.settings.swipe_back,
+                PANEL_SECS,
+            );
+            let sw = Rect::from_center_size(
+                pos2(sr.right() - 22.0, sr.center().y),
+                vec2(44.0, 22.0),
+            );
+            cp.rect_filled(sw, 11.0, c.faint);
+            cp.rect_filled(sw, 11.0, fade(c.accent, on_k * 0.55));
+            let kx = sw.left() + 11.0 + (sw.width() - 22.0) * on_k;
+            cp.circle_filled(pos2(kx, sw.center().y), 9.0, mix(c.fg, c.accent, on_k));
+            if live {
+                let resp = ui.interact(sw, ui.scope_id().with("p_swipe"), Sense::click());
+                if resp.clicked() {
+                    act = Some(BarAct::SwipeBack);
+                }
+            }
+        }
+        act
+    }
+    fn toc_drawer(&mut self, ctx: &egui::Context, th: theme::Theme) {
+        let base = match self.canvas_rect {
+            Some(r) => r,
+            None => return,
+        };
+        let now = ctx.input(|i| i.time);
+        let goal = if self.sidebar { 1.0f32 } else { 0.0 };
+        if (goal - self.drawer_goal).abs() > f32::EPSILON {
+            self.drawer_from = self.drawer;
+            self.drawer_goal = goal;
+            self.drawer_t0 = now;
+        }
+        let k = ((now - self.drawer_t0) / DRAWER_SECS) as f32;
+        if k >= 1.0 {
+            self.drawer = goal;
+        } else {
+            let e = 1.0 - (1.0 - k).powi(3);
+            self.drawer = self.drawer_from + (goal - self.drawer_from) * e;
+            ctx.request_repaint();
+        }
+        let t = self.drawer;
+        if t <= 0.0 {
+            return;
+        }
+        let bg = th.bg;
+        let bgc = Color32::from_rgb(bg[0], bg[1], bg[2]);
+        let acc = accent(th);
+        let cur = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
+        let toc = self.reader.as_ref().map(|r| r.book.toc.clone()).unwrap_or_default();
+        let collapsed = self.settings.toc_collapsed.clone();
+        let mut flat: Vec<TocRow> = Vec::new();
+        if let Some(r) = &self.reader {
+            collect_toc(&r.book, &toc, 0, cur, &collapsed, &mut flat);
+        }
+        let mut jump: Option<(usize, String)> = None;
+        let mut jump_mark: Option<(usize, usize)> = None;
+        let mut del_mark: Option<(usize, usize)> = None;
+        let mut jump_note: Option<(usize, usize)> = None;
+        let mut close = false;
+        let mut toggle: Option<String> = None;
+        let mut tab = self.toc_tab;
+        // 书签文案（章节名 + 页码）随排版变化，打开侧栏时按当前排版把全部书签刷新到最新。
+        if let Some(rd) = self.reader.as_ref() {
+            let key = self.cur_key.clone();
+            let cur = rd.chapter;
+            self.marks
+                .relabel(&key, |ch, off| mark_label_at(rd, cur, ch, off));
+        }
+        let marks = self.marks.list(&self.cur_key).to_vec();
+        let mark_labels: Vec<String> = {
+            let rd = self.reader.as_ref();
+            marks.iter().map(|m| mark_row_label(m, cur, rd)).collect()
+        };
+        let notes = self.notes.list(&self.cur_key).to_vec();
+        let ch_titles: Vec<String> = self
+            .reader
+            .as_ref()
+            .map(|r| r.book.chapters.iter().map(|c| c.title.clone()).collect())
+            .unwrap_or_default();
+        let (title, creator) = match &self.reader {
+            Some(r) => (r.book.title.clone(), r.book.creator.clone()),
+            None => (String::new(), String::new()),
+        };
+        let w = self.settings.toc_w.clamp(200.0, 400.0);
+
+        egui::Area::new(egui::Id::unique("toc_backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(base.min)
+            .show(ctx, |ui| {
+                let (r, resp) = ui.allocate_exact_size(base.size(), Sense::click());
+                ui.painter()
+                    .rect_filled(r, 0.0, Color32::from_black_alpha((72.0 * t) as u8));
+                if resp.clicked() {
+                    close = true;
+                }
+            });
+
+        let x = base.left() - w + w * t;
+        egui::Area::new(egui::Id::unique("toc_drawer"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos2(x, base.top()))
+            .show(ctx, |ui| {
+                egui::Frame::NONE
+                    .fill(bgc)
+                    .inner_margin(egui::Margin {
+                        left: 2,
+                        right: 12,
+                        top: 10,
+                        bottom: 10,
+                    })
+                    .show(ui, |ui| {
+                        ui.set_min_height(base.height() - 20.0);
+                        ui.set_width(w - 14.0);
+                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                            ui.set_width((w - 14.0).max(80.0));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&title)
+                                        .size(16.0)
+                                        .strong()
+                                        .color(acc),
+                                )
+                                .wrap(),
+                            );
+                            if !creator.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&creator).size(12.0).weak(),
+                                    )
+                                    .wrap(),
+                                );
+                            }
+                        });
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(tab == 0, RichText::new("目录").size(12.0))
+                                .clicked()
+                            {
+                                tab = 0;
+                            }
+                            if ui
+                                .selectable_label(tab == 1, RichText::new("书签").size(12.0))
+                                .clicked()
+                            {
+                                tab = 1;
+                            }
+                            if ui
+                                .selectable_label(tab == 2, RichText::new("笔记").size(12.0))
+                                .clicked()
+                            {
+                                tab = 2;
+                            }
+                        });
+                        ui.separator();
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if tab == 1 {
+                                    if marks.is_empty() {
+                                        ui.label(
+                                            RichText::new("（暂无书签）").size(12.0).weak(),
+                                        );
+                                    }
+                                    for (i, m) in marks.iter().enumerate() {
+                                        let label = mark_labels
+                                            .get(i)
+                                            .cloned()
+                                            .unwrap_or_else(|| m.label.clone());
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("×")
+                                                                    .size(12.0)
+                                                                    .weak(),
+                                                            )
+                                                            .small()
+                                                            .frame(false),
+                                                        )
+                                                        .on_hover_text("删除书签")
+                                                        .clicked()
+                                                    {
+                                                        del_mark = Some((m.chapter, m.offset));
+                                                    }
+                                                    let row_w =
+                                                        (ui.available_width() - 2.0).max(40.0);
+                                                    let resp = ui
+                                                        .allocate_ui_with_layout(
+                                                            vec2(row_w, 20.0),
+                                                            Layout::left_to_right(Align::Center),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(truncate_chars(
+                                                                            &label, 26,
+                                                                        ))
+                                                                        .size(13.0),
+                                                                    )
+                                                                    .sense(Sense::click())
+                                                                    .truncate(),
+                                                                )
+                                                            },
+                                                        )
+                                                        .inner;
+                                                    if resp.clicked() {
+                                                        jump_mark =
+                                                            Some((m.chapter, m.offset));
+                                                    }
+                                                },
+                                            );
+                                            let _ = i;
+                                        });
+                                    }
+                                } else if tab == 2 {
+                                    // 笔记列：左侧章节、右侧附注，点击跳回划线位置。
+                                    if notes.is_empty() {
+                                        ui.label(
+                                            RichText::new("（暂无笔记）").size(12.0).weak(),
+                                        );
+                                    }
+                                    for h in &notes {
+                                        let label = ch_titles
+                                            .get(h.chapter)
+                                            .filter(|t| !t.is_empty())
+                                            .cloned()
+                                            .unwrap_or_else(|| "未命名章节".to_string());
+                                        let note = if h.note.is_empty() {
+                                            "—".to_string()
+                                        } else {
+                                            h.note.clone()
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(truncate_chars(
+                                                                &note, 12,
+                                                            ))
+                                                            .size(11.0)
+                                                            .weak(),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                    let row_w =
+                                                        (ui.available_width() - 2.0).max(40.0);
+                                                    let resp = ui
+                                                        .allocate_ui_with_layout(
+                                                            vec2(row_w, 20.0),
+                                                            Layout::left_to_right(Align::Center),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Label::new(
+                                                                        RichText::new(
+                                                                            truncate_chars(
+                                                                                &label, 18,
+                                                                            ),
+                                                                        )
+                                                                        .size(13.0),
+                                                                    )
+                                                                    .sense(Sense::click())
+                                                                    .truncate(),
+                                                                )
+                                                            },
+                                                        )
+                                                        .inner;
+                                                    if resp.clicked() {
+                                                        jump_note =
+                                                            Some((h.chapter, h.start));
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    }
+                                } else if flat.is_empty() {
+                                    ui.label(RichText::new("（无目录）").size(12.0).weak());
+                                }
+                                if tab == 0 {
+                                    for row in &flat {
+                                    let selected = row.ch == Some(cur);
+                                    let mut txt = RichText::new(&row.title).size(13.0);
+                                    if selected {
+                                        txt = txt.color(acc).strong();
+                                    } else if row.depth > 0 {
+                                        txt = txt.weak();
+                                    }
+                                    let indent = row.depth as f32 * 14.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 0.0;
+                                        ui.add_space(indent);
+                                        let tail = if row.has_kids { 18.0 } else { 0.0 };
+                                        let row_w = (ui.available_width() - tail).max(40.0);
+                                        let resp = ui
+                                            .allocate_ui_with_layout(
+                                                vec2(row_w, 20.0),
+                                                Layout::left_to_right(Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(txt)
+                                                            .sense(Sense::click())
+                                                            .truncate(),
+                                                    )
+                                                },
+                                            )
+                                            .inner;
+                                        if resp.clicked() {
+                                            jump = row.ch.map(|i| (i, row.anchor.clone()));
+                                        }
+                                        if row.has_kids {
+                                            let (r, resp) = ui.allocate_exact_size(
+                                                vec2(18.0, 20.0),
+                                                Sense::click(),
+                                            );
+                                            let c = r.center();
+                                            let col = if resp.hovered() {
+                                                acc
+                                            } else {
+                                                ui.visuals().weak_text_color()
+                                            };
+                                            let pts = if row.open {
+                                                vec![
+                                                    pos2(c.x - 4.0, c.y - 2.0),
+                                                    pos2(c.x + 4.0, c.y - 2.0),
+                                                    pos2(c.x, c.y + 3.0),
+                                                ]
+                                            } else {
+                                                vec![
+                                                    pos2(c.x - 2.0, c.y - 4.0),
+                                                    pos2(c.x + 3.0, c.y),
+                                                    pos2(c.x - 2.0, c.y + 4.0),
+                                                ]
+                                            };
+                                            ui.painter().add(egui::Shape::convex_polygon(
+                                                pts,
+                                                col,
+                                                egui::Stroke::NONE,
+                                            ));
+                                            if resp.clicked() {
+                                                toggle = Some(row.key.clone());
+                                            }
+                                        }
+                                    });
+                                    }
+                                }
+                            });
+                    });
+            });
+
+        egui::Area::new(egui::Id::unique("toc_handle"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos2(x + w - 3.0, base.top()))
+            .show(ctx, |ui| {
+                let (r, resp) =
+                    ui.allocate_exact_size(vec2(7.0, base.height()), Sense::drag());
+                if resp.hovered() || resp.dragged() {
+                    ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                    ui.painter().rect_filled(r, 0.0, Color32::from_black_alpha(24));
+                }
+                if resp.dragged() {
+                    self.settings.toc_w =
+                        (self.settings.toc_w + resp.drag_delta().x).clamp(200.0, 400.0);
+                }
+                if resp.drag_stopped() {
+                    self.settings.save();
+                }
+            });
+
+        if tab != self.toc_tab {
+            self.toc_tab = tab;
+        }
+        if let Some((ch, off)) = del_mark {
+            let key = self.cur_key.clone();
+            self.marks.remove(&key, ch, off);
+        }
+        if let Some((ch, off)) = jump_mark {
+            if let Some(r) = &mut self.reader {
+                r.jump_to(ch, off);
+                self.canvas_key = None;
+            }
+            close = true;
+        }
+        if let Some((ch, off)) = jump_note {
+            if let Some(r) = &mut self.reader {
+                r.jump_to(ch, off);
+                self.canvas_key = None;
+            }
+            close = true;
+        }
+        if let Some(key) = toggle {
+            if !self.settings.toc_collapsed.remove(&key) {
+                self.settings.toc_collapsed.insert(key);
+            }
+            self.settings.save();
+        }
+        if let Some((idx, anchor)) = jump {
+            if let Some(r) = &mut self.reader {
+                r.load_chapter_at(idx, Some(anchor.as_str()));
+                self.canvas_key = None;
+            }
+            close = true;
+        }
+        if close {
+            self.sidebar = false;
+        }
+    }
+
+    /// 打开图片放大视图（长按图片触发）。小图与行内同口径墨迹化，避免与背景同色。
+    fn open_zoom(&mut self, ctx: &egui::Context, src: &str) {
+        let (ch, bytes) = match &self.reader {
+            Some(r) => (r.chapter, r.book.read_relative(r.chapter, src)),
+            None => return,
+        };
+        let t = self.settings.theme();
+        let (data, w, h) = match bytes
+            .and_then(|b| crate::render::decode_rgba_ink(&b, Some((t.fg, t.bg))))
+        {
+            Some(v) => v,
+            None => return,
+        };
+        let img = egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &data);
+        let tex = ctx.load_texture(
+            format!("zoom:{ch}:{src}"),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        // 默认原尺寸；只有超出可视区域的大图才适配窗口。
+        let view = self.canvas_rect.map(|r| r.shrink(24.0));
+        let fit = match view {
+            Some(v) => (w as f32) > v.width() || (h as f32) > v.height(),
+            None => false,
+        };
+        self.zoom = Some(Zoom {
+            tex: Some(tex),
+            natural: (w, h),
+            scale: 1.0,
+            fit,
+            offset: egui::Vec2::ZERO,
+            ui_until: ctx.input(|i| i.time) + 1.0,
+        });
+    }
+
+    /// 图片放大视图：滚轮缩放、拖动平移，底部按钮可缩放 / 原尺寸 / 适配窗口。
+    fn zoom_overlay(&mut self, ctx: &egui::Context, th: theme::Theme) {
+        let base = match self.canvas_rect {
+            Some(r) => r,
+            None => return,
+        };
+        let fgc = {
+            let f = th.fg;
+            Color32::from_rgb(f[0], f[1], f[2])
+        };
+        let view = base.shrink(24.0);
+        let mut pan = egui::Vec2::ZERO;
+        let mut next_scale: Option<f32> = None;
+        let mut do_fit = false;
+        let mut close = false;
+        let mut tap_image = false;
+        let z = match &mut self.zoom {
+            Some(z) => z,
+            None => return,
+        };
+        let (nw, nh) = (z.natural.0.max(1) as f32, z.natural.1.max(1) as f32);
+        if z.fit {
+            z.scale = (view.width() / nw).min(view.height() / nh);
+            z.offset = egui::Vec2::ZERO;
+        }
+        let now = ctx.input(|i| i.time);
+        let moved = ctx.input(|i| i.pointer.delta() != egui::Vec2::ZERO);
+        if moved {
+            z.ui_until = now + 1.0;
+        }
+        let show_bar = now < z.ui_until;
+        if show_bar {
+            ctx.request_repaint();
+        }
+        let hovered = ctx
+            .input(|i| i.pointer.hover_pos())
+            .map(|p| view.contains(p))
+            .unwrap_or(false);
+        if hovered {
+            let wheel = ctx.input(|i| i.smooth_scroll_delta.y);
+            if wheel.abs() > 0.5 {
+                next_scale = Some((z.scale * (1.0 + wheel * 0.002)).clamp(0.05, 8.0));
+            }
+        }
+        let cur_scale = z.scale;
+        let rect = Rect::from_center_size(view.center() + z.offset, vec2(nw * cur_scale, nh * cur_scale));
+        let tex = z.tex.clone();
+        egui::Area::new(egui::Id::unique("zoom_overlay"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(base.min)
+            .show(ctx, |ui| {
+                let (back, bresp) = ui.allocate_exact_size(base.size(), Sense::click_and_drag());
+                ui.painter()
+                    .rect_filled(back, 0.0, Color32::from_black_alpha(216));
+                if bresp.dragged() {
+                    pan = bresp.drag_delta();
+                }
+                if bresp.clicked() {
+                    if bresp
+                        .interact_pointer_pos()
+                        .map(|q| rect.contains(q))
+                        .unwrap_or(false)
+                    {
+                        tap_image = true;
+                    } else {
+                        close = true;
+                    }
+                }
+                let p = ui.painter().with_clip_rect(view.intersect(back));
+                if let Some(t) = &tex {
+                    p.image(
+                        t.id(),
+                        rect,
+                        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                let bar = Rect::from_center_size(
+                    pos2(base.center().x, base.bottom() - 30.0),
+                    vec2(420.0, 26.0),
+                );
+                if !show_bar {
+                    return;
+                }
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(bar)
+                        .layout(Layout::left_to_right(Align::Center)),
+                    |ui| {
+                        if ui.button("－").clicked() {
+                            next_scale = Some((cur_scale * 0.8).max(0.05));
+                        }
+                        if ui.button("＋").clicked() {
+                            next_scale = Some((cur_scale * 1.25).min(8.0));
+                        }
+                        if ui.button("原尺寸").clicked() {
+                            next_scale = Some(1.0);
+                        }
+                        if ui.button("适配窗口").clicked() {
+                            do_fit = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("{}%", (cur_scale * 100.0).round() as i32))
+                                .size(12.0)
+                                .color(fgc),
+                        );
+                        if ui.button("关闭").clicked() {
+                            close = true;
+                        }
+                    },
+                );
+            });
+        if let Some(z) = &mut self.zoom {
+            if let Some(s) = next_scale {
+                z.scale = s;
+                z.fit = false;
+            }
+            if do_fit {
+                z.fit = true;
+            }
+            if pan != egui::Vec2::ZERO {
+                z.offset += pan;
+                z.fit = false;
+            }
+            if tap_image {
+                z.ui_until = ctx.input(|i| i.time) + 1.0;
+            }
+        }
+        if close {
+            self.zoom = None;
+        }
+    }
+
+    /// 手势添加 / 取消书签时的浮动提示：从顶部下落淡入，停留后淡出。
+    fn mark_toast(&mut self, ctx: &egui::Context, th: theme::Theme) {
+        let (added, t0) = match self.mark_anim {
+            Some(v) => v,
+            None => return,
+        };
+        let now = ctx.input(|i| i.time);
+        let k = ((now - t0) / MARK_SECS) as f32;
+        if k >= 1.0 {
+            self.mark_anim = None;
+            return;
+        }
+        let base = match self.canvas_rect {
+            Some(r) => r,
+            None => return,
+        };
+        let a_in = (k / 0.12).min(1.0);
+        let a_out = ((1.0 - k) / 0.3).min(1.0);
+        let alpha = (255.0 * a_in.min(a_out)) as u8;
+        let drop = (1.0 - a_in) * -14.0;
+        let bg = th.bg;
+        let fg = th.fg;
+        let fill = Color32::from_rgba_unmultiplied(fg[0], fg[1], fg[2], alpha);
+        let txt_col = Color32::from_rgba_unmultiplied(bg[0], bg[1], bg[2], alpha);
+        let label = if added { "已添加书签" } else { "已取消书签" };
+        let font = egui::FontId::proportional(13.0);
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("mark_toast"));
+        let p = ctx.layer_painter(layer);
+        let galley = p.layout_no_wrap(label.to_string(), font, txt_col);
+        let pad = vec2(14.0, 7.0);
+        let size = galley.size() + pad * 2.0;
+        let c = pos2(base.center().x, base.top() + 30.0 + drop);
+        let rect = Rect::from_center_size(c, size);
+        p.rect_filled(rect, size.y * 0.5, fill);
+        p.galley(rect.min + pad, galley, Color32::WHITE);
+        ctx.request_repaint();
+    }
+
+    /// 复制等操作的浮动提示：画布下方浮起淡入，停留后自动淡出（无需点击确认）。
+    fn copy_toast(&mut self, ctx: &egui::Context, th: theme::Theme) {
+        let (msg, t0) = match &self.toast {
+            Some(v) => (v.0.clone(), v.1),
+            None => return,
+        };
+        let now = ctx.input(|i| i.time);
+        let k = ((now - t0) / TOAST_SECS) as f32;
+        if k >= 1.0 {
+            self.toast = None;
+            return;
+        }
+        let base = match self.canvas_rect {
+            Some(r) => r,
+            None => return,
+        };
+        let a_in = (k / 0.12).min(1.0);
+        let a_out = ((1.0 - k) / 0.25).min(1.0);
+        let alpha = (255.0 * a_in.min(a_out)) as u8;
+        let rise = (1.0 - a_in) * 10.0;
+        let bg = th.bg;
+        let fg = th.fg;
+        let fill = Color32::from_rgba_unmultiplied(fg[0], fg[1], fg[2], alpha);
+        let txt_col = Color32::from_rgba_unmultiplied(bg[0], bg[1], bg[2], alpha);
+        let font = egui::FontId::proportional(13.0);
+        let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("copy_toast"));
+        let p = ctx.layer_painter(layer);
+        let galley = p.layout_no_wrap(msg, font, txt_col);
+        let pad = vec2(16.0, 8.0);
+        let size = galley.size() + pad * 2.0;
+        let c = pos2(base.center().x, base.bottom() - 72.0 + rise);
+        let rect = Rect::from_center_size(c, size);
+        p.rect_filled(rect, size.y * 0.5, fill);
+        p.galley(rect.min + pad, galley, Color32::WHITE);
+        ctx.request_repaint();
+    }
+
+    /// 主题缩略图纹理（设置面板色卡用）：有底图的用底图，纯色主题用 1x1 色块。
+    fn theme_thumb(
+        &mut self,
+        ctx: &egui::Context,
+        night: bool,
+        idx: usize,
+    ) -> Option<egui::TextureHandle> {
+        let slot = idx + if night { 16 } else { 0 };
+        if self.theme_tex.len() <= slot {
+            self.theme_tex.resize(slot + 1, None);
+        }
+        if let Some(t) = &self.theme_tex[slot] {
+            return Some(t.clone());
+        }
+        let th = if night {
+            theme::night(idx as u8)
+        } else {
+            theme::get(idx as u8)
+        };
+        let img = match th.bg_img {
+            Some(bg) => {
+                let (data, w, h) = crate::render::decode_rgba(bg.bytes)?;
+                egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &data)
+            }
+            None => egui::ColorImage::from_rgba_unmultiplied(
+                [1, 1],
+                &[th.bg[0], th.bg[1], th.bg[2], 255],
+            ),
+        };
+        let tex = ctx.load_texture(
+            format!("theme_thumb_{slot}"),
+            img,
+            egui::TextureOptions::LINEAR,
+        );
+        self.theme_tex[slot] = Some(tex.clone());
+        Some(tex)
+    }
+
+    fn drag_overlay(&mut self, ctx: &egui::Context) {
+        if !self.drag_hover {
+            return;
+        }
+        let rect = ctx.content_rect();
+        egui::Area::new(egui::Id::unique("drag_overlay"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                let (r, _) = ui.allocate_exact_size(rect.size(), Sense::hover());
+                let p = ui.painter();
+                p.rect_filled(r, 0.0, Color32::from_black_alpha(70));
+                p.rect_stroke(
+                    r.shrink(2.0),
+                    6.0,
+                    egui::Stroke::new(3.0, Color32::from_rgb(0, 120, 212)),
+                    egui::StrokeKind::Inside,
+                );
+                p.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    "松开以打开 EPUB",
+                    egui::FontId::proportional(22.0),
+                    Color32::WHITE,
+                );
+            });
+    }
+
+    fn canvas_paint(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        self.canvas_rect = Some(rect);
+        self.paint_dx = 0.0;
+        let w = rect.width().max(1.0);
+        let h = rect.height().max(1.0);
+        let th = self.th();
+        // egui 的 zoom_factor 会把点坐标整体缩小；画布按「缩放后的点」×缩放
+        // 还原排版宽度，并用真实像素比渲染，正文大小与页面宽度才不受 UI 缩放影响。
+        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let ppp = ui.ctx().pixels_per_point() / z;
+
+        let (pm, key, reuse) = {
+            let ch = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
+            let mut hl = self.notes.ranges(&self.cur_key, ch);
+            // 笔记弹窗打开时把待保存的划线也画出来：调颜色/样式能即时看到效果。
+            if let Some(n) = &self.note_edit {
+                hl.retain(|&(a, b, _, _, _)| !(a == n.a && b == n.b));
+                hl.push((n.a, n.b, n.color, n.style, !n.text.is_empty()));
+            }
+            let reader = match &mut self.reader {
+                Some(r) => r,
+                None => return,
+            };
+            reader.set_viewport(w * z, h * z);
+            let scale = ppp;
+            let key = canvas_key(reader, self.settings.theme_key(), &hl, scale);
+            if self.canvas.is_some() && self.canvas_key == Some(key) {
+                (None, key, None)
+            } else if let Some(i) = self
+                .page_cache
+                .iter()
+                .position(|s| s.as_ref().is_some_and(|(k, _)| *k == key))
+            {
+                // 预渲染缓存里正好有这一页：直接拿来当画布，整页重绘省了。
+                (None, key, self.page_cache[i].take().map(|(_, t)| t))
+            } else {
+                let renderer = match &mut self.renderer {
+                    Some(r) => r,
+                    None => return,
+                };
+                let fr = Frame {
+                    layout: &reader.layout,
+                    view: &reader.view,
+                    theme: th,
+                    width: (w * z).round().max(1.0) as u32,
+                    height: (h * z).round().max(1.0) as u32,
+                    scroll: reader.scroll,
+                    selection: reader.sel,
+                    page: reader.page_range(),
+                    scale,
+                    highlights: &hl,
+                };
+                let book = &reader.book;
+                let ch = reader.chapter;
+                let pm = renderer.render(&fr, &|src| book.read_relative(ch, src));
+                (Some(pm), key, None)
+            }
+        };
+
+        if let Some(tex) = reuse {
+            self.canvas = Some(tex);
+            self.canvas_key = Some(key);
+        } else if let Some(pm) = pm {
+            let img = egui::ColorImage::from_rgba_premultiplied(
+                [pm.width() as usize, pm.height() as usize],
+                pm.data(),
+            );
+            // 画布纹理可能已经被「翻页回存」放进了缓存槽：这时绝不能再原地覆盖它，
+            // 否则缓存里那一页会变成新页的内容，来回翻就会看到同一页。
+            let shared = self.canvas.as_ref().is_some_and(|t| {
+                self.page_cache
+                    .iter()
+                    .any(|s| s.as_ref().is_some_and(|(_, c)| c.id() == t.id()))
+            });
+            if shared {
+                self.canvas = Some(ui.ctx().load_texture(
+                    format!(
+                        "canvas_{}",
+                        FLIP_TEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    ),
+                    img,
+                    egui::TextureOptions::LINEAR,
+                ));
+            } else {
+                match &mut self.canvas {
+                    Some(tex) => tex.set(img, egui::TextureOptions::LINEAR),
+                    None => {
+                        self.canvas =
+                            Some(ui.ctx().load_texture("canvas", img, egui::TextureOptions::LINEAR))
+                    }
+                }
+            }
+            self.canvas_key = Some(key);
+        }
+
+        // 跟手翻页需要邻页纹理：手势开始时渲染一次并缓存在 Flip 里。
+        if self.flip.as_ref().map(|f| f.tex.is_none()).unwrap_or(false) {
+            self.ensure_flip_tex(ui.ctx(), (w * z).round().max(1.0), (h * z).round().max(1.0), ppp);
+        }
+
+        let mut closing = false;
+        let mut flip_turn: Option<(i8, usize)> = None;
+        if let Some(tex) = &self.canvas {
+            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            let now = ui.input(|i| i.time);
+            let mut dx = 0.0f32;
+            let mut dy = 0.0f32;
+            let mut tint = Color32::WHITE;
+            // 竖向橡皮筋：画布跟随手指做阻尼位移，松手后回弹归零。
+            let mut voff = 0.0f32;
+            if let Some(d) = self.v_drag {
+                voff = rubber(d);
+            }
+            if let Some((from, t0)) = self.v_anim {
+                let k = ((now - t0) / 0.28) as f32;
+                if k >= 1.0 {
+                    self.v_anim = None;
+                } else {
+                    let e = 1.0 - (1.0 - k).powi(3);
+                    voff = rubber(from) * (1.0 - e);
+                    ui.ctx().request_repaint();
+                }
+            }
+            if voff != 0.0 {
+                ui.ctx().request_repaint();
+            }
+            // 跟手翻页：松手后把位移补完（翻页）或回弹归零。
+            let mut flip_now: Option<(i8, f32)> = None;
+            let mut flip_reset = false;
+            if let Some(f) = &mut self.flip {
+                if let Some((from, t0, target, secs)) = f.release {
+                    // 时长按剩余距离缩短：拖到九成再松手，补完那一下几乎立刻到位。
+                    let k = ((now - t0) / secs.max(0.01)) as f32;
+                    if k >= 1.0 {
+                        f.dx = target;
+                        if target != 0.0 {
+                            flip_turn = Some((f.dir, f.from));
+                        } else {
+                            flip_reset = true;
+                        }
+                    } else {
+                        let e = 1.0 - (1.0 - k).powi(3);
+                        f.dx = from + (target - from) * e;
+                        ui.ctx().request_repaint();
+                    }
+                }
+                flip_now = Some((f.dir, f.dx));
+            }
+            if flip_reset {
+                self.flip = None;
+                flip_now = None;
+            }
+            let mut curl: Option<(f32, f32)> = None;
+            if flip_now.is_none() {
+                if let Some((from, t0)) = self.anim {
+                    let k = ((now - t0) / ANIM_SECS) as f32;
+                    if k >= 1.0 {
+                        self.anim = None;
+                    } else {
+                        let e = 1.0 - (1.0 - k).powi(3);
+                        // 仿真样式：新页直接落位，用卷边阴影扫过整页；滑动样式走平移。
+                        if self.settings.anim == 1 {
+                            curl = Some((from.signum(), e));
+                        } else {
+                            dx = from * (1.0 - e);
+                        }
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+            if let Some(t0) = self.exit_anim {
+                let k = ((now - t0) / EXIT_SECS) as f32;
+                if k >= 1.0 {
+                    closing = true;
+                } else {
+                    let e = k * k;
+                    dy = self.exit_from + (-h - self.exit_from) * e;
+                    let a = (255.0 * (1.0 - e * 0.5)) as u8;
+                    tint = Color32::from_white_alpha(a);
+                    ui.ctx().request_repaint();
+                }
+            }
+            // 记下本帧画布的真实水平位移，页眉页脚按它一起滑动。
+            self.paint_dx = match flip_now {
+                Some((_, fx)) => fx,
+                None => dx,
+            };
+            if let Some((dir, fx)) = flip_now {
+                self.paint_flip(ui, rect, dir, fx, uv, tint);
+            } else {
+                // 上下过伸时露出的底衬用固定的 iReader 浅灰，不跟随主题纸色：
+                // 跟随纸色的话夜间是黑底黑字、日间是纸色叠纸色，过伸完全看不出来。
+                // 日间用比纸色明显低一档的中性灰（#D8D8D8），纸面挪开才看得出是「背景」；
+                // 夜间取菜单同款深灰，避免一拉就闪一片白。
+                if voff != 0.0 {
+                    let over_bg = if th.dark {
+                        Color32::from_rgb(0x2C, 0x2C, 0x2C)
+                    } else {
+                        Color32::from_rgb(0xD8, 0xD8, 0xD8)
+                    };
+                    ui.painter()
+                        .with_clip_rect(rect.intersect(ui.clip_rect()))
+                        .rect_filled(rect, 0.0, over_bg);
+                }
+                ui.painter()
+                    .with_clip_rect(rect.intersect(ui.clip_rect()))
+                    .image(
+                        tex.id(),
+                        rect.translate(vec2(dx, dy + voff)),
+                        uv,
+                        tint,
+                    );
+            }
+            // 仿真翻页（跨章兜底）：斜向折痕从翻页方向扫过整页，和跟手翻页同一套卷边观感。
+            if let Some((dir, e)) = curl {
+                let d: i8 = if dir > 0.0 { 1 } else { -1 };
+                let band_w = (rect.width() * 0.11).max(10.0);
+                let rows = ((rect.height() / 4.0) as usize).clamp(24, 160);
+                let mut mesh = egui::Mesh::default();
+                for i in 0..=rows {
+                    let yn = i as f32 / rows as f32;
+                    let y = rect.top() + rect.height() * yn;
+                    let fold = fold_x(rect, d, e, yn, 1.0);
+                    mesh.colored_vertex(pos2(fold, y), Color32::from_black_alpha(150));
+                    mesh.colored_vertex(
+                        pos2(fold + d as f32 * band_w, y),
+                        Color32::from_black_alpha(0),
+                    );
+                }
+                for i in 0..rows {
+                    let a = (i * 2) as u32;
+                    mesh.indices
+                        .extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
+                }
+                let cp = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                cp.add(egui::Shape::mesh(mesh));
+                let crease: Vec<Pos2> = (0..=rows)
+                    .map(|i| {
+                        let yn = i as f32 / rows as f32;
+                        pos2(
+                            fold_x(rect, d, e, yn, 1.0),
+                            rect.top() + rect.height() * yn,
+                        )
+                    })
+                    .collect();
+                cp.add(egui::Shape::line(
+                    crease,
+                    egui::Stroke::new(1.4, Color32::from_white_alpha(90)),
+                ));
+            }
+            // 亮度：整屏叠一层黑色，把画面压到设置里的亮度。
+            let br = self.settings.bright.clamp(0.25, 1.0);
+            if br < 0.999 {
+                ui.painter()
+                    .with_clip_rect(rect.intersect(ui.clip_rect()))
+                    .rect_filled(
+                        rect,
+                        0.0,
+                        Color32::from_black_alpha(((1.0 - br) * 220.0) as u8),
+                    );
+            }
+            // 过伸提示：下拉显示「添加/取消书签」、上拉显示「返回书架」，
+            // 文字随位移淡入，让用户清楚当前在往上还是往下操作。
+            if voff.abs() > 4.0 {
+                // 提示文字画在过伸底衬上，按底衬亮度取色，夜间才不会糊成一片。
+                let over_bg = if th.dark {
+                    Color32::from_rgb(0x2C, 0x2C, 0x2C)
+                } else {
+                    Color32::from_rgb(0xD8, 0xD8, 0xD8)
+                };
+                let fg = ink_on(over_bg, Color32::from_rgb(th.fg[0], th.fg[1], th.fg[2]));
+                let k = ((voff.abs() - 6.0) / 50.0).clamp(0.0, 1.0);
+                let fg = fg.gamma_multiply(k);
+                let marked = self
+                    .reader
+                    .as_ref()
+                    .map(|r| r.page_marked(self.marks.list(&self.cur_key)))
+                    .unwrap_or(false);
+                let (label, up) = if voff > 0.0 {
+                    if marked {
+                        ("↓  取消书签", false)
+                    } else {
+                        ("↓  添加书签", false)
+                    }
+                } else {
+                    ("↑  返回书架", true)
+                };
+                let band_h = voff.abs().min(h * 0.25);
+                let cy = if up {
+                    rect.bottom() - band_h * 0.5
+                } else {
+                    rect.top() + band_h * 0.5
+                };
+                ui.painter().text(
+                    pos2(rect.center().x, cy),
+                    egui::Align2::CENTER_CENTER,
+                    label,
+                    egui::FontId::proportional(15.0),
+                    fg,
+                );
+            }
+        }
+        if closing {
+            self.close_book();
+            ui.ctx().request_repaint();
+            return;
+        }
+        // 跟手翻页补完：这一帧已经把邻页画满整屏，直接切到新页。
+        if let Some((dir, from)) = flip_turn {
+            self.flip = None;
+            self.finish_flip(dir > 0, from);
+            // 翻页已经落位：页眉页脚回到原位，用新页的章节名与页码。
+            self.paint_dx = 0.0;
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// 跟手翻页完成后落位到新页（不再叠加滑入动画）。
+    fn finish_flip(&mut self, next: bool, from: usize) {
+        let ok = match &mut self.reader {
+            // 起手页已经被别的操作换掉了（滚轮 / 快捷键），就不再重复翻页。
+            Some(r) if r.page == from => {
+                if next {
+                    r.go_next()
+                } else {
+                    r.go_prev()
+                }
+            }
+            _ => false,
+        };
+        if ok {
+            self.note_edit = None;
+            self.note_pos = None;
+            self.aside_pop = None;
+            // 起手页纹理就是当前画布，存回缓存，回翻时直接复用。
+            self.stash_canvas(if next { 1 } else { 0 });
+        }
+        self.anim = None;
+        self.v_drag = None;
+        self.canvas_key = None;
+    }
+
+    /// 上一次翻页手势还没补完就落位：已过阈值直接切页，否则丢弃。
+    fn flush_flip(&mut self) {
+        let f = match self.flip.take() {
+            Some(f) => f,
+            None => return,
+        };
+        let w = self.canvas_rect.map(|r| r.width()).unwrap_or(400.0);
+        let commit = match f.release {
+            Some((_, _, target, _)) => target != 0.0,
+            None => f.dx.abs() > w * FLIP_COMMIT,
+        };
+        if !commit {
+            return;
+        }
+        let ok = match &mut self.reader {
+            Some(r) if r.page == f.from => {
+                if f.dir > 0 {
+                    r.go_next()
+                } else {
+                    r.go_prev()
+                }
+            }
+            _ => false,
+        };
+        if ok {
+            self.note_edit = None;
+            self.note_pos = None;
+            self.aside_pop = None;
+            // 落位前的这一页就是画布纹理，存回反向槽，回翻直接复用。
+            self.stash_canvas(if f.dir > 0 { 1 } else { 0 });
+        }
+        self.canvas_key = None;
+    }
+
+    fn canvas_input(&mut self, ui: &egui::Ui, resp: &egui::Response, _rect: Rect) {
+        if self.zoom.is_some() || self.exit_anim.is_some() {
+            self.zoom_press = None;
+            return;
+        }
+        // 菜单（含设置面板）显示时正文完全只读：不选字、不翻页、不点注标，
+        // 只由上面的遮罩把菜单收起来。
+        if !self.bars_hidden {
+            self.zoom_press = None;
+            self.v_drag = None;
+            self.drag_last = None;
+            self.sel_handle = None;
+            self.sel_fixed = None;
+            // 清掉残留的按压与一次性标记，否则下次点画布会被当成上一轮手势。
+            self.long_sel = false;
+            self.drag_axis = None;
+            self.note_closed = false;
+            if let Some(r) = &mut self.reader {
+                r.press = None;
+            }
+            return;
+        }
+        // 设置 / 搜索窗口开着：正文不接手任何新的按压，窗口自己的滑条 / 输入框
+        // 才有反应。正在进行的正文拖动（按压起手在正文上）不受影响。
+        if self.show_settings || self.show_search {
+            // 唯一的例外是「点窗口外的正文」：只用来收起设置弹窗，
+            // 不选字、不翻页，免得弹窗关不掉。
+            if self.show_settings && resp.clicked() {
+                self.show_settings = false;
+                if let Some(r) = &mut self.reader {
+                    r.press = None;
+                }
+                return;
+            }
+            let busy = self.reader.as_ref().is_some_and(|r| r.press.is_some())
+                || self.flip.is_some()
+                || self.sel_handle.is_some()
+                || self.v_drag.is_some();
+            if !busy {
+                self.zoom_press = None;
+                self.long_sel = false;
+                self.note_closed = false;
+                self.drag_last = None;
+                self.sel_handle = None;
+                self.sel_fixed = None;
+                self.v_drag = None;
+                self.v_anim = None;
+                if let Some(r) = &mut self.reader {
+                    r.press = None;
+                }
+                return;
+            }
+        }
+        // 刚因点击空白处关掉笔记浮窗：这次按压/松手只用来关浮窗，不翻页、不选字。
+        if self.note_closed {
+            if !ui.input(|i| i.pointer.any_down()) {
+                self.note_closed = false;
+            }
+            if let Some(r) = &mut self.reader {
+                r.press = None;
+            }
+            return;
+        }
+        // 指针坐标（点）换算到排版坐标：排版宽度按 UI 缩放放大过，需同倍换算。
+        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        // 选区手柄拖动优先于翻页 / 手势（触屏上靠手柄微调选区）。
+        if self.handle_drag(ui, resp, z) {
+            return;
+        }
+        if resp.secondary_clicked() {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let local = (p - resp.rect.min) * z;
+                // 右键菜单打开前先把浮窗里未保存的附注落盘，避免丢失。
+                self.commit_note();
+                if let Some(r) = &mut self.reader {
+                    if r.sel.is_none() {
+                        r.select_word_at(local.x, local.y);
+                    }
+                }
+                self.menu = Some(p);
+            }
+            return;
+        }
+
+        // 长按图片 0.45s 打开放大视图（按住不动才算，移动即取消）。
+        let now = ui.input(|i| i.time);
+        // 按住期间指针不动就没有输入事件，egui 不会出新帧；
+        // 主动请求续帧，长按计时（文字选词 / 图片放大）才能按时触发。
+        let down_now = ui.input(|i| i.pointer.any_down());
+        if down_now || self.zoom_press.is_some() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(30));
+        }
+        if let Some(p) = resp.interact_pointer_pos() {
+            let local = (p - resp.rect.min) * z;
+            if down_now && resp.contains_pointer() {
+                // 手指一移动、或者已经开始翻页手势，就立刻作废长按图片：
+                // 否则在图片页上横向拖页时，按住的这 0.45 秒一到照样弹出放大视图。
+                let still = self
+                    .reader
+                    .as_ref()
+                    .and_then(|r| r.press)
+                    .map(|pr| !pr.moved)
+                    .unwrap_or(false);
+                if !still || self.flip.is_some() || self.v_drag.is_some() || self.sel_handle.is_some()
+                {
+                    self.zoom_press = None;
+                }
+                if self.zoom_press.is_none() {
+                    let hit = self
+                        .reader
+                        .as_ref()
+                        .and_then(|r| r.image_at(local.x, local.y));
+                    if let (Some(src), true) = (hit, still) {
+                        self.zoom_press = Some((src, now));
+                    }
+                }
+                if let Some((src, t0)) = self.zoom_press.clone() {
+                    if now - t0 >= 0.45 {
+                        let ctx = ui.ctx().clone();
+                        self.open_zoom(&ctx, &src);
+                        self.zoom_press = None;
+                        if let Some(r) = &mut self.reader {
+                            r.press = None;
+                        }
+                    }
+                }
+                ui.ctx().request_repaint();
+            } else {
+                self.zoom_press = None;
+            }
+        } else {
+            self.zoom_press = None;
+        }
+        if self.zoom.is_some() {
+            return;
+        }
+
+        // 上一帧遗留的按压（长按无位移后松手，egui 既不算点击也不算拖动）直接丢弃，
+        // 否则下一次点击会因为 press 仍在而不再记录起点。
+        if !resp.clicked() && !resp.drag_stopped() {
+            if let Some(r) = &mut self.reader {
+                if r.press.is_some() && !ui.input(|i| i.pointer.any_down()) {
+                    r.press = None;
+                }
+            }
+        }
+
+        // 滚轮：先算位移，再决定是「收起笔记浮窗」还是翻页（浮窗开着时滚轮不翻页）。
+        let wheel_dy = if resp.hovered() {
+            let (lines, points) = ui.input(|i| {
+                let mut l = 0.0f32;
+                let mut p = 0.0f32;
+                for e in &i.events {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                        match unit {
+                            egui::MouseWheelUnit::Line => l += delta.y,
+                            egui::MouseWheelUnit::Point => p += delta.y,
+                            egui::MouseWheelUnit::Page => l += delta.y * 3.0,
+                        }
+                    }
+                }
+                (l, p)
+            });
+            let smooth = ui.input(|i| i.smooth_scroll_delta.y);
+            let line_h = self
+                .reader
+                .as_ref()
+                .and_then(|r| r.layout.lines.first().map(|l| l.height))
+                .unwrap_or(20.0)
+                .max(8.0);
+            if lines != 0.0 {
+                lines * 3.0 * line_h
+            } else if points != 0.0 {
+                points
+            } else {
+                smooth
+            }
+        } else {
+            0.0
+        };
+        let mut wheel_consumed = false;
+        if wheel_dy.abs() > 0.5 {
+            if self.note_edit.is_some() {
+                // 正在编辑划线笔记：滚轮不翻页，只把浮窗收起（自动保存）。
+                self.commit_note();
+                wheel_consumed = true;
+            }
+            self.canvas_key = None;
+        }
+
+        // 滚轮翻页同样走翻页动画（跟手翻页的松手补完那一套）。
+        if !wheel_consumed && wheel_dy.abs() > 24.0 {
+            let t = ui.input(|i| i.time);
+            self.turn_page(wheel_dy < 0.0, t);
+        }
+
+        let pos = match resp.interact_pointer_pos() {
+            Some(p) => p,
+            None => {
+                let fallback = ui.input(|i| i.pointer.latest_pos());
+                match fallback {
+                    Some(p)
+                        if resp.drag_stopped()
+                            || resp.is_pointer_button_down_on()
+                            || down_now =>
+                    {
+                        p
+                    }
+                    _ => return,
+                }
+            }
+        };
+        let local = (pos - resp.rect.min) * z;
+        let t = ui.input(|i| i.time);
+        let (down, press_origin, press_t) = ui.input(|i| {
+            (
+                i.pointer.any_down(),
+                i.pointer.press_origin(),
+                i.pointer.press_start_time(),
+            )
+        });
+
+        // 按压起点在画布上（而不是工具栏/侧栏等浮层）才建立按压记录：
+        // 浮层在画布之上，按压它们时画布不是命中目标。
+        let started_here = down
+            && press_origin.is_some_and(|o| resp.rect.contains(o))
+            && (resp.is_pointer_button_down_on() || resp.contains_pointer());
+        if started_here && self.reader.as_ref().is_some_and(|r| r.press.is_none()) {
+            let o = press_origin.unwrap_or(pos);
+            let (ox, oy) = ((o.x - resp.rect.min.x) * z, (o.y - resp.rect.min.y) * z);
+            let keep_anchor = self.note_edit.is_some();
+            self.menu = None;
+            self.zoom_press = None;
+            self.v_drag = None;
+            self.v_anim = None;
+            // 新手势从「方向未定」开始，由第一次明确占优的位移决定是横还是竖。
+            self.drag_axis = None;
+            // 上一次翻页动画还没补完就再次按下：先按阈值落位（越过阈值的照常翻页），
+            // 不要直接丢弃，否则连着快划两次会丢掉一次翻页。
+            self.flush_flip();
+            self.long_sel = false;
+            if let Some(r) = self.reader.as_mut() {
+                if keep_anchor {
+                    // 笔记浮窗开着：按下继续拖选（保留锚点与区间），
+                    // 不当作新手势，也就不会翻页或把浮窗关掉。
+                    r.begin_press_select(ox, oy, press_t.unwrap_or(t));
+                } else {
+                    r.begin_press(ox, oy, press_t.unwrap_or(t));
+                }
+            }
+        }
+
+        // 长按判定只看原始指针状态：按住不动时 egui 不产生输入事件，
+        // 响应上的 pressed/dragged 标记也可能中途失效，不能作为依据。
+        let reader = match &mut self.reader {
+            Some(r) => r,
+            None => return,
+        };
+        if down && self.zoom_press.is_none() {
+            if let Some((x, y)) = reader.tick_long_press(t) {
+                let pos = pos2(
+                    resp.rect.min.x + x / z,
+                    resp.rect.min.y + y / z,
+                );
+                self.menu = None;
+                self.long_sel = true;
+                self.canvas_key = None;
+                // 进入选择模式后不再保留手势位移，避免画布停在偏移位置。
+                self.v_drag = None;
+                self.v_anim = None;
+                self.flip = None;
+                // 长按已自动选中整段：直接弹出划线笔记浮窗（可再拖手柄微调）。
+                if let Some((a, b)) = reader.sel {
+                    let ch = reader.chapter;
+                    // 与已有划线有交集就沿用那一条（区间也换成它），避免同一段文字叠两条划线。
+                    let old = self
+                        .notes
+                        .list(&self.cur_key)
+                        .iter()
+                        .find(|h| h.chapter == ch && h.start < b && a < h.end)
+                        .map(|h| (h.start, h.end, h.note.clone(), h.color, h.style));
+                    let (a, b, text, color, style) = match old {
+                        Some((sa, sb, note, c, s)) => (sa, sb, note, c, s),
+                        None => (
+                            a,
+                            b,
+                            String::new(),
+                            self.settings.hl_color,
+                            self.settings.hl_style,
+                        ),
+                    };
+                    self.note_edit = Some(NoteEdit {
+                        a,
+                        b,
+                        text,
+                        color,
+                        style,
+                    });
+                    self.note_pos = Some(pos);
+                }
+            }
+        }
+
+        if resp.dragged() {
+            reader.drag_to(local.x, local.y);
+            // 长按选中后继续拖动：同步更新笔记浮窗里待保存的划线区间。
+            if reader.press.as_ref().map(|p| p.long).unwrap_or(false) {
+                if let (Some((a, b)), Some(n)) = (reader.sel, self.note_edit.as_mut()) {
+                    if (n.a, n.b) != (a, b) {
+                        n.a = a;
+                        n.b = b;
+                    }
+                }
+            }
+            self.drag_last = Some((local.x, local.y));
+            // 竖向拖拽给橡皮筋反馈（过伸/过载），让用户感知在往上还是往下操作。
+            // 位移要够大才进入手势视觉，否则轻微抖动会闪一下提示文字。
+            let sel_drag = reader.press.as_ref().map(|p| p.long).unwrap_or(false);
+            let (px, py) = reader
+                .press
+                .as_ref()
+                .map(|p| (p.x, p.y))
+                .unwrap_or((local.x, local.y));
+            let (dx, dy) = (local.x - px, local.y - py);
+            // 上下手势（返回书架 / 书签）只归中间区域，和弹出菜单的可点区域一致。
+            // 左右热区是翻页区：竖向分量一律忽略，否则起手带点斜向就会把翻页
+            // 动画打断、误触上拉下拉。
+            let mid = reader
+                .press
+                .as_ref()
+                .map(|p| p.zone == Zone::Middle)
+                .unwrap_or(true);
+            // 翻页区里对斜向更宽容，中间区域保持严格的横向判定。
+            // 中间区域是上下手势区：横向必须明显占优（1.8 倍）才起手翻页，
+            // 否则上拉/下拉会被判成翻页，仿真卷边动画也会被顺手拉出来。
+            // 方向在第一次明确占优时就锁死：斜着划时两个方向都不动，
+            // 免得横向拖到一半、纵向分量刚好压过阈值，把页面弹一下。
+            if self.drag_axis.is_none() {
+                let (h, v) = (dx.abs(), dy.abs());
+                if mid {
+                    if h > FLIP_SLOP && h > v * AXIS_RATIO {
+                        self.drag_axis = Some(1);
+                    } else if v > V_DRAG_SLOP && v > h * AXIS_RATIO {
+                        self.drag_axis = Some(-1);
+                    }
+                } else if h > FLIP_SLOP {
+                    // 左右翻页区只有横滑：竖向分量一律不算。
+                    self.drag_axis = Some(1);
+                }
+            }
+            let horiz = self.drag_axis == Some(1) && dx.abs() > FLIP_SLOP;
+            // 横向拖拽进入跟手翻页：画布跟着手指走，露出手势方向的邻页。
+            // 「无动作」模式不起手翻页动画，交给松手时的轻扫判定直接切页。
+            if !sel_drag && horiz && self.settings.anim != 2 {
+                let w_pt = resp.rect.width().max(1.0);
+                let dx_pt = dx / z;
+                // 一次按压内可以换方向：拖回起手点、再反向拉出判定距离后，
+                // 丢掉当前这半页动画，按新方向重新起手，左右来回拖都能跟手。
+                if let Some(f) = &self.flip {
+                    let back = if f.dir > 0 {
+                        dx > FLIP_SLOP
+                    } else {
+                        dx < -FLIP_SLOP
+                    };
+                    if back {
+                        self.flip = None;
+                    }
+                }
+                let dir = match &self.flip {
+                    Some(f) => Some(f.dir),
+                    None => {
+                        let dir = if dx_pt < 0.0 { 1 } else { -1 };
+                        // 章节首尾仍然可以起手翻页：跨章由 go_next / go_prev 接上，
+                        // 只是没有邻页纹理可露，卷边照常跟着手指走（底下一层退回当前页）。
+                        // 只有全书真正的首尾才不给翻页动画，避免拉出空白。
+                        let ok = if dir > 0 {
+                            reader.page + 1 < reader.page_count()
+                                || reader.chapter + 1 < reader.chapter_count()
+                        } else {
+                            reader.page > 0 || reader.chapter > 0
+                        };
+                        if ok {
+                            // 起手高度决定从哪一头卷起：按在下半页就从底角翻，按在上半页就从顶角翻。
+                            let hn = (py / (resp.rect.height() * z).max(1.0)).clamp(0.0, 1.0);
+                            self.flip = Some(Flip {
+                                dir,
+                                dx: 0.0,
+                                release: None,
+                                tex: None,
+                                wait: None,
+                                from: reader.page,
+                                corner: if hn >= 0.5 { 1.0 } else { 0.0 },
+                            });
+                            Some(dir)
+                        } else {
+                            None
+                        }
+                    }
+                };
+                if let Some(dir) = dir {
+                    // 与方向相反的位移一律归零，避免已渲染的邻页跑到错误的一侧。
+                    let mut d = if dir > 0 { dx_pt.min(0.0) } else { dx_pt.max(0.0) };
+                    // 拖过一整页后加阻尼，最多再多拉一点，翻页手感更「有底」。
+                    let over = d.abs() - w_pt;
+                    if over > 0.0 {
+                        d = d.signum() * (w_pt + rubber(over));
+                    }
+                    if let Some(f) = &mut self.flip {
+                        f.dx = d;
+                        f.release = None;
+                    }
+                    ui.ctx().request_repaint();
+                }
+            } else if self.flip.is_some() && sel_drag {
+                // 只有长按选中后继续拖动才放弃翻页：方向已经锁死，
+                // 手指划弧带来的纵向漂移不该把翻页动画取消掉。
+                self.flip = None;
+            }
+            // 竖向橡皮筋同样只在中间区域出现，并且只在方向锁判成「上下」时：
+            // 横向翻页途中不该让整页上下弹动（那会变成一次「往上抖动」）。
+            self.v_drag = if mid
+                && !sel_drag
+                && self.flip.is_none()
+                && self.drag_axis == Some(-1)
+                && dy.abs() > V_DRAG_SLOP
+            {
+                Some(dy)
+            } else {
+                None
+            };
+            self.v_anim = None;
+            // 跟手拖动时正文内容没变（只是换了绘制方式），不要每帧整页重渲染：
+            // 一帧渲染两遍（当前页 + 邻页）会让帧时间翻倍，松手补完的卷页动画
+            // 可能在两三帧里就跳完，看起来就像「没动画」。
+            // 缓存键本身已覆盖滚动位置 / 选区 / 划线，键没变就自然不重渲染。
+        } else if resp.triple_clicked() {
+            reader.press = None;
+            self.v_drag = None;
+            reader.select_para_at(local.x, local.y);
+            self.canvas_key = None;
+        } else if resp.double_clicked() {
+            reader.press = None;
+            self.v_drag = None;
+            reader.select_word_at(local.x, local.y);
+            self.canvas_key = None;
+        } else if resp.drag_stopped() {
+            let end = self
+                .drag_last
+                .take()
+                .unwrap_or((local.x, local.y));
+            // 手势结束：方向锁一并清掉，下一次按压重新判定。
+            self.drag_axis = None;
+            // 松手回弹：把橡皮筋位移收回 0（手势未生效时也能看到归位动画）。
+            if let Some(d) = self.v_drag.take() {
+                self.v_anim = Some((d, t));
+            }
+            if let Some(f) = self.flip.as_mut() {
+                // 跟手翻页松手：越过阈值就补完翻页，否则回弹归零。
+                let w_pt = resp.rect.width().max(1.0);
+                // 除了位移阈值，再给「甩得快」一条豁免：短距离快速轻扫也翻页，
+                // 手感才跟手（本来就是拖动辅助，点击翻页才是主路径）。
+                let vel_x = ui.input(|i| i.pointer.velocity().x);
+                let flicked = vel_x * (f.dir as f32) < -300.0 && f.dx.abs() > 12.0;
+                let commit = f.dx.abs() > w_pt * FLIP_COMMIT || flicked;
+                let target = if commit { -(f.dir as f32) * w_pt } else { 0.0 };
+                // 补完动画的时长按剩余距离缩短：已经拖到位就立刻落定，
+                // 不再固定跑满 0.24s，松手后的「拖尾感」就没了。
+                let remain = (target - f.dx).abs() / w_pt.max(1.0);
+                let secs = FLIP_SECS * (remain as f64).clamp(0.10, 1.0);
+                f.release = Some((f.dx, t, target, secs));
+                reader.press = None;
+                ui.ctx().request_repaint();
+            } else {
+                let g = reader.end_gesture(t, end.0, end.1);
+                self.apply_gesture(g, t);
+            }
+        } else if resp.clicked() {
+            self.v_drag = None;
+            if self.long_sel {
+                // 松手时 egui 仍会把长按算作一次点击，这里直接吞掉，保留已弹出的浮窗。
+                self.long_sel = false;
+                reader.press = None;
+                self.canvas_key = None;
+                return;
+            }
+            if self.note_edit.is_some() {
+                // 浮窗还开着：这次点击只用来关浮窗（自动保存），不翻页、不选字。
+                reader.press = None;
+                self.canvas_key = None;
+                self.commit_note();
+                return;
+            }
+            if self.aside_pop.is_some() {
+                // 弹注浮窗开着：点正文任意处先收起浮窗。
+                reader.press = None;
+                self.aside_pop = None;
+                self.canvas_key = None;
+                return;
+            }
+            // 弹注锚点：点注标弹出注释正文。命中测试用排版坐标，纵坐标补上滚动量。
+            let off0 = reader.offset_at(local.x, local.y);
+            if let Some(text) = reader.noteref_at(off0, local.x, local.y + reader.scroll) {
+                reader.press = None;
+                reader.sel = None;
+                self.aside_pop = Some((text, pos));
+                self.canvas_key = None;
+                return;
+            }
+            // 点划线末尾的色块：直接打开对应笔记浮窗。
+            let dots = note_dots_at(self.notes.list(&self.cur_key), reader, local.x, local.y);
+            if let Some((a, b)) = dots {
+                let note = self
+                    .notes
+                    .list(&self.cur_key)
+                    .iter()
+                    .find(|h| h.chapter == reader.chapter && h.start == a && h.end == b)
+                    .map(|h| h.note.clone())
+                    .unwrap_or_default();
+                reader.press = None;
+                reader.sel = None;
+                self.open_note(a, b, note, Some(pos));
+                self.canvas_key = None;
+            } else {
+                // 点到划线本身（线上下 16px、左右 8px）：弹出笔记浮窗（查看 / 修改 / 删除），不翻页。
+                // 只认画出来的那条线，点正文其他位置不算，避免整段文字都能弹窗。
+                // 命中测试用的是排版坐标（文档纵坐标），点击坐标要补上当前滚动量。
+                let ch = reader.chapter;
+                let ly = local.y + reader.scroll;
+                let hit = self
+                    .notes
+                    .list(&self.cur_key)
+                    .iter()
+                    .find(|h| {
+                        h.chapter == ch
+                            && reader
+                                .layout
+                                .hit_underline(h.start, h.end, local.x, ly)
+                    })
+                    .map(|h| (h.start, h.end, h.note.clone()));
+                if let Some((a, b, note)) = hit {
+                    reader.press = None;
+                    reader.sel = None;
+                    self.open_note(a, b, note, Some(pos));
+                    self.canvas_key = None;
+                } else {
+                    self.note_pos = None;
+                    let g = reader.end_gesture(t, local.x, local.y);
+                    self.apply_gesture(g, t);
+                }
+            }
+        }
+    }
+
+    /// 选区手柄的屏幕坐标（起点在首行左端、终点在末行右端）。
+    fn sel_handle_positions(&self) -> Option<(egui::Pos2, egui::Pos2)> {
+        let base = self.canvas_rect?;
+        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let r = self.reader.as_ref()?;
+        let ((x0, y0), (x1, y1)) = r.handle_points()?;
+        let conv = |x: f32, y: f32| pos2(base.left() + x / z, base.top() + (y - r.scroll) / z);
+        Some((conv(x0, y0), conv(x1, y1)))
+    }
+
+    /// 手柄拖动：按下手柄附近即接管输入，拖动期间实时伸缩选区并显示放大镜。
+    fn handle_drag(&mut self, ui: &egui::Ui, resp: &egui::Response, z: f32) -> bool {
+        if self.sel_handle.is_none() {
+            let down = ui.input(|i| i.pointer.any_down());
+            if down {
+                let press = ui.input(|i| i.pointer.press_origin());
+                if let (Some(p), Some((hs, he))) = (press, self.sel_handle_positions()) {
+                    if resp.rect.contains(p) {
+                        let (ds, de) = ((p - hs).length(), (p - he).length());
+                        if ds.min(de) <= HANDLE_HIT {
+                            let is_start = ds <= de;
+                            let fixed = self
+                                .reader
+                                .as_ref()
+                                .and_then(|r| r.sel)
+                                .map(|(a, b)| if is_start { b } else { a });
+                            self.sel_handle = Some(if is_start {
+                                SelHandle::Start
+                            } else {
+                                SelHandle::End
+                            });
+                            self.sel_fixed = fixed;
+                            if let Some(r) = &mut self.reader {
+                                r.press = None;
+                            }
+                            self.v_drag = None;
+                            self.v_anim = None;
+                            self.menu = None;
+                        }
+                    }
+                }
+            }
+        }
+        if self.sel_handle.is_none() {
+            return false;
+        }
+        if !ui.input(|i| i.pointer.any_down()) {
+            self.sel_handle = None;
+            self.sel_fixed = None;
+            self.canvas_key = None;
+            ui.ctx().request_repaint();
+            return true;
+        }
+        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+            let local = (p - resp.rect.min) * z;
+            if let (Some(fixed), Some(r)) = (self.sel_fixed, &mut self.reader) {
+                r.drag_handle(fixed, local.x, local.y);
+            }
+            // 拖手柄微调选区时，笔记浮窗里待保存的区间跟着一起变。
+            if let (Some((a, b)), Some(n)) = (
+                self.reader.as_ref().and_then(|r| r.sel),
+                self.note_edit.as_mut(),
+            ) {
+                if (n.a, n.b) != (a, b) {
+                    n.a = a;
+                    n.b = b;
+                }
+            }
+            self.canvas_key = None;
+        }
+        ui.ctx().request_repaint();
+        true
+    }
+
+    /// 选区两端的手柄与拖动时的放大镜（兼容触屏精细选字）。
+    fn selection_overlay(&mut self, ctx: &egui::Context, th: theme::Theme) {
+        let (hs, he) = match self.sel_handle_positions() {
+            Some(v) => v,
+            None => return,
+        };
+        let acc = accent(th);
+        let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("sel_handles"));
+        let p = ctx.layer_painter(layer);
+        for c in [hs, he] {
+            p.circle_filled(c, HANDLE_R + 1.2, Color32::WHITE);
+            p.circle_filled(c, HANDLE_R, acc);
+            p.line_segment(
+                [pos2(c.x, c.y - HANDLE_R - 4.0), pos2(c.x, c.y - 1.0)],
+                egui::Stroke::new(1.0, acc),
+            );
+        }
+        if self.sel_handle.is_some() {
+            // 拖动端可能因跨过另一端而换了方向，按指针最近的手柄定位放大镜。
+            let at = match ctx.input(|i| i.pointer.interact_pos()) {
+                Some(q) => {
+                    if (q - hs).length() <= (q - he).length() {
+                        hs
+                    } else {
+                        he
+                    }
+                }
+                None => match self.sel_handle {
+                    Some(SelHandle::Start) => hs,
+                    _ => he,
+                },
+            };
+            if let (Some(tex), Some(rect)) =
+                (self.canvas.as_ref().map(|t| t.id()), self.canvas_rect)
+            {
+                magnifier(&p, tex, rect, at, acc);
+            }
+        }
+    }
+
+    /// 翻页并播放动画：滑动样式新页从翻页方向平移进入，仿真样式用卷边阴影扫过。
+    fn turn_page(&mut self, next: bool, t: f64) {
+        // 上一次翻页动画还没补完就先落位，否则两次动画叠在一起会乱跳。
+        self.flush_flip();
+        // 仿真样式：本章内点按翻页也走跟手翻页那套卷边动画，
+        // 有明确的翻页方向，松手前不提前切页（跨章才退回旧的落位动画）。
+        if self.settings.anim == 1 {
+            let cur_page = self.reader.as_ref().map(|r| r.page).unwrap_or(0);
+            let can = self
+                .reader
+                .as_ref()
+                .map(|r| {
+                    if next {
+                        r.page + 1 < r.page_count()
+                    } else {
+                        r.page > 0
+                    }
+                })
+                .unwrap_or(false);
+            if can {
+                let w = self.canvas_rect.map(|r| r.width()).unwrap_or(400.0);
+                let dir: i8 = if next { 1 } else { -1 };
+                self.note_edit = None;
+                self.note_pos = None;
+                self.aside_pop = None;
+                self.flip = Some(Flip {
+                    dir,
+                    dx: 0.0,
+                    release: Some((0.0, t, -(dir as f32) * w, FLIP_SECS)),
+                    tex: None,
+                    wait: None,
+                    from: cur_page,
+                    // 点按 / 键盘 / 滚轮没有起手位置，默认从底角卷起。
+                    corner: 1.0,
+                });
+                return;
+            }
+        }
+        let w = self.canvas_rect.map(|r| r.width()).unwrap_or(400.0);
+        self.note_edit = None;
+        self.note_pos = None;
+        self.aside_pop = None;
+        let ok = match &mut self.reader {
+            Some(r) => {
+                if next {
+                    r.go_next()
+                } else {
+                    r.go_prev()
+                }
+            }
+            None => false,
+        };
+        if ok && self.settings.anim != 2 {
+            // 无动作模式直接落位：不播滑入动画，翻页即时完成。
+            self.anim = Some((if next { w } else { -w }, t));
+        }
+        if ok {
+            // 刚翻过去的那一页纹理还在画布上，存回缓存，翻回来不用重绘。
+            self.stash_canvas(if next { 1 } else { 0 });
+        }
+        self.canvas_key = None;
+    }
+
+    /// 缓存里的邻页纹理（键命中就直接复用，省掉一次整页重绘）。
+    fn cached_page(&self, key: u64) -> Option<egui::TextureHandle> {
+        for slot in &self.page_cache {
+            if let Some((k, tex)) = slot {
+                if *k == key {
+                    return Some(tex.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// 把当前画布纹理存回缓存槽：刚翻过去的那一页已经在显存里，
+    /// 翻回来时直接复用，不必再重绘一遍。
+    fn stash_canvas(&mut self, slot: usize) {
+        if let (Some(tex), Some(key)) = (&self.canvas, self.canvas_key) {
+            // 这一页可能已经躺在别的槽里，那就别再挤掉另一页的纹理。
+            if self.cached_page(key).is_some() {
+                return;
+            }
+            self.page_cache[slot] = Some((key, tex.clone()));
+        }
+    }
+
+    /// 渲染任意一页为纹理（当前页 / 邻页 / 预渲染共用一条管线）。
+    /// `lazy_imgs` 为真时插图解码丢给后台线程，本帧缺图就返回 `None`
+    /// （预载用：不占用 UI 线程等解码，图齐了下一帧再画）。
+    #[allow(clippy::too_many_arguments)]
+    fn render_page_tex(
+        &mut self,
+        ctx: &egui::Context,
+        scroll: f32,
+        range: Option<(usize, usize)>,
+        w_px: f32,
+        h_px: f32,
+        scale: f32,
+        hl: &[(usize, usize, [u8; 3], u8, bool)],
+        name: String,
+        lazy_imgs: bool,
+    ) -> Option<egui::TextureHandle> {
+        let th = self.settings.theme();
+        let reader = self.reader.as_mut()?;
+        let ch = reader.chapter;
+        let renderer = self.renderer.as_mut()?;
+        renderer.async_imgs = lazy_imgs;
+        let fr = Frame {
+            layout: &reader.layout,
+            view: &reader.view,
+            theme: th,
+            width: w_px.max(1.0) as u32,
+            height: h_px.max(1.0) as u32,
+            scroll,
+            selection: None,
+            page: range,
+            scale,
+            highlights: hl,
+        };
+        let book = &reader.book;
+        let pm = renderer.render(&fr, &|src| book.read_relative(ch, src));
+        renderer.async_imgs = false;
+        if renderer.take_img_missed() {
+            // 图还没解好，这一页先不缓存，等后台线程交活后重画。
+            ctx.request_repaint();
+            return None;
+        }
+        let img = egui::ColorImage::from_rgba_premultiplied(
+            [pm.width() as usize, pm.height() as usize],
+            pm.data(),
+        );
+        Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR))
+    }
+
+    /// 预渲染邻章翻过去要落的那一页（下一章首页 / 上一章末页）。
+    /// 这样跨章翻页时画布直接命中缓存纹理，只剩切章，不再现场重绘一整页。
+    fn prefetch_chapter_tex(
+        &mut self,
+        ctx: &egui::Context,
+        delta: i32,
+        w_px: f32,
+        h_px: f32,
+        scale: f32,
+    ) -> bool {
+        let info = match self.chapter_page_info(delta, scale) {
+            Some(i) => i,
+            None => return false,
+        };
+        if self.cached_page(info.key).is_some() {
+            return false;
+        }
+        let slot = if delta > 0 { 6 } else { 7 };
+        let tex = match self.render_chapter_page_tex(ctx, &info, w_px, h_px, scale) {
+            Some(t) => t,
+            None => {
+                // 邻章插图还在后台解码，先别缓存这张缺图的成品。
+                ctx.request_repaint();
+                return true;
+            }
+        };
+        self.page_cache[slot] = Some((info.key, tex));
+        true
+    }
+
+    /// 算出邻章要落的那一页（章节号 / 缓存键 / 页顶 / 行区间 / 高亮）。
+    /// 当前章还没切过去，版面只能用预载版本，因此键也必须按预载版面的行数算。
+    fn chapter_page_info(&self, delta: i32, scale: f32) -> Option<ChapterPage> {
+        let theme_key = self.settings.theme_key();
+        let cur_key = self.cur_key.clone();
+        let pad_y = crate::reader::PAD_Y + crate::reader::HEAD_H;
+        let reader = self.reader.as_ref()?;
+        let target = reader.chapter as i32 + delta;
+        if target < 0 || target as usize >= reader.book.chapters.len() {
+            return None;
+        }
+        let target = target as usize;
+        let pre = if delta < 0 {
+            reader.pre_prev.as_ref()
+        } else {
+            reader.pre_next.as_ref()
+        };
+        let p = match pre {
+            Some(p) if p.chapter == target => p,
+            _ => return None,
+        };
+        let tops = p.layout.page_tops(reader.h, pad_y);
+        let ranges = p.layout.page_line_ranges(reader.h, pad_y);
+        let pg = if delta < 0 {
+            ranges.len().saturating_sub(1)
+        } else {
+            0
+        };
+        let top = *tops.get(pg)?;
+        let range = ranges
+            .get(pg)
+            .copied()
+            .filter(|(a, b)| b > a)
+            .map(|(a, b)| (a, b - 1));
+        let hl = self.notes.ranges(&cur_key, target);
+        let key = page_key_of(
+            target,
+            p.layout.lines.len(),
+            top,
+            reader.w,
+            reader.h,
+            None,
+            theme_key,
+            &hl,
+            scale,
+        );
+        Some(ChapterPage {
+            ch: target,
+            key,
+            top,
+            range,
+            hl,
+        })
+    }
+
+    /// 用邻章的预载版面渲染一页纹理（异步插图：缺图返回 `None`，等图好了再画）。
+    fn render_chapter_page_tex(
+        &mut self,
+        ctx: &egui::Context,
+        info: &ChapterPage,
+        w_px: f32,
+        h_px: f32,
+        scale: f32,
+    ) -> Option<egui::TextureHandle> {
+        let th = self.settings.theme();
+        let (pre_view, pre_layout, book) = {
+            let reader = self.reader.as_ref()?;
+            let pre = if info.ch < reader.chapter {
+                reader.pre_prev.as_ref()
+            } else {
+                reader.pre_next.as_ref()
+            };
+            let p = match pre {
+                Some(p) if p.chapter == info.ch => p,
+                _ => return None,
+            };
+            (&p.view, &*p.layout, &reader.book)
+        };
+        let renderer = self.renderer.as_mut()?;
+        let fr = Frame {
+            layout: pre_layout,
+            view: pre_view,
+            theme: th,
+            width: w_px.max(1.0) as u32,
+            height: h_px.max(1.0) as u32,
+            scroll: info.top,
+            selection: None,
+            page: info.range,
+            scale,
+            highlights: &info.hl,
+        };
+        renderer.async_imgs = true;
+        let pm = renderer.render(&fr, &|src| book.read_relative(info.ch, src));
+        renderer.async_imgs = false;
+        if renderer.take_img_missed() {
+            return None;
+        }
+        let img = egui::ColorImage::from_rgba_premultiplied(
+            [pm.width() as usize, pm.height() as usize],
+            pm.data(),
+        );
+        let name = format!(
+            "chap_{}",
+            FLIP_TEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        Some(ctx.load_texture(name, img, egui::TextureOptions::LINEAR))
+    }
+
+    /// 渲染翻页手势要露出的邻页（本章内相邻页，章末 / 章首则用邻章那一页）。
+    /// 优先取预渲染缓存；缓存没命中才现场渲染，并且渲染用异步插图模式，
+    /// 不让一整页插图解码卡住拖动的那一帧。
+    fn ensure_flip_tex(&mut self, ctx: &egui::Context, w_px: f32, h_px: f32, scale: f32) {
+        let dir = match &self.flip {
+            Some(f) => f.dir,
+            None => return,
+        };
+        let (top, range, key, hl) = {
+            let reader = match self.reader.as_ref() {
+                Some(r) => r,
+                None => return,
+            };
+            let target = reader.page as i32 + dir as i32;
+            if target < 0 || target as usize >= reader.page_count() {
+                // 本章到头了：邻页就是下一章首页 / 上一章末页，交给邻章预载版面。
+                self.ensure_chapter_flip_tex(ctx, dir as i32, w_px, h_px, scale);
+                return;
+            }
+            let (top, range) = match reader.page_frame(target as usize) {
+                Some(v) => v,
+                None => return,
+            };
+            let hl = self.notes.ranges(&self.cur_key, reader.chapter);
+            let key = page_key(reader, top, None, self.settings.theme_key(), &hl, scale);
+            (top, range, key, hl)
+        };
+        if let Some(tex) = self.cached_page(key) {
+            if let Some(f) = &mut self.flip {
+                f.tex = Some(tex);
+            }
+            return;
+        }
+        // 这一页的插图还在后台解码：先不重排正文，等图落地（交付代数变了）再画一次。
+        // 后台已经没有待解的图时，说明该到的都到了（或根本读不出来），直接重画。
+        let (gen, busy) = match self.renderer.as_ref() {
+            Some(r) => (r.img_gen(), r.img_busy()),
+            None => (0, false),
+        };
+        if let Some((wk, wg)) = self.flip.as_ref().and_then(|f| f.wait) {
+            if wk == key && wg == gen && busy {
+                return;
+            }
+        }
+        let name = format!(
+            "flip_{}",
+            FLIP_TEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let tex = match self.render_page_tex(ctx, top, range, w_px, h_px, scale, &hl, name, true) {
+            Some(t) => t,
+            None => {
+                // 插图在后台解码：这一帧先露纸面，图好了下一帧自动补上。
+                let gen = self.renderer.as_ref().map(|r| r.img_gen()).unwrap_or(0);
+                if let Some(f) = &mut self.flip {
+                    f.wait = Some((key, gen));
+                }
+                ctx.request_repaint();
+                return;
+            }
+        };
+        let slot = if dir > 0 { 0 } else { 1 };
+        self.page_cache[slot] = Some((key, tex.clone()));
+        if let Some(f) = &mut self.flip {
+            f.tex = Some(tex);
+        }
+    }
+
+    /// 跨章跟手翻页：露出邻章的首 / 末页纹理（和邻章预载共用同一套版面与缓存键）。
+    fn ensure_chapter_flip_tex(
+        &mut self,
+        ctx: &egui::Context,
+        delta: i32,
+        w_px: f32,
+        h_px: f32,
+        scale: f32,
+    ) {
+        let info = match self.chapter_page_info(delta, scale) {
+            Some(i) => i,
+            None => return,
+        };
+        if let Some(tex) = self.cached_page(info.key) {
+            if let Some(f) = &mut self.flip {
+                f.tex = Some(tex);
+            }
+            return;
+        }
+        // 邻章那一页的插图也还在后台解码：等交付代数变了再画，别每帧重排。
+        let (gen, busy) = match self.renderer.as_ref() {
+            Some(r) => (r.img_gen(), r.img_busy()),
+            None => (0, false),
+        };
+        if let Some((wk, wg)) = self.flip.as_ref().and_then(|f| f.wait) {
+            if wk == info.key && wg == gen && busy {
+                return;
+            }
+        }
+        let tex = match self.render_chapter_page_tex(ctx, &info, w_px, h_px, scale) {
+            Some(t) => t,
+            None => {
+                let gen = self.renderer.as_ref().map(|r| r.img_gen()).unwrap_or(0);
+                if let Some(f) = &mut self.flip {
+                    f.wait = Some((info.key, gen));
+                }
+                ctx.request_repaint();
+                return;
+            }
+        };
+        let slot = if delta > 0 { 6 } else { 7 };
+        self.page_cache[slot] = Some((info.key, tex.clone()));
+        if let Some(f) = &mut self.flip {
+            f.tex = Some(tex);
+        }
+    }
+
+    /// 空闲帧预渲染邻页：翻页起手 / 落位直接复用缓存纹理，动画不再掉帧。
+    /// 拖动翻页期间也继续补页：手指在屏上时下一帧就可能要翻，停手才补就晚了。
+    /// 每帧按预算渲染（空闲 2 张、手势中 1 张），剩下的留给下一帧，避免卡住一整拍。
+    pub(crate) fn prefetch_pages(&mut self) {
+        if self.show_settings || self.show_search || self.exit_anim.is_some() {
+            return;
+        }
+        let rect = match self.canvas_rect {
+            Some(r) => r,
+            None => return,
+        };
+        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let ppp = self.ctx.pixels_per_point() / z;
+        let w_px = (rect.width() * z).round().max(1.0);
+        let h_px = (rect.height() * z).round().max(1.0);
+        let theme_key = self.settings.theme_key();
+        let ctx = self.ctx.clone();
+        // 后台解好的插图先收进来；交付代数一变（或后台已无待解图）就重试缺图页
+        // （翻页手势里正在等图的那一页由代数 / 忙碌状态自动放行）。
+        let (gen, busy) = match self.renderer.as_mut() {
+            Some(r) => {
+                r.poll_images();
+                (r.img_gen(), r.img_busy())
+            }
+            None => return,
+        };
+        if gen != self.prefetch_gen || !busy {
+            self.prefetch_gen = gen;
+            if !self.prefetch_wait.is_empty() {
+                self.prefetch_wait.clear();
+                self.ctx.request_repaint();
+            }
+        }
+        // 手指正压在屏上拖动：这一帧只服务动画，不抢着渲染。
+        // 邻页早在空闲帧预载好了，拖动中再补页反而会把帧时间顶上去。
+        let dragging = self.flip.as_ref().is_some_and(|f| f.release.is_none());
+        if dragging {
+            return;
+        }
+        // 松手补完 / 竖向回弹时每帧只补一张（动画帧预算紧张），空闲时补两张（一张约 10ms）。
+        let busy = self.flip.is_some()
+            || self.v_drag.is_some()
+            || self.v_anim.is_some()
+            || self.anim.is_some();
+        let now = self.ctx.input(|i| i.time);
+        // 手势中限速到 ~30 张/秒：够用，又不会和动画抢同一帧的预算。
+        if busy && now - self.prefetch_last < 0.033 {
+            return;
+        }
+        let budget = if busy { 1 } else { 2 };
+        // 拖动方向优先：手势中的目标页正在被 `ensure_flip_tex` 现场绘制，
+        // 这里先补它后面那一页，等落位后下一次翻页才不会临时补。
+        let flip_dir = self.flip.as_ref().map(|f| f.dir as i32).unwrap_or(0);
+        let anim_dir = match self.anim {
+            Some((o, _)) if o > 0.0 => 1,
+            Some((o, _)) if o < 0.0 => -1,
+            _ => 0,
+        };
+        let deltas: [i32; 6] = if flip_dir != 0 {
+            let d = flip_dir;
+            [2 * d, 3 * d, -d, -2 * d, -3 * d, d]
+        } else {
+            match anim_dir {
+                1 => [1, 2, 3, -1, -2, -3],
+                -1 => [-1, -2, -3, 1, 2, 3],
+                _ => [1, -1, 2, -2, 3, -3],
+            }
+        };
+        let mut rendered = 0;
+        for delta in deltas {
+            if rendered >= budget {
+                break;
+            }
+            let slot = match delta {
+                1 => 0,
+                -1 => 1,
+                2 => 2,
+                -2 => 3,
+                3 => 4,
+                _ => 5,
+            };
+            let (top, range, key, hl) = {
+                let r = match self.reader.as_ref() {
+                    Some(r) => r,
+                    None => return,
+                };
+                if r.sel.is_some() {
+                    return;
+                }
+                let target = r.page as i32 + delta;
+                if target < 0 || target as usize >= r.page_count() {
+                    continue;
+                }
+                let (top, range) = match r.page_frame(target as usize) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let hl = self.notes.ranges(&self.cur_key, r.chapter);
+                let key = page_key(r, top, None, theme_key, &hl, ppp);
+                (top, range, key, hl)
+            };
+            // 同一页可能已经躺在别的槽里（翻页后槽位会错位），不必再画一遍。
+            if self.cached_page(key).is_some() {
+                continue;
+            }
+            // 这一页的插图还在后台解码：先跳过，等图落地再画，别每帧重排一次正文。
+            if self.prefetch_wait.contains(&key) {
+                continue;
+            }
+            let name = format!(
+                "page_{}",
+                FLIP_TEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            );
+            match self.render_page_tex(&ctx, top, range, w_px, h_px, ppp, &hl, name, true) {
+                Some(tex) => {
+                    self.page_cache[slot] = Some((key, tex));
+                    rendered += 1;
+                }
+                None => {
+                    if self.prefetch_wait.len() < 64 {
+                        self.prefetch_wait.push(key);
+                    }
+                }
+            }
+        }
+        if rendered > 0 {
+            // 本帧已经画了整页，剩下的留到下一帧，保持每帧只做有限的重活。
+            self.prefetch_last = now;
+            self.ctx.request_repaint();
+            return;
+        }
+        // 临近章末 / 章首时，空闲帧把相邻章也预载好（读正文 + 探图 + 排版），
+        // 真正跨章翻页时 `load_chapter` 直接接管版面，不再同步解析排版。
+        // 有选区 / 笔记编辑时画布键与缓存键对不上，先不做邻章纹理预渲染。
+        let (near_end, near_start, sel_busy) = match &self.reader {
+            Some(r) => (
+                r.page + 2 >= r.page_count(),
+                r.page <= 1,
+                r.press.is_some() || r.sel.is_some(),
+            ),
+            None => return,
+        };
+        if sel_busy || self.note_edit.is_some() {
+            return;
+        }
+        let mut loaded = false;
+        if let Some(r) = &mut self.reader {
+            if near_end && r.preload_neighbor(1) {
+                loaded = true;
+            }
+            if near_start && r.preload_neighbor(-1) {
+                loaded = true;
+            }
+        }
+        if near_end {
+            loaded |= self.prefetch_chapter_tex(&ctx, 1, w_px, h_px, ppp);
+        }
+        if near_start {
+            loaded |= self.prefetch_chapter_tex(&ctx, -1, w_px, h_px, ppp);
+        }
+        if loaded {
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// 跟手翻页的绘制：滑动样式左右平移，仿真样式从拖动方向卷起。
+    fn paint_flip(&self, ui: &egui::Ui, rect: Rect, dir: i8, fx: f32, uv: Rect, tint: Color32) {
+        let cur = match &self.canvas {
+            Some(t) => t,
+            None => return,
+        };
+        let neighbor = self.flip.as_ref().and_then(|f| f.tex.as_ref());
+        let th = self.settings.theme();
+        let blank = Color32::from_rgb(th.bg[0], th.bg[1], th.bg[2]);
+        let clip = rect.intersect(ui.clip_rect());
+        let p = ui.painter().with_clip_rect(clip);
+        let w = rect.width().max(1.0);
+        if self.settings.anim == 0 {
+            // 滑动：当前页跟着手指平移，邻页从另一侧贴上来。
+            let nx = if dir > 0 { fx + w } else { fx - w };
+            match neighbor {
+                Some(t) => p.image(t.id(), rect.translate(vec2(nx, 0.0)), uv, Color32::WHITE),
+                None => p.rect_filled(rect.translate(vec2(nx, 0.0)), 0.0, blank),
+            };
+            p.image(cur.id(), rect.translate(vec2(fx, 0.0)), uv, tint);
+            return;
+        }
+        // 仿真：从手指按下的那一角卷起。折痕是斜的——起手那一头先翻起，
+        // 另一头滞后，拖动时整页实时跟手；松手补完的动画继续沿用这套绘制。
+        let prog = ((-(dir as f32) * fx) / w).clamp(0.0, 1.0);
+        let corner = self.flip.as_ref().map(|f| f.corner).unwrap_or(1.0);
+        // 邻页先铺满整屏，作为纸下面那一层。邻页纹理还没渲染好时露出同色纸面：
+        // 拿当前页垫底会让人看到「两页一模一样」，比短暂空一帧更容易误判成 bug。
+        match neighbor {
+            Some(t) => p.image(t.id(), rect, uv, Color32::WHITE),
+            None => p.rect_filled(rect, 0.0, blank),
+        };
+        // 折痕是斜线，采样太粗会看到台阶；按页面高度取行数，斜边才平滑。
+        let rows = ((rect.height() / 4.0) as usize).clamp(24, 160);
+        let y_at = |i: usize| rect.top() + rect.height() * (i as f32 / rows as f32);
+        let fold_at = |i: usize| {
+            let yn = i as f32 / rows as f32;
+            (fold_x(rect, dir, prog, yn, corner), y_at(i), yn)
+        };
+        // 沿折痕铺一条随 y 走的渐变带：side 与 dir 同号为卷起/露出的一侧。
+        let band = |side: f32, width: &dyn Fn(f32) -> f32, c0: Color32, c1: Color32| {
+            let mut m = egui::Mesh::default();
+            for i in 0..=rows {
+                let (fold, y, yn) = fold_at(i);
+                m.colored_vertex(pos2(fold, y), c0);
+                m.colored_vertex(pos2(fold + side * width(yn), y), c1);
+            }
+            for i in 0..rows {
+                let a = (i * 2) as u32;
+                m.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
+            }
+            p.add(egui::Shape::mesh(m));
+        };
+        let out = dir as f32;
+        // 起手瞬间纸张还没真的掀起来，阴影与高光随进度淡入，避免边缘突然出现暗带。
+        let shade = (prog * 4.0).min(1.0);
+        // 卷起的纸在邻页上投下的阴影：贴着折痕，向外渐隐。
+        band(
+            out,
+            &|_| (w * 0.11).max(10.0),
+            Color32::from_black_alpha((120.0 * shade) as u8),
+            Color32::from_black_alpha(0),
+        );
+        // 还没被卷走的当前页：折痕是斜的，逐行按折痕截断纹理。
+        // 边缘多给半像素，和阴影带交叠，避免两条 mesh 接缝漏出一条虚线。
+        let mut page = egui::Mesh::default();
+        page.texture_id = cur.id();
+        for i in 0..=rows {
+            let (fold, y, yn) = fold_at(i);
+            let xn = ((fold - rect.left()) / w).clamp(0.0, 1.0);
+            let (a, b, ua, ub) = if dir > 0 {
+                (rect.left(), fold + 0.5, 0.0, xn)
+            } else {
+                (fold - 0.5, rect.right(), xn, 1.0)
+            };
+            page.vertices.push(egui::epaint::Vertex {
+                pos: pos2(a, y),
+                uv: pos2(ua, yn),
+                color: tint,
+            });
+            page.vertices.push(egui::epaint::Vertex {
+                pos: pos2(b, y),
+                uv: pos2(ub, yn),
+                color: tint,
+            });
+        }
+        for i in 0..rows {
+            let a = (i * 2) as u32;
+            page.indices
+                .extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
+        }
+        p.add(egui::Shape::mesh(page));
+        // 纸面贴折痕的一侧压暗：纸被掀起后，靠折痕处才有厚度感。
+        band(
+            -out,
+            &|_| (w * 0.05).max(6.0),
+            Color32::from_black_alpha((70.0 * shade) as u8),
+            Color32::from_black_alpha(0),
+        );
+        // 卷起的纸背：起手那一角更厚，翻到一半最鼓，翻完自然收窄。
+        let lift = ((prog * 3.0).min(1.0)) * (((1.0 - prog) * 3.0).min(1.0));
+        let curl = (w * 0.05).max(8.0) * lift;
+        let paper = if th.dark {
+            mix(blank, Color32::from_rgb(255, 255, 255), 0.07)
+        } else {
+            mix(blank, Color32::from_rgb(0, 0, 0), 0.04)
+        };
+        if curl > 0.5 {
+            band(
+                out,
+                &|yn| curl * (0.35 + 0.65 * (1.0 - (corner - yn).abs())),
+                mix(paper, Color32::from_rgb(0, 0, 0), 0.28),
+                paper,
+            );
+            // 纸背外沿补一条抗锯齿的实线：mesh 的斜边不做抗锯齿，不描边会露出台阶。
+            let edge: Vec<Pos2> = (0..=rows)
+                .map(|i| {
+                    let (fold, y, yn) = fold_at(i);
+                    pos2(fold + out * curl * (0.35 + 0.65 * (1.0 - (corner - yn).abs())), y)
+                })
+                .collect();
+            p.add(egui::Shape::line(edge, egui::Stroke::new(1.4, paper)));
+        }
+        // 折痕高光：一条斜细亮线，明确纸被折起的位置，同时抹平接缝处的锯齿。
+        let crease: Vec<Pos2> = (0..=rows)
+            .map(|i| {
+                let (fold, y, _) = fold_at(i);
+                pos2(fold, y)
+            })
+            .collect();
+        p.add(egui::Shape::line(
+            crease,
+            egui::Stroke::new(1.6, Color32::from_white_alpha((110.0 * shade) as u8)),
+        ));
+    }
+
+    fn apply_gesture(&mut self, g: Option<reader::Gesture>, t: f64) {
+        use reader::Gesture;
+        match g {
+            Some(Gesture::Tap(Zone::Left)) | Some(Gesture::SwipeRight) => {
+                self.turn_page(false, t);
+            }
+            Some(Gesture::Tap(Zone::Right)) | Some(Gesture::SwipeLeft) => {
+                self.turn_page(true, t);
+            }
+            Some(Gesture::Tap(Zone::Middle)) => {
+                self.bars_hidden = !self.bars_hidden;
+            }
+            Some(Gesture::SwipeUp) => {
+                if self.settings.swipe_back {
+                    self.begin_close(t);
+                }
+            }
+            Some(Gesture::SwipeDown) => {
+                self.toggle_mark_here(t);
+            }
+            None => {}
+        }
+    }
+
+    /// 播放画布上滑淡出动画（上拉返回书架），动画结束后再返回书架。
+    fn begin_close(&mut self, t: f64) {
+        if self.exit_anim.is_none() {
+            // 从上一次拖拽的橡皮筋位移接续上滑，避免起手位置跳变。
+            self.exit_from = self
+                .v_anim
+                .take()
+                .map(|(from, _)| rubber(from))
+                .unwrap_or(0.0)
+                .min(0.0);
+            self.exit_anim = Some(t);
+        }
+    }
+
+    /// 阅读面板里改完字号/行距/图高后统一生效：重建排版样式并触发重排。
+    fn apply_read_style(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            let styles = renderer.build_styles(self.settings.size, self.settings.spacing);
+            if let Some(r) = &mut self.reader {
+                r.styles = styles;
+                r.img_ratio = self.settings.img_ratio;
+                r.spacing = self.settings.spacing;
+                r.zone = self.settings.zone;
+                r.pages_sig = None;
+                r.relayout(None);
+            }
+        }
+        self.canvas_key = None;
+    }
+
+    fn close_book(&mut self) {
+        self.persist();
+        self.reader = None;
+        self.canvas = None;
+        self.canvas_key = None;
+        self.sidebar = false;
+        self.bars_hidden = false;
+        self.show_search = false;
+        self.menu = None;
+        self.zoom = None;
+        self.note_edit = None;
+        self.note_pos = None;
+        self.aside_pop = None;
+        self.anim = None;
+        self.show_panel = false;
+        self.exit_anim = None;
+        self.mark_anim = None;
+        self.toast = None;
+        self.v_drag = None;
+        self.v_anim = None;
+        self.exit_from = 0.0;
+        self.lib = crate::library::Library::scan();
+    }
+
+    fn toggle_mark_here(&mut self, t: f64) {
+        let (ch, off, page) = match &self.reader {
+            Some(r) => (r.chapter, r.top_offset(), r.page_offsets()),
+            None => return,
+        };
+        let key = self.cur_key.clone();
+        let near = self
+            .marks
+            .list(&key)
+            .iter()
+            .find(|m| m.chapter == ch && (m.offset as isize - off as isize).abs() <= 8)
+            .map(|m| m.offset)
+            .or_else(|| {
+                // 当前页已有书签（哪怕加在页内别处），再次下拉即取消该页书签。
+                self.marks
+                    .list(&key)
+                    .iter()
+                    .find(|m| {
+                        m.chapter == ch && m.offset >= page.0 && m.offset <= page.1.max(page.0)
+                    })
+                    .map(|m| m.offset)
+            });
+        match near {
+            Some(o) => {
+                self.marks.remove(&key, ch, o);
+                self.mark_anim = Some((false, t));
+            }
+            None => {
+                let label = self
+                    .reader
+                    .as_ref()
+                    .map(|r| mark_label(r, off))
+                    .unwrap_or_default();
+                self.marks.add(&key, ch, off, label);
+                self.mark_anim = Some((true, t));
+            }
+        }
+    }
+
+    fn search_window(&mut self, ctx: &egui::Context) {
+        if !self.show_search {
+            return;
+        }
+        let chapter = self.reader.as_ref().map(|r| r.chapter);
+        if self.search_dirty || self.search_ch != chapter {
+            self.search_hits = match &self.reader {
+                Some(r) => r.find(&self.search_q),
+                None => Vec::new(),
+            };
+            self.search_ch = chapter;
+            self.search_dirty = false;
+            self.search_idx = 0;
+        }
+        let mut open = true;
+        let mut jump: Option<usize> = None;
+        let mut step: i32 = 0;
+        egui::Window::new("搜索")
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_q)
+                            .hint_text("本章内查找")
+                            .desired_width(200.0),
+                    );
+                    if resp.changed() {
+                        self.search_dirty = true;
+                    }
+                    if ui.button("上一处").clicked() {
+                        step = -1;
+                    }
+                    if ui.button("下一处").clicked() {
+                        step = 1;
+                    }
+                });
+                ui.add_space(4.0);
+                let n = self.search_hits.len();
+                if self.search_q.is_empty() {
+                    ui.label(RichText::new("输入关键词后回车或点「下一处」").size(11.0).weak());
+                } else if n == 0 {
+                    ui.label(RichText::new("本章没有匹配").size(11.0).weak());
+                } else {
+                    let cur = (self.search_idx + 1).min(n);
+                    ui.label(
+                        RichText::new(format!("第 {cur} / {n} 处"))
+                            .size(11.0)
+                            .weak(),
+                    );
+                    if self.search_idx < n {
+                        let (a, b) = self.search_hits[self.search_idx];
+                        let r = self.reader.as_ref().unwrap();
+                        let chars = &r.view.text;
+                        let s0 = a.saturating_sub(12);
+                        let s1 = (b + 24).min(chars.len());
+                        let preview: String = chars[s0..s1]
+                            .iter()
+                            .map(|&c| if c == '\n' { ' ' } else { c })
+                            .collect();
+                        ui.label(
+                            RichText::new(format!("…{preview}…"))
+                                .size(11.0)
+                                .color(accent(self.th())),
+                        );
+                    }
+                }
+                if ui.input(|i| i.key_pressed(Key::Enter)) && !self.search_q.is_empty() {
+                    step = 1;
+                }
+            });
+        self.show_search = open;
+
+        if step != 0 && !self.search_hits.is_empty() {
+            let n = self.search_hits.len();
+            let i = if step > 0 {
+                (self.search_idx + 1) % n
+            } else {
+                (self.search_idx + n - 1) % n
+            };
+            self.search_idx = i;
+            jump = Some(i);
+        }
+        if let Some(i) = jump {
+            if let Some((a, b)) = self.search_hits.get(i).copied() {
+                if let Some(r) = &mut self.reader {
+                    r.sel = Some((a, b));
+                    r.anchor = Some(a);
+                    r.reveal(a);
+                    self.canvas_key = None;
+                }
+            }
+        }
+    }
+
+    /// 界面大小滑条：拖动期间只更新滑条自身的位置，松手后才应用缩放与重排。
+    /// 否则每帧改 `zoom_factor` 会让整屏反复重排、画面疯狂闪烁。
+    fn ui_scale_row(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("界面大小").size(12.0));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let mut v = self.settings.ui_scale;
+                let resp = ui.add_sized(
+                    [168.0, 18.0],
+                    egui::Slider::new(&mut v, UI_SCALE_MIN..=UI_SCALE_MAX).step_by(0.05),
+                );
+                if resp.dragged() || resp.is_pointer_button_down_on() {
+                    self.ui_scale_dragging = true;
+                    ui.ctx().request_repaint();
+                } else {
+                    self.ui_scale_dragging = false;
+                    if (v - self.settings.ui_scale).abs() > 1e-4 {
+                        self.settings.ui_scale = v;
+                        changed = true;
+                    }
+                }
+            });
+        });
+        changed
+    }
+
+    fn settings_window(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+        let mut open = true;
+        let mut changed = false;
+        let mut font_changed = false;
+        let mut theme_pick: Option<u8> = None;
+        let mut night_pick: Option<u8> = None;
+        let mut night_mode_pick: Option<bool> = None;
+        let cur_theme = self.settings.theme;
+        let cur_night = self.settings.night;
+        let cur_night_mode = self.settings.night_mode;
+        egui::Window::new("设置")
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_min_width(330.0);
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("日间主题").size(12.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let mut night = cur_night_mode;
+                        if ui
+                            .checkbox(&mut night, RichText::new("夜间模式").size(12.0))
+                            .changed()
+                        {
+                            night_mode_pick = Some(night);
+                        }
+                        let day_name = if cur_theme as usize >= theme::DAY.len() {
+                            "自定义"
+                        } else {
+                            theme::get(cur_theme).name
+                        };
+                        egui::ComboBox::from_id_salt("day_theme_pick")
+                            .selected_text(day_name)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for (i, t) in theme::DAY.iter().enumerate() {
+                                    let on = cur_theme as usize == i;
+                                    if ui.selectable_label(on, t.name).clicked() {
+                                        theme_pick = Some(i as u8);
+                                    }
+                                }
+                                // 「自定义」放在原版主题之后，可自己选底色与字色。
+                                let on = cur_theme as usize >= theme::DAY.len();
+                                if ui.selectable_label(on, "自定义").clicked() {
+                                    theme_pick = Some(theme::DAY.len() as u8);
+                                }
+                            });
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("夜间主题").size(12.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("night_theme_pick")
+                            .selected_text(theme::night(cur_night).name)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                for (i, t) in theme::NIGHT.iter().enumerate() {
+                                    let on = cur_night as usize == i;
+                                    if ui.selectable_label(on, t.name).clicked() {
+                                        night_pick = Some(i as u8);
+                                    }
+                                }
+                            });
+                    });
+                });
+                // 自定义配色只对日间主题生效（夜间主题不允许改颜色）。
+                if !cur_night_mode && cur_theme as usize >= theme::DAY.len() {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("底色").size(12.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if color_swatch(ui, &mut self.settings.custom_bg, "custom_bg") {
+                                changed = true;
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("字色").size(12.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if color_swatch(ui, &mut self.settings.custom_fg, "custom_fg") {
+                                changed = true;
+                            }
+                        });
+                    });
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("字体").size(12.0));
+                    let cur = if self.settings.font.is_empty() {
+                        "自动".to_string()
+                    } else {
+                        self.settings.font.clone()
+                    };
+                    let mut pick: Option<String> = None;
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        egui::ComboBox::from_id_salt("font_pick")
+                            .selected_text(cur)
+                            .width(190.0)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_label(self.settings.font.is_empty(), "自动")
+                                    .clicked()
+                                {
+                                    pick = Some(String::new());
+                                }
+                                egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
+                                    for f in &self.fonts_list {
+                                        let on = self.settings.font == *f;
+                                        if ui.selectable_label(on, f).clicked() {
+                                            pick = Some(f.clone());
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                    if let Some(f) = pick {
+                        if f != self.settings.font {
+                            self.settings.font = f;
+                            font_changed = true;
+                            changed = true;
+                        }
+                    }
+                });
+                changed |= slider_row(
+                    ui,
+                    "字号",
+                    &mut self.settings.size,
+                    FONT_SIZE_MIN..=FONT_SIZE_MAX,
+                    1.0,
+                );
+                changed |= slider_row(
+                    ui,
+                    "行距",
+                    &mut self.settings.spacing,
+                    SPACING_MIN..=SPACING_MAX,
+                    0.1,
+                );
+                changed |= slider_row(ui, "图高", &mut self.settings.img_ratio, 0.3..=1.0, 0.1);
+                changed |= slider_row_pct(
+                    ui,
+                    "翻页热区",
+                    &mut self.settings.zone,
+                    ZONE_MIN..=ZONE_MAX,
+                    0.01,
+                );
+                changed |= self.ui_scale_row(ui);
+                ui.separator();
+                let mut back = self.settings.swipe_back;
+                if ui
+                    .checkbox(&mut back, RichText::new("上滑手势返回书架").size(12.0))
+                    .changed()
+                {
+                    self.settings.swipe_back = back;
+                    changed = true;
+                }
+                ui.separator();
+                egui::CollapsingHeader::new(RichText::new("快捷键").size(12.0)).show(ui, |ui| {
+                    for (k, v) in [
+                        ("← / →、PageUp / PageDown、↑ / ↓", "上一页 / 下一页"),
+                        ("空格", "下一页（Shift 上一页）"),
+                        ("Ctrl + C", "复制选区"),
+                        ("Ctrl + F", "本章搜索"),
+                        ("Ctrl + B", "添加书签（当前页 / 选区起点）"),
+                        ("F11", "沉浸模式（隐藏顶底栏）"),
+                        ("Esc", "取消选区 / 关闭面板"),
+                        ("双击 / 三击", "选词 / 选段"),
+                    ] {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(k).size(11.0).strong());
+                            ui.label(RichText::new(v).size(11.0).weak());
+                        });
+                    }
+                });
+            });
+        self.show_settings = open;
+
+        if let Some(idx) = theme_pick {
+            if idx != self.settings.theme {
+                self.settings.theme = idx;
+                // 选日间主题就退出夜间模式：两套主题互不覆盖。
+                self.settings.night_mode = false;
+                changed = true;
+            }
+        }
+        if let Some(idx) = night_pick {
+            if idx != self.settings.night {
+                self.settings.night = idx;
+                self.settings.night_mode = true;
+                changed = true;
+            }
+        }
+        if let Some(on) = night_mode_pick {
+            if on != self.settings.night_mode {
+                self.settings.night_mode = on;
+                changed = true;
+            }
+        }
+
+        if font_changed {
+            let px = self.settings.size * (96.0 / 72.0);
+            let fam = if self.settings.font.is_empty() {
+                None
+            } else {
+                Some(self.settings.font.as_str())
+            };
+            let fonts = crate::render::glyph::load(self.font_db.clone(), px, fam, fam);
+            if let (Some(f), Some(r)) = (fonts, self.renderer.as_mut()) {
+                r.set_fonts(f);
+            }
+            // 界面文字同样换成设置里选的字体，保证 UI 与正文观感一致。
+            let pref = if self.settings.font.is_empty() {
+                None
+            } else {
+                Some(self.settings.font.clone())
+            };
+            install_fonts(ctx, &self.font_db, pref.as_deref());
+        }
+
+        if changed {
+            self.settings.save();
+            if let Some(renderer) = &mut self.renderer {
+                let styles = renderer.build_styles(self.settings.size, self.settings.spacing);
+                if let Some(r) = &mut self.reader {
+                    r.styles = styles;
+                    r.img_ratio = self.settings.img_ratio;
+                    r.spacing = self.settings.spacing;
+                    r.zone = self.settings.zone;
+                    r.pages_sig = None;
+                    // 排版参数变了：预载的邻章版面已失效，先丢掉再按新参数重排。
+                    r.clear_preload();
+                    r.relayout(None);
+                }
+            }
+            self.canvas_key = None;
+        }
+    }
+
+    fn context_menu(&mut self, ctx: &egui::Context) {
+        let pos = match self.menu {
+            Some(p) => p,
+            None => return,
+        };
+        let sel = self
+            .reader
+            .as_ref()
+            .map(|r| r.selection_text().trim().to_string())
+            .unwrap_or_default();
+        let has_sel = !sel.is_empty();
+        let mut close = false;
+        let mut copy = false;
+        let mut lookup = false;
+        let mut mark = false;
+        let mut line = false;
+        let sel_range = self.reader.as_ref().and_then(|r| r.sel);
+        let has_line = match (sel_range, self.reader.as_ref()) {
+            (Some((a, b)), Some(r)) => self
+                .notes
+                .list(&self.cur_key)
+                .iter()
+                .any(|h| h.chapter == r.chapter && h.start == a && h.end == b),
+            _ => false,
+        };
+
+        let resp = egui::Area::new(egui::Id::unique("ctx_menu"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_min_width(112.0);
+                    ui.add_enabled_ui(has_sel, |ui| {
+                        if ui.button("复制").clicked() {
+                            copy = true;
+                            close = true;
+                        }
+                    });
+                    ui.add_enabled_ui(has_sel, |ui| {
+                        if ui.button("查词").clicked() {
+                            lookup = true;
+                            close = true;
+                        }
+                    });
+                    ui.add_enabled_ui(has_sel, |ui| {
+                        if ui
+                            .button(if has_line { "取消划线" } else { "划线" })
+                            .clicked()
+                        {
+                            line = true;
+                            close = true;
+                        }
+                    });
+                    if ui.button("书签").clicked() {
+                        mark = true;
+                        close = true;
+                    }
+                });
+            });
+
+        if copy {
+            ctx.copy_text(sel.clone());
+            // 复制完立即收起菜单，并浮出一条自动消失的「已复制」提示。
+            self.menu = None;
+            let t = ctx.input(|i| i.time);
+            self.toast = Some(("已复制".to_string(), t));
+        }
+        if lookup {
+            let url = format!(
+                "https://www.bing.com/dict/search?q={}",
+                urlencode(&sel)
+            );
+            if !open_url(&url) {
+                ctx.copy_text(sel.clone());
+                self.error = Some(format!("已复制「{sel}」，可粘贴到词典查询"));
+            }
+        }
+        if mark {
+            if let Some(r) = &self.reader {
+                let off = match r.sel {
+                    Some((a, _)) => a,
+                    _ => r.top_offset(),
+                };
+                let key = self.cur_key.clone();
+                let label = mark_label(r, off);
+                self.marks.add(&key, r.chapter, off, label);
+                self.error = Some("已添加书签".to_string());
+            }
+        }
+        if line {
+            if let (Some((a, b)), Some(ch)) = (sel_range, self.reader.as_ref().map(|r| r.chapter))
+            {
+                let key = self.cur_key.clone();
+                if has_line {
+                    self.notes.remove(&key, ch, a, b);
+                } else {
+                    // 与 iReader 一致：划线时先弹窗选颜色/样式，默认沿用上次的选择。
+                    self.open_note(a, b, String::new(), Some(pos));
+                }
+                self.canvas_key = None;
+            }
+        }
+        if close || (ctx.input(|i| i.pointer.any_pressed()) && !resp.response.contains_pointer())
+        {
+            self.menu = None;
+        }
+    }
+
+    /// 打开划线笔记浮窗：已有划线沿用其颜色/样式，新划线用上次选过的默认值。
+    fn open_note(&mut self, a: usize, b: usize, text: String, pos: Option<egui::Pos2>) {
+        let ch = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
+        let (color, style) = self
+            .notes
+            .list(&self.cur_key)
+            .iter()
+            .find(|h| h.chapter == ch && h.start == a && h.end == b)
+            .map(|h| (h.color, h.style))
+            .unwrap_or((self.settings.hl_color, self.settings.hl_style));
+        self.note_edit = Some(NoteEdit {
+            a,
+            b,
+            text,
+            color,
+            style,
+        });
+        self.note_pos = pos;
+    }
+
+    /// 弹注浮窗：显示 aside 注释正文，点「×」或点正文任意处关闭。
+    /// 宽度按注释内容自适应：短注释收窄，长注释在阅读区内换行。
+    fn aside_popup(&mut self, ctx: &egui::Context) {
+        let (text, at) = match &self.aside_pop {
+            Some(v) => (v.0.clone(), v.1),
+            None => return,
+        };
+        const FONT: f32 = 14.0;
+        // 估算单行内容宽度（CJK 按全角，西文按半角），只用来定浮层宽度。
+        let ink: f32 = text
+            .chars()
+            .map(|c| if crate::text::is_wide(c) { FONT } else { FONT * 0.55 })
+            .sum();
+        let max_w = self
+            .canvas_rect
+            .map(|b| (b.width() - 2.0 * reader::PAD_X).clamp(160.0, 420.0))
+            .unwrap_or(320.0);
+        // 标题行 + 内边距 + 少量富余，保证短注释不换行、长注释按上限换行。
+        let want = (ink + 48.0).clamp(120.0, max_w);
+        let mut pos = at;
+        if let Some(base) = self.canvas_rect {
+            pos.x = pos
+                .x
+                .clamp(base.left() + 8.0, (base.right() - want - 12.0).max(base.left() + 8.0));
+            pos.y = (pos.y + 18.0)
+                .clamp(base.top() + 8.0, (base.bottom() - 180.0).max(base.top() + 8.0));
+        }
+        let mut close = false;
+        egui::Area::new(egui::Id::unique("aside_pop"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_max_width(want);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("注释").size(12.0).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    ui.add(egui::Label::new(RichText::new(text).size(FONT)).wrap());
+                });
+            });
+        if close {
+            self.aside_pop = None;
+        }
+    }
+
+    fn note_window(&mut self, ctx: &egui::Context) {
+        let (a, b, mut text, mut color, mut style) = match &self.note_edit {
+            Some(n) => (n.a, n.b, n.text.clone(), n.color, n.style),
+            None => return,
+        };
+        let ch = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
+        let th = self.th();
+        // 与已有划线有交集就算「已存在」，这样合并过的划线也能删除。
+        let exists = self
+            .notes
+            .list(&self.cur_key)
+            .iter()
+            .any(|h| h.chapter == ch && h.start < b && a < h.end);
+        let mut del = false;
+        let mut close = false;
+        let mut copy = false;
+        let mut pos = self.note_pos.unwrap_or_else(|| {
+            self.canvas_rect
+                .map(|r| r.center())
+                .unwrap_or_else(|| pos2(200.0, 200.0))
+        });
+        if let Some(base) = self.canvas_rect {
+            pos.x = pos.x.clamp(base.left() + 8.0, (base.right() - 300.0).max(base.left() + 8.0));
+            pos.y = (pos.y + 18.0).clamp(base.top() + 8.0, (base.bottom() - 220.0).max(base.top() + 8.0));
+        }
+        let resp = egui::Area::new(egui::Id::unique("note_pop"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(268.0);
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("划线笔记").size(12.0).strong());
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui.small_button("×").clicked() {
+                                close = true;
+                            }
+                        });
+                    });
+                    let resp = ui.add(
+                        egui::TextEdit::multiline(&mut text)
+                            .desired_width(268.0)
+                            .desired_rows(4)
+                            .hint_text("输入附注，可留空"),
+                    );
+                    if resp.has_focus() {
+                        self.note_edit = Some(NoteEdit {
+                            a,
+                            b,
+                            text: text.clone(),
+                            color,
+                            style,
+                        });
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("颜色").size(12.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let _ = ui.color_edit_button_srgb(&mut color);
+                            for c in HL_PRESETS.iter().rev() {
+                                let (r, resp) =
+                                    ui.allocate_exact_size(vec2(20.0, 20.0), Sense::click());
+                                let col = Color32::from_rgb(c[0], c[1], c[2]);
+                                ui.painter().circle_filled(r.center(), 6.5, col);
+                                if resp.hovered() {
+                                    ui.painter().circle_stroke(
+                                        r.center(),
+                                        7.5,
+                                        egui::Stroke::new(1.0, col),
+                                    );
+                                }
+                                if resp.clicked() {
+                                    color = *c;
+                                }
+                                if color == *c {
+                                    ui.painter().circle_stroke(
+                                        r.center(),
+                                        8.5,
+                                        egui::Stroke::new(1.5, accent(th)),
+                                    );
+                                }
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("样式").size(12.0));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            for (i, name) in ["点线", "波浪", "直线"].iter().enumerate() {
+                                let idx = 2 - i as u8;
+                                let on = style == idx;
+                                if ui
+                                    .selectable_label(on, RichText::new(*name).size(12.0))
+                                    .clicked()
+                                    && !on
+                                {
+                                    style = idx;
+                                }
+                            }
+                        });
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("复制").clicked() {
+                            copy = true;
+                        }
+                        if exists && ui.button("删除划线").clicked() {
+                            del = true;
+                        }
+                    });
+                });
+            });
+        let key = self.cur_key.clone();
+        if copy {
+            if let Some(r) = &self.reader {
+                let txt = crate::reader::selection::selection_text(&r.view, (a, b));
+                ctx.copy_text(txt);
+            }
+            // 复制后收起浮窗（不新建划线、也不改已有划线），并浮出「已复制」提示。
+            self.note_edit = None;
+            self.note_pos = None;
+            self.canvas_key = None;
+            if let Some(r) = &mut self.reader {
+                r.sel = None;
+                r.anchor = None;
+                r.press = None;
+            }
+            let t = ctx.input(|i| i.time);
+            self.toast = Some(("已复制".to_string(), t));
+            return;
+        }
+        if del || (close && text.trim().is_empty()) {
+            // 删除时按「与当前区间相交」的那一条来删（合并过的划线区间可能更大）。
+            // 叉号关闭且没有任何笔记内容时同样走这里：直接取消划线，不留下空笔记。
+            let hit = self
+                .notes
+                .list(&key)
+                .iter()
+                .find(|h| h.chapter == ch && h.start < b && a < h.end)
+                .map(|h| (h.start, h.end));
+            if let Some((sa, sb)) = hit {
+                self.notes.remove(&key, ch, sa, sb);
+            }
+            self.note_edit = None;
+            self.note_pos = None;
+            self.canvas_key = None;
+            if let Some(r) = &mut self.reader {
+                r.sel = None;
+                r.anchor = None;
+                r.press = None;
+            }
+            return;
+        }
+        if close
+            || (ctx.input(|i| i.pointer.any_pressed())
+                && !resp.response.contains_pointer()
+                // 按在选区手柄 / 选中的文字上是为了微调区间，不该顺手关掉浮窗。
+                && !self.press_on_handle(ctx)
+                && !self.press_on_selection(ctx)
+                && !egui::Popup::is_any_open(ctx))
+        {
+            // 浮窗消失即自动保存（没有「保存」按钮）：先把本帧的编辑内容写回，再提交。
+            self.note_edit = Some(NoteEdit {
+                a,
+                b,
+                text,
+                color,
+                style,
+            });
+            self.commit_note();
+            if !close {
+                // 这一下按压只是用来关浮窗：本帧的点击 / 拖动一律吞掉，不翻页。
+                self.note_closed = true;
+            }
+            return;
+        }
+        self.note_edit = Some(NoteEdit {
+            a,
+            b,
+            text,
+            color,
+            style,
+        });
+    }
+
+    /// 提交当前划线笔记浮窗（浮窗关闭时自动调用），随后收起选区。
+    fn commit_note(&mut self) {
+        let Some(n) = self.note_edit.take() else {
+            self.note_pos = None;
+            return;
+        };
+        self.note_pos = None;
+        self.canvas_key = None;
+        let ch = match &self.reader {
+            Some(r) => r.chapter,
+            None => return,
+        };
+        if n.b > n.a {
+            let key = self.cur_key.clone();
+            self.notes.add(&key, ch, n.a, n.b, n.text.clone(), n.color, n.style);
+            // 记住本次选的颜色 / 样式，下次新建划线时默认沿用。
+            self.settings.hl_color = n.color;
+            self.settings.hl_style = n.style;
+            self.settings.save();
+        }
+        if let Some(r) = &mut self.reader {
+            r.sel = None;
+            r.anchor = None;
+            r.press = None;
+        }
+    }
+
+    /// 本次按下是否落在选区手柄的命中范围内（用于区分「微调选区」与「点空白处」）。
+    fn press_on_handle(&self, ctx: &egui::Context) -> bool {
+        let (Some(p), Some((hs, he))) = (
+            ctx.input(|i| i.pointer.press_origin()),
+            self.sel_handle_positions(),
+        ) else {
+            return false;
+        };
+        (p - hs).length().min((p - he).length()) <= HANDLE_HIT
+    }
+
+    /// 本次按下是否落在当前选区上：按在选中的文字上是要拖选块（延长 / 缩短选区），
+    /// 不能顺手把笔记浮窗关掉。
+    fn press_on_selection(&self, ctx: &egui::Context) -> bool {
+        let (Some(p), Some(base), Some(r)) = (
+            ctx.input(|i| i.pointer.press_origin()),
+            self.canvas_rect,
+            self.reader.as_ref(),
+        ) else {
+            return false;
+        };
+        let Some((a, b)) = r.sel else {
+            return false;
+        };
+        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let x = (p.x - base.left()) / z;
+        let y = (p.y - base.top()) / z + r.scroll;
+        r.layout
+            .rects_for_range(a, b)
+            .iter()
+            .any(|&(rx, ry, rw, rh)| {
+                x >= rx - 4.0 && x <= rx + rw + 4.0 && y >= ry - 8.0 && y <= ry + rh + 8.0
+            })
+    }
+
+    fn error_toast(&mut self, ctx: &egui::Context) {
+        let msg = match &self.error {
+            Some(m) => m.clone(),
+            None => return,
+        };
+        egui::Window::new("提示")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.label(msg);
+                if ui.button("知道了").clicked() {
+                    self.error = None;
+                }
+            });
+    }
+}
+
+#[cfg(windows)]
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteW(
+        hwnd: *mut std::ffi::c_void,
+        op: *const u16,
+        file: *const u16,
+        params: *const u16,
+        dir: *const u16,
+        show: i32,
+    ) -> *mut std::ffi::c_void;
+}
+
+fn urlencode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.as_bytes() {
+        match *b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(*b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+fn open_url(url: &str) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = std::ffi::OsStr::new(url)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let op: Vec<u16> = std::ffi::OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let r = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                op.as_ptr(),
+                wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1,
+            )
+        };
+        return r as usize > 32;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        false
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct SysTime {
+    year: u16,
+    month: u16,
+    dow: u16,
+    day: u16,
+    hour: u16,
+    minute: u16,
+    second: u16,
+    ms: u16,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetLocalTime(t: *mut SysTime);
+}
+
+fn clock_text() -> String {
+    #[cfg(windows)]
+    {
+        let mut t = SysTime {
+            year: 0,
+            month: 0,
+            dow: 0,
+            day: 0,
+            hour: 0,
+            minute: 0,
+            second: 0,
+            ms: 0,
+        };
+        unsafe {
+            GetLocalTime(&mut t);
+        }
+        format!("{:02}:{:02}", t.hour, t.minute)
+    }
+    #[cfg(not(windows))]
+    {
+        String::new()
+    }
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct PowerStatus {
+    ac_line_status: u8,
+    battery_flag: u8,
+    battery_life_percent: u8,
+    system_status_flag: u8,
+    battery_life_time: u32,
+    battery_full_life_time: u32,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetSystemPowerStatus(status: *mut PowerStatus) -> i32;
+}
+
+fn battery_text() -> Option<String> {
+    #[cfg(windows)]
+    {
+        let mut s = PowerStatus {
+            ac_line_status: 255,
+            battery_flag: 255,
+            battery_life_percent: 255,
+            system_status_flag: 0,
+            battery_life_time: u32::MAX,
+            battery_full_life_time: u32::MAX,
+        };
+        unsafe {
+            GetSystemPowerStatus(&mut s);
+        }
+        if s.battery_life_percent != 255 && s.battery_flag & 128 == 0 {
+            return Some(format!("{}%", s.battery_life_percent));
+        }
+        None
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+#[derive(Clone, Copy)]
+struct BarCols {
+    fg: Color32,
+    dim: Color32,
+    faint: Color32,
+    hover: Color32,
+    accent: Color32,
+}
+
+/// 正方圆角的取色块。egui 自带的取色按钮是 40×18 的长方块，塞在设置行里很难看，
+/// 这里自己画一个 26×26 的圆角色块，点开还是原来的取色面板。
+fn color_swatch(ui: &mut egui::Ui, rgb: &mut [u8; 3], salt: &str) -> bool {
+    let side = 26.0f32;
+    let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
+    let popup_id = ui.make_persistent_id(salt);
+    let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
+    let v = ui.visuals();
+    let stroke = if open {
+        v.widgets.open.fg_stroke
+    } else if resp.hovered() {
+        v.widgets.hovered.fg_stroke
+    } else {
+        v.widgets.inactive.fg_stroke
+    };
+    ui.painter()
+        .rect_filled(rect, 7.0, Color32::from_rgb(rgb[0], rgb[1], rgb[2]));
+    ui.painter()
+        .rect_stroke(rect, 7.0, stroke, egui::StrokeKind::Inside);
+    let mut srgba = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+    let mut changed = false;
+    egui::Popup::menu(&resp)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.spacing_mut().slider_width = 220.0;
+            if egui::color_picker::color_picker_color32(
+                ui,
+                &mut srgba,
+                egui::color_picker::Alpha::Opaque,
+            ) {
+                changed = true;
+            }
+        });
+    if changed {
+        rgb[0] = srgba.r();
+        rgb[1] = srgba.g();
+        rgb[2] = srgba.b();
+    }
+    resp.on_hover_text("点击选择颜色");
+    changed
+}
+
+/// 设置面板里的一行「标签 + 滑条 + 数值」，拖动/点击返回新值。
+fn bar_slider(
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    row: Rect,
+    label: &str,
+    value: f32,
+    min: f32,
+    max: f32,
+    text: &str,
+    c: BarCols,
+    id: egui::Id,
+    live: bool,
+) -> Option<f32> {
+    let ly = row.center().y;
+    p.text(
+        pos2(row.left(), ly),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(13.0),
+        c.fg,
+    );
+    p.text(
+        pos2(row.right(), ly),
+        egui::Align2::RIGHT_CENTER,
+        text,
+        egui::FontId::proportional(12.0),
+        c.dim,
+    );
+    let track = Rect::from_min_max(
+        pos2(row.left() + 46.0, ly - 1.5),
+        pos2(row.right() - 52.0, ly + 1.5),
+    );
+    let k = ((value - min) / (max - min)).clamp(0.0, 1.0);
+    p.rect_filled(track, 1.5, c.faint);
+    let hx = track.left() + track.width() * k;
+    p.rect_filled(Rect::from_min_max(track.min, pos2(hx, track.max.y)), 1.5, c.accent);
+    p.circle_filled(pos2(hx, ly), 5.0, c.fg);
+    let hit = Rect::from_min_max(
+        pos2(track.left() - 10.0, ly - 14.0),
+        pos2(track.right() + 10.0, ly + 14.0),
+    );
+    if !live {
+        return None;
+    }
+    let resp = ui.interact(hit, id, Sense::click_and_drag());
+    if resp.dragged() || resp.clicked() {
+        if let Some(pos) = resp.interact_pointer_pos() {
+            let f = ((pos.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+            return Some(min + (max - min) * f);
+        }
+    }
+    None
+}
+
+/// 只改透明度：k=0 全透明，k=1 保持原色。
+fn fade(c: Color32, k: f32) -> Color32 {
+    let k = k.clamp(0.0, 1.0);
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (c.a() as f32 * k) as u8)
+}
+
+/// 两色之间插值（含透明度），用于开关这类需要过渡的控件。
+fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
+    let k = k.clamp(0.0, 1.0);
+    let f = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * k) as u8;
+    Color32::from_rgba_unmultiplied(f(a.r(), b.r()), f(a.g(), b.g()), f(a.b(), b.b()), f(a.a(), b.a()))
+}
+
+fn bar_icon(p: &egui::Painter, kind: usize, c: Pos2, color: Color32) {
+    let st = egui::Stroke::new(1.5, color);
+    match kind {
+        0 => {
+            for i in 0..3 {
+                let y = c.y - 4.0 + i as f32 * 4.0;
+                let w = if i == 2 { 8.0 } else { 7.0 };
+                p.line_segment([pos2(c.x - 7.0, y), pos2(c.x - 7.0 + w * 2.0, y)], st);
+            }
+        }
+        1 => {
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(c.x - 4.0, c.y - 6.0),
+                    pos2(c.x + 4.0, c.y - 6.0),
+                    pos2(c.x + 4.0, c.y + 6.0),
+                    pos2(c.x, c.y + 2.0),
+                    pos2(c.x - 4.0, c.y + 6.0),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        2 => {
+            p.circle_stroke(pos2(c.x - 1.0, c.y - 1.0), 4.5, st);
+            p.line_segment([pos2(c.x + 2.5, c.y + 2.5), pos2(c.x + 6.5, c.y + 6.5)], st);
+        }
+        3 => {
+            p.line_segment([pos2(c.x, c.y - 6.0), pos2(c.x, c.y + 2.0)], st);
+            p.add(egui::Shape::convex_polygon(
+                vec![
+                    pos2(c.x - 4.5, c.y - 1.5),
+                    pos2(c.x + 4.5, c.y - 1.5),
+                    pos2(c.x, c.y - 7.0),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+            p.line_segment([pos2(c.x - 5.5, c.y + 6.0), pos2(c.x + 5.5, c.y + 6.0)], st);
+        }
+        5 => {
+            // 日间：太阳。
+            p.circle_stroke(c, 3.4, st);
+            for k in 0..8 {
+                let ang = std::f32::consts::FRAC_PI_4 * k as f32;
+                let (s, co) = ang.sin_cos();
+                p.line_segment(
+                    [
+                        pos2(c.x + co * 4.8, c.y + s * 4.8),
+                        pos2(c.x + co * 7.2, c.y + s * 7.2),
+                    ],
+                    st,
+                );
+            }
+        }
+        6 => {
+            // 夜间：月牙。
+            let mut prev: Option<Pos2> = None;
+            for i in 0..=18 {
+                let a = 0.7 + (std::f32::consts::TAU - 1.4) * (i as f32 / 18.0);
+                let pt = pos2(c.x + 6.0 * a.cos(), c.y + 6.0 * a.sin());
+                if let Some(q) = prev {
+                    p.line_segment([q, pt], st);
+                }
+                prev = Some(pt);
+            }
+        }
+        _ => {
+            p.circle_stroke(c, 3.2, st);
+            for k in 0..4 {
+                let ang = std::f32::consts::FRAC_PI_2 * k as f32 + std::f32::consts::FRAC_PI_4;
+                let (s, co) = ang.sin_cos();
+                p.line_segment(
+                    [
+                        pos2(c.x + co * 4.6, c.y + s * 4.6),
+                        pos2(c.x + co * 7.0, c.y + s * 7.0),
+                    ],
+                    st,
+                );
+            }
+        }
+    }
+}
+fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn page_label(cur: Option<usize>, total: Option<usize>) -> String {
+    match (cur, total) {
+        (Some(c), Some(t)) => format!("{c}/{t}"),
+        (c, t) => format!(
+            "{}/{}",
+            c.map(|v| v.to_string())
+                .unwrap_or_else(|| "…".to_string()),
+            t.map(|v| v.to_string()).unwrap_or_else(|| "…".to_string())
+        ),
+    }
+}
+
+struct TocRow {
+    depth: usize,
+    title: String,
+    ch: Option<usize>,
+    anchor: String,
+    key: String,
+    has_kids: bool,
+    open: bool,
+}
+
+fn collect_toc(
+    book: &crate::epub::Book,
+    nodes: &[TocNode],
+    depth: usize,
+    cur: usize,
+    collapsed: &std::collections::HashSet<String>,
+    out: &mut Vec<TocRow>,
+) {
+    let _ = cur;
+    for (i, n) in nodes.iter().enumerate() {
+        let idx = book.chapter_by_href(&n.href);
+        let anchor = n
+            .href
+            .split_once('#')
+            .map(|(_, a)| a.to_string())
+            .unwrap_or_default();
+        let title = if n.title.is_empty() {
+            "（无标题）".to_string()
+        } else {
+            n.title.clone()
+        };
+        let raw = if n.href.is_empty() {
+            format!("{}#{}#{}", depth, i, title)
+        } else {
+            n.href.clone()
+        };
+        let key = format!("{}::{}", book.id, raw);
+        let has_kids = !n.children.is_empty();
+        let open = has_kids && !collapsed.contains(&key);
+        out.push(TocRow {
+            depth,
+            title,
+            ch: idx,
+            anchor,
+            key,
+            has_kids,
+            open,
+        });
+        if has_kids && open {
+            collect_toc(book, &n.children, depth + 1, cur, collapsed, out);
+        }
+    }
+}

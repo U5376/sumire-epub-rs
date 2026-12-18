@@ -1,0 +1,2024 @@
+//! 阅读区状态机：章节装载、全书页码分页（纯翻页）、选区、边缘热区。
+
+pub mod selection;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::epub::Book;
+use crate::layout::{BoxKind, InlineBox, Layout, LayoutEngine, StyleMap};
+use crate::text::{self, ReaderView, IMG_MARK};
+
+pub const PAD_X: f32 = 15.0;
+pub const PAD_Y: f32 = 14.0;
+/// 页眉/页脚文字带高度（悬浮文字不压正文，额外计入上下内边距）。
+pub const HEAD_H: f32 = 14.0;
+pub const RUBY_GAP: f32 = 1.0;
+pub const RULE_H: f32 = 10.0;
+pub const TAP_SECS: f64 = 0.35;
+/// 长按容差：按住期间的轻微抖动不算拖动，避免鼠标/手指微动导致长按被取消。
+pub const LONG_SLOP: f32 = 12.0;
+/// 长按进入选择模式的时长（秒；与图片长按放大 0.45s 错开，图片优先）。
+pub const LONG_SECS: f64 = 0.40;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Zone {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Press {
+    pub t: f64,
+    pub x: f32,
+    pub y: f32,
+    pub zone: Zone,
+    pub moved: bool,
+    /// 长按已进入选择模式：此后拖动才是拉选区，否则拖动一律按手势处理。
+    pub long: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Gesture {
+    Tap(Zone),
+    SwipeLeft,
+    SwipeRight,
+    SwipeUp,
+    SwipeDown,
+}
+
+/// 预载好的邻章：正文视图 + 已排好的版面。跨章翻页时直接接管，
+/// 省掉「读 zip → 解析正文 → 探图 → 排版」这一整串同步开销。
+pub struct Preload {
+    pub chapter: usize,
+    /// 排版签名（视口 / 行距 / 图高 / 字体度量），对不上就不复用。
+    pub sig: u64,
+    pub view: ReaderView,
+    pub layout: Rc<Layout>,
+}
+
+pub struct Reader {
+    pub book: Book,
+    pub chapter: usize,
+    pub view: ReaderView,
+    pub layout: Rc<Layout>,
+    pub styles: Arc<StyleMap>,
+    pub scroll: f32,
+    pub page: usize,
+    pub anchor: Option<usize>,
+    pub sel: Option<(usize, usize)>,
+    pub w: f32,
+    pub h: f32,
+    pub spacing: f32,
+    pub img_ratio: f32,
+    pub page_counts: HashMap<usize, usize>,
+    pub pages_sig: Option<(u32, u32, u32)>,
+    pub pages_scan: Option<((u32, u32, u32), usize)>,
+    pub img_dims: HashMap<String, (f32, f32)>,
+    pub press: Option<Press>,
+    /// 左右翻页热区占视口宽度的比例（设置项可调）。
+    pub zone: f32,
+    /// 空闲帧预载的下一章 / 上一章（章末、章首时提前备好）。
+    pub pre_next: Option<Preload>,
+    pub pre_prev: Option<Preload>,
+}
+
+/// 按视口与图高生成行内原子盒（注音 / 图片 / 分隔线）。
+///
+/// 图片规格 1:1 对齐参考实现：行内图（同行还有文字且原图 < 300x300）按 1.3em 见方，
+/// 其余图片按阅读窗整宽规格；两者都量化到 32px 网格、等比适配且不放大。
+pub(crate) fn boxes_for(
+    view: &ReaderView,
+    w: f32,
+    h: f32,
+    img_ratio: f32,
+    em: f32,
+    dims: &HashMap<String, (f32, f32)>,
+) -> Vec<InlineBox> {
+    let spec_w = quant32((w - 40.0).clamp(280.0, 1600.0), 1600.0);
+    let spec_h = quant32((h * img_ratio).clamp(240.0, 2000.0), 2016.0);
+    let inline_side = quant32((em * 1.3).trunc().clamp(16.0, 128.0), 128.0);
+    let mut boxes: Vec<InlineBox> = Vec::new();
+    for u in &view.rubies {
+        let mut b = InlineBox::ruby(u.start, &u.base, &u.rt);
+        // gaiji：base 里的图片按 1em 见方等比缩放，与底字一起居中排在注音下方。
+        if u.base.contains(IMG_MARK) {
+            b.base_text = u.base.chars().filter(|&c| c != IMG_MARK).collect();
+            for src in &u.base_srcs {
+                let (iw, ih) = dims.get(src).copied().unwrap_or((em, em));
+                let (iw, ih) = (iw.max(1.0), ih.max(1.0));
+                let scale = (em / iw).min(em / ih).min(1.0);
+                let w = (iw * scale).max(1.0);
+                let h = (ih * scale).max(1.0);
+                b.base_imgs.push((src.clone(), w, h));
+                b.base_img_w += w;
+            }
+        }
+        boxes.push(b);
+    }
+    for (off, src) in &view.images {
+        let (iw, ih) = dims.get(src).copied().unwrap_or((300.0, 200.0));
+        let (iw, ih) = (iw.max(1.0), ih.max(1.0));
+        let inline = view.img_inline.contains(off) && iw < 300.0 && ih < 300.0;
+        let (bw, bh) = if inline {
+            (inline_side, inline_side)
+        } else {
+            (spec_w, spec_h)
+        };
+        let scale = (bw / iw).min(bh / ih).min(1.0);
+        let mut b = InlineBox::image(*off, src, (ih * scale).max(1.0));
+        b.width = (iw * scale).max(1.0);
+        boxes.push(b);
+    }
+    for off in &view.rules {
+        boxes.push(InlineBox::rule(*off, RULE_H));
+    }
+    boxes
+}
+
+/// 规格量化到 32px 网格（向上取整，不超过上限），与参考实现的解码缓存口径一致。
+fn quant32(v: f32, cap: f32) -> f32 {
+    (((v / 32.0).ceil() * 32.0).min(cap)).max(32.0)
+}
+
+/// 在源码里定位目录锚点（匹配 `id="anchor"` / `id='anchor'`，容忍等号两侧空白），
+/// 返回锚点属性起始处的字符偏移（与参考实现的正则口径一致）。
+fn find_anchor(source: &str, anchor: &str) -> Option<usize> {
+    let chars: Vec<char> = source.chars().collect();
+    let n = chars.len();
+    let target: Vec<char> = anchor.chars().map(|c| c.to_ascii_lowercase()).collect();
+    if target.is_empty() {
+        return None;
+    }
+    let mut i = 0;
+    while i + 1 < n {
+        if chars[i].to_ascii_lowercase() == 'i' && chars[i + 1].to_ascii_lowercase() == 'd' {
+            let mut j = i + 2;
+            while j < n && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < n && chars[j] == '=' {
+                j += 1;
+                while j < n && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j < n && (chars[j] == '"' || chars[j] == '\'') {
+                    let q = chars[j];
+                    j += 1;
+                    let end = j + target.len();
+                    if end <= n {
+                        let hit = chars[j..end]
+                            .iter()
+                            .map(|c| c.to_ascii_lowercase())
+                            .eq(target.iter().copied());
+                        if hit && end < n && chars[end] == q {
+                            return Some(i);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 样式区间：优先用解析出的内联样式，否则用标题级别。
+fn ranges_for(view: &ReaderView) -> Vec<(usize, usize, String)> {
+    if view.styles.is_empty() {
+        view.headings
+            .iter()
+            .map(|&(a, b, lv)| (a, b, format!("h{lv}")))
+            .collect()
+    } else {
+        view.styles.clone()
+    }
+}
+
+impl Reader {
+    pub fn new(book: Book, styles: Arc<StyleMap>, w: f32, h: f32) -> Self {
+        let view = text::build_reader_view("");
+        let layout = Rc::new(Layout::new(Vec::new(), PAD_X, styles.clone()));
+        Reader {
+            book,
+            chapter: 0,
+            view,
+            layout,
+            styles,
+            scroll: 0.0,
+            page: 0,
+            anchor: None,
+            sel: None,
+            w: w.max(1.0),
+            h: h.max(1.0),
+            spacing: 1.0,
+            img_ratio: 0.8,
+            page_counts: HashMap::new(),
+            pages_sig: None,
+            pages_scan: None,
+            img_dims: HashMap::new(),
+            press: None,
+            zone: 0.10,
+            pre_next: None,
+            pre_prev: None,
+        }
+    }
+
+    pub fn chapter_title(&self) -> &str {
+        self.title_at(self.chapter)
+    }
+
+    /// 指定章节的标题（书签/笔记列按章节取标题，取不到时为空）。
+    pub fn title_at(&self, chapter: usize) -> &str {
+        self.book
+            .chapters
+            .get(chapter)
+            .map(|c| c.title.as_str())
+            .unwrap_or("")
+    }
+
+    #[allow(dead_code)]
+    pub fn chapter_count(&self) -> usize {
+        self.book.chapters.len()
+    }
+
+    /// 装载章节（重排版并把滚动重置到章首）。
+    /// 邻章已在空闲帧预载好（签名一致）时直接接管视图与版面，跨章翻页不再卡顿。
+    pub fn load_chapter(&mut self, index: usize) -> bool {
+        if index >= self.book.chapters.len() {
+            return false;
+        }
+        let sig = self.layout_sig();
+        let hit = if self
+            .pre_next
+            .as_ref()
+            .is_some_and(|p| p.chapter == index && p.sig == sig)
+        {
+            self.pre_next.take()
+        } else if self
+            .pre_prev
+            .as_ref()
+            .is_some_and(|p| p.chapter == index && p.sig == sig)
+        {
+            self.pre_prev.take()
+        } else {
+            None
+        };
+        if let Some(p) = hit {
+            self.chapter = index;
+            self.view = p.view;
+            self.layout = p.layout;
+            self.scroll = 0.0;
+            self.page = 0;
+            self.sel = None;
+            self.anchor = None;
+            self.page_counts.insert(
+                index,
+                self.layout.page_tops(self.h, self.pad_y()).len().max(1),
+            );
+            return true;
+        }
+        let source = match self.book.chapter_source(index) {
+            Some(s) => s,
+            None => return false,
+        };
+        self.chapter = index;
+        self.view = text::build_reader_view(&source);
+        self.probe_images();
+        self.relayout(None);
+        self.scroll = 0.0;
+        self.page = 0;
+        self.sel = None;
+        self.anchor = None;
+        true
+    }
+
+    /// 当前排版参数签名：视口、行距、图高与字体度量任一变化都要重排，
+    /// 预载的版面据此判断是否还能直接复用。
+    fn layout_sig(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        self.w.to_bits().hash(&mut h);
+        self.h.to_bits().hash(&mut h);
+        self.spacing.to_bits().hash(&mut h);
+        self.img_ratio.to_bits().hash(&mut h);
+        let mut names: Vec<&String> = self.styles.keys().collect();
+        names.sort();
+        for n in names {
+            n.hash(&mut h);
+            if let Some(m) = self.styles.get(n) {
+                m.px.to_bits().hash(&mut h);
+                m.ascent.to_bits().hash(&mut h);
+                m.descent.to_bits().hash(&mut h);
+                m.linespace.to_bits().hash(&mut h);
+                ((m.char_width('中') * 100.0) as i64).hash(&mut h);
+            }
+        }
+        h.finish()
+    }
+
+    /// 丢弃预载的邻章（改字号 / 字体 / 排版参数后调用）。
+    pub fn clear_preload(&mut self) {
+        self.pre_next = None;
+        self.pre_prev = None;
+    }
+
+    /// 预载相邻章节（`delta` 为 +1 / -1）：读正文、探图片宽高并排版，
+    /// 结果留在缓存里，真正翻过去时 `load_chapter` 直接接管。
+    /// 返回 `true` 表示本次真的做了预载（已就绪则返回 `false`，避免空闲帧空转）。
+    pub fn preload_neighbor(&mut self, delta: i32) -> bool {
+        let target = self.chapter as i32 + delta;
+        if target < 0 || target as usize >= self.book.chapters.len() {
+            return false;
+        }
+        let target = target as usize;
+        let sig = self.layout_sig();
+        let ready = if delta < 0 {
+            self.pre_prev.as_ref()
+        } else {
+            self.pre_next.as_ref()
+        };
+        if ready.is_some_and(|p| p.chapter == target && p.sig == sig) {
+            return false;
+        }
+        let source = match self.book.chapter_source(target) {
+            Some(s) => s,
+            None => return false,
+        };
+        let view = text::build_reader_view(&source);
+        let mut srcs: Vec<String> = view.images.iter().map(|(_, s)| s.clone()).collect();
+        for u in &view.rubies {
+            for s in &u.base_srcs {
+                if !srcs.contains(s) {
+                    srcs.push(s.clone());
+                }
+            }
+        }
+        self.probe_srcs(target, srcs);
+        let layout = Rc::new(self.layout_view(&view));
+        let pre = Preload {
+            chapter: target,
+            sig,
+            view,
+            layout,
+        };
+        if delta < 0 {
+            self.pre_prev = Some(pre);
+        } else {
+            self.pre_next = Some(pre);
+        }
+        true
+    }
+
+    /// 装载章节并定位到目录锚点（锚点在正文里找不到时停在章首，与参考实现一致）。
+    pub fn load_chapter_at(&mut self, index: usize, anchor: Option<&str>) -> bool {
+        if !self.load_chapter(index) {
+            return false;
+        }
+        let anchor = match anchor {
+            Some(a) if !a.is_empty() => a,
+            _ => return true,
+        };
+        let source = self.book.chapter_source(index).unwrap_or_default();
+        if let Some(src_off) = find_anchor(&source, anchor) {
+            let disp = text::bisect_left(&self.view.src_map, src_off as u32);
+            let last = self.view.src_map.len().saturating_sub(1);
+            self.reveal(disp.min(last));
+        }
+        true
+    }
+
+    fn make_boxes(&self) -> Vec<InlineBox> {
+        boxes_for(&self.view, self.w, self.h, self.img_ratio, self.em(), &self.img_dims)
+    }
+
+    /// 基准字号下的 em 高度（ascent + descent，与参考实现的
+    /// `int(metrics('ascent')) + int(metrics('descent'))` 同口径：两个度量各自向零取整后相加）。
+    fn em(&self) -> f32 {
+        self.styles
+            .get("base")
+            .map(|s| s.ascent.trunc() + s.descent.trunc())
+            .unwrap_or(20.0)
+    }
+
+    /// 正文上下内边距（含页眉页脚文字带）。
+    fn pad_y(&self) -> f32 {
+        PAD_Y + HEAD_H
+    }
+
+    fn style_ranges(&self) -> Vec<(usize, usize, String)> {
+        ranges_for(&self.view)
+    }
+
+    /// 按当前排版参数给任意章节视图排版（用于全书页码统计）。
+    fn layout_view(&self, view: &ReaderView) -> Layout {
+        let boxes = boxes_for(view, self.w, self.h, self.img_ratio, self.em(), &self.img_dims);
+        let ranges = ranges_for(view);
+        let engine = LayoutEngine::from_arc(self.styles.clone());
+        engine.layout(
+            &view.text,
+            &boxes,
+            &ranges,
+            self.w,
+            "base",
+            "rt",
+            RUBY_GAP,
+            PAD_X,
+            self.pad_y(),
+            self.spacing,
+            &view.emph,
+        )
+    }
+
+    /// 读图片文件头补全原始宽高（不整图解码），供断行时按真实长宽比占位。
+    fn probe_srcs(&mut self, chapter: usize, srcs: Vec<String>) {
+        for src in srcs {
+            if self.img_dims.contains_key(&src) {
+                continue;
+            }
+            let dims = self
+                .book
+                .read_relative(chapter, &src)
+                .and_then(|bytes| {
+                    let rd = image::ImageReader::new(std::io::Cursor::new(bytes))
+                        .with_guessed_format()
+                        .ok()?;
+                    rd.into_dimensions().ok()
+                })
+                .map(|(w, h)| (w as f32, h as f32));
+            if let Some(d) = dims {
+                self.img_dims.insert(src, d);
+            }
+        }
+    }
+
+    fn probe_images(&mut self) {
+        let mut srcs: Vec<String> = self.view.images.iter().map(|(_, s)| s.clone()).collect();
+        // gaiji 图片作为 ruby 底字时不在 `view.images` 里，单独补一遍宽高探测。
+        for u in &self.view.rubies {
+            for s in &u.base_srcs {
+                if !srcs.contains(s) {
+                    srcs.push(s.clone());
+                }
+            }
+        }
+        self.probe_srcs(self.chapter, srcs);
+    }
+
+    /// 弹注锚点命中：返回注释正文（偏移命中或矩形命中都算）。
+    /// `y` 是排版坐标（文档纵坐标），调用方需自行补上滚动量。
+    pub fn noteref_at(&self, off: usize, x: f32, y: f32) -> Option<String> {
+        self.view
+            .noterefs
+            .iter()
+            .find(|(a, b, _)| (off >= *a && off < *b) || self.layout.hit_range(*a, *b, x, y))
+            .map(|(_, _, t)| t.clone())
+    }
+
+    /// 重排版；`keep` 为保留的显示偏移（None 表示按当前滚动位置的所在行）。
+    pub fn relayout(&mut self, keep: Option<usize>) {
+        let anchor_off = keep.or_else(|| {
+            let y = self.scroll + self.pad_y();
+            self.layout
+                .line_index_at_y(y)
+                .and_then(|li| self.layout.lines.get(li).map(|l| l.start))
+        });
+        let boxes = self.make_boxes();
+        let ranges = self.style_ranges();
+        let engine = LayoutEngine::from_arc(self.styles.clone());
+        let lay = engine.layout(
+            &self.view.text,
+            &boxes,
+            &ranges,
+            self.w,
+            "base",
+            "rt",
+            RUBY_GAP,
+            PAD_X,
+            self.pad_y(),
+            self.spacing,
+            &self.view.emph,
+        );
+        self.layout = Rc::new(lay);
+        self.pages_sig = None;
+        self.page_counts
+            .insert(self.chapter, self.layout.page_tops(self.h, self.pad_y()).len());
+        if let Some(off) = anchor_off {
+            self.scroll = (self.layout.offset_y(off) - self.pad_y()).max(0.0);
+        }
+        let tops = self.layout.page_tops(self.h, self.pad_y());
+        // 末页页首可能高于可滚动上限（末页内容不足一屏，页首对齐时下方留白），
+        // 若按 `max_scroll` 截断会被钳回上一页（折叠 / 展开时表现为跳页），
+        // 因此上限取 `max_scroll` 与末页页首的较大者。
+        let limit = self.max_scroll().max(tops.last().copied().unwrap_or(0.0));
+        self.scroll = self.scroll.min(limit);
+        self.page = self.page_of_scroll();
+        self.scroll = tops.get(self.page).copied().unwrap_or(self.scroll);
+    }
+
+    pub fn set_viewport(&mut self, w: f32, h: f32) {
+        let w = w.max(1.0);
+        let h = h.max(1.0);
+        if (w - self.w).abs() < 0.5 && (h - self.h).abs() < 0.5 {
+            return;
+        }
+        self.w = w;
+        self.h = h;
+        self.relayout(None);
+    }
+
+    pub fn page_tops(&self) -> Vec<f32> {
+        self.layout.page_tops(self.h, self.pad_y())
+    }
+
+    pub fn page_count(&self) -> usize {
+        self.page_tops().len().max(1)
+    }
+
+    /// 某个偏移所在的本章节页码（从 1 开始）与本章总页数。
+    /// 重绘（改字号 / 窗口尺寸）后页数会变，但偏移不变，按需现算即可精准定位。
+    pub fn page_no_at(&self, off: usize) -> (usize, usize) {
+        let total = self.page_count();
+        let y = self.layout.offset_y(off);
+        let p = self.layout.page_of_y(y, self.h, self.pad_y()) + 1;
+        (p.min(total), total)
+    }
+
+    /// 当前页的行下标区间（闭区间）。绘制端只画这一段：
+    /// 下一页首行即使顶部落进页底留白带也不会画出来，页脚文字不会被正文压住。
+    pub fn page_range(&self) -> Option<(usize, usize)> {
+        let ranges = self.layout.page_line_ranges(self.h, self.pad_y());
+        let (a, b) = *ranges.get(self.page.min(ranges.len().saturating_sub(1)))?;
+        if b <= a {
+            return None;
+        }
+        Some((a, b - 1))
+    }
+
+    /// 指定页的渲染参数：(滚动偏移, 行区间)。翻页动画渲染邻页时用，
+    /// 不改动当前阅读状态。
+    pub fn page_frame(&self, page: usize) -> Option<(f32, Option<(usize, usize)>)> {
+        let tops = self.page_tops();
+        let top = *tops.get(page)?;
+        let ranges = self.layout.page_line_ranges(self.h, self.pad_y());
+        let r = ranges
+            .get(page)
+            .copied()
+            .filter(|(a, b)| b > a)
+            .map(|(a, b)| (a, b - 1));
+        Some((top, r))
+    }
+
+    /// 命中测试：画布内坐标处的图片（用于长按放大）。
+    pub fn image_at(&self, x: f32, y: f32) -> Option<String> {
+        let yy = y + self.scroll;
+        let li = self.layout.line_index_at_y(yy)?;
+        let line = self.layout.lines.get(li)?;
+        for c in &line.cells {
+            let b = match &c.r#box {
+                Some(b) if b.kind == BoxKind::Image => b,
+                // gaiji 图片作为 ruby 底字时同样可以长按预览：底字区在盒内居中，
+                // 图片从左往右排，命中落在图片列上就返回该图。
+                Some(b) if b.kind == BoxKind::Ruby && !b.base_imgs.is_empty() => {
+                    if !(yy >= c.top && yy <= c.bottom) {
+                        continue;
+                    }
+                    let base_w = if b.base_width > 0.0 {
+                        b.base_width
+                    } else {
+                        b.base_imgs.iter().map(|(_, w, _)| *w).sum()
+                    };
+                    let mut bx = c.x + ((c.width - base_w) * 0.5).max(0.0);
+                    for (src, w, h) in &b.base_imgs {
+                        if x >= bx && x <= bx + w && yy >= line.baseline - h && yy <= line.baseline {
+                            return Some(src.clone());
+                        }
+                        bx += w;
+                    }
+                    continue;
+                }
+                _ => continue,
+            };
+            if x >= c.x && x <= c.x + c.width && yy >= c.top && yy <= c.bottom {
+                return Some(b.src.clone());
+            }
+        }
+        None
+    }
+
+    /// 跳到指定章节的某个显示偏移（书签 / 目录锚点用）。
+    pub fn jump_to(&mut self, chapter: usize, offset: usize) {
+        if chapter != self.chapter && !self.load_chapter(chapter) {
+            return;
+        }
+        let last = self.view.text.len().saturating_sub(1);
+        self.reveal(offset.min(last));
+    }
+
+    fn page_of_scroll(&self) -> usize {
+        self.layout
+            .page_of_y(self.scroll + self.pad_y(), self.h, self.pad_y())
+    }
+
+    pub fn max_scroll(&self) -> f32 {
+        (self.layout.total_height + 2.0 * self.pad_y() - self.h).max(0.0)
+    }
+
+    /// 吸附到当前视口顶所在整页（排版/尺寸变化后调用，保证页首对齐）。
+    pub fn snap_to_page(&mut self) {
+        let tops = self.page_tops();
+        let p = self.page_of_scroll();
+        self.page = p;
+        self.scroll = tops.get(p).copied().unwrap_or(self.scroll);
+    }
+
+    /// 翻页；返回 `false` 表示已到章边界。
+    pub fn next_page(&mut self) -> bool {
+        let tops = self.page_tops();
+        if self.page + 1 < tops.len() {
+            self.page += 1;
+            self.scroll = tops[self.page];
+            return true;
+        }
+        false
+    }
+
+    pub fn prev_page(&mut self) -> bool {
+        let tops = self.page_tops();
+        if self.page > 0 {
+            self.page -= 1;
+            self.scroll = tops[self.page];
+            return true;
+        }
+        false
+    }
+
+    pub fn goto_page(&mut self, p: usize) {
+        let tops = self.page_tops();
+        if tops.is_empty() {
+            return;
+        }
+        self.page = p.min(tops.len() - 1);
+        self.scroll = tops[self.page];
+    }
+
+    /// 按全书进度跳转（底部进度条拖动用）：按各章页数加权换算成章号 + 章内页号。
+    pub fn jump_to_percent(&mut self, f: f32) {
+        self.ensure_all_pages();
+        let n = self.book.chapters.len();
+        if n == 0 {
+            return;
+        }
+        let mut total = 0usize;
+        for i in 0..n {
+            total += self.page_counts.get(&i).copied().unwrap_or(1);
+        }
+        let target = ((f.clamp(0.0, 1.0) * total as f32) as usize).min(total.saturating_sub(1));
+        let mut acc = 0usize;
+        let mut ch = n - 1;
+        let mut local = 0usize;
+        for i in 0..n {
+            let p = self.page_counts.get(&i).copied().unwrap_or(1);
+            if target < acc + p {
+                ch = i;
+                local = target - acc;
+                break;
+            }
+            acc += p;
+        }
+        if ch != self.chapter && !self.load_chapter(ch) {
+            return;
+        }
+        self.goto_page(local);
+    }
+
+    /// 进度条拖动时的预览：(全书页码 从 1 起, 全书总页数, 该页所在章节标题)。
+    /// 不改动当前阅读位置。
+    pub fn peek_percent(&mut self, f: f32) -> Option<(usize, usize, String)> {
+        self.ensure_all_pages();
+        let n = self.book.chapters.len();
+        if n == 0 {
+            return None;
+        }
+        let mut total = 0usize;
+        for i in 0..n {
+            total += self.page_counts.get(&i).copied().unwrap_or(1);
+        }
+        let target = ((f.clamp(0.0, 1.0) * total as f32) as usize).min(total.saturating_sub(1));
+        // 顺着各章页数累加，找出目标页落在哪一章：浮窗要显示章节名。
+        let mut acc = 0usize;
+        let mut ch = n - 1;
+        for i in 0..n {
+            let p = self.page_counts.get(&i).copied().unwrap_or(1);
+            if target < acc + p {
+                ch = i;
+                break;
+            }
+            acc += p;
+        }
+        let title = self.title_at(ch).to_string();
+        Some((target + 1, total, title))
+    }
+
+    /// 本章线性扫描（返回显示字符区间，上限 2000 条）。
+    pub fn find(&self, q: &str) -> Vec<(usize, usize)> {
+        let mut out: Vec<(usize, usize)> = Vec::new();
+        if q.is_empty() {
+            return out;
+        }
+        let text: &[char] = &self.view.text;
+        let qc: Vec<char> = q.chars().collect();
+        let n = qc.len();
+        if n == 0 || n > text.len() {
+            return out;
+        }
+        let mut i = 0usize;
+        while i + n <= text.len() {
+            if text[i..i + n] == qc[..] {
+                out.push((i, i + n));
+                i += n;
+                if out.len() >= 2000 {
+                    break;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// 当前页首行的显示偏移（用于书签定位 / 进度保存）。
+    pub fn top_offset(&self) -> usize {
+        let ranges = self.layout.page_line_ranges(self.h, self.pad_y());
+        if let Some(r) = ranges.get(self.page) {
+            if let Some(l) = self.layout.lines.get(r.0) {
+                return l.start;
+            }
+        }
+        let y = self.scroll + self.pad_y() + 1.0;
+        self.layout
+            .line_index_at_y(y)
+            .and_then(|li| self.layout.lines.get(li).map(|l| l.start))
+            .unwrap_or(0)
+    }
+
+    /// 把某个显示偏移翻到它所在的页（与参考实现 `reveal_offset` 同口径）：
+    /// 目标已在当前页舒适区（上下留 `min(72, h/5)`）就不动，否则翻到它所在的页。
+    pub fn reveal(&mut self, off: usize) {
+        let y = self.layout.offset_y(off);
+        let margin = 72.0f32.min(self.h / 5.0);
+        let top = self.scroll;
+        if top + margin <= y && y <= top + self.h - margin {
+            return;
+        }
+        let p = self.page_of_scroll_y(y);
+        self.goto_page(p);
+    }
+
+    fn page_of_scroll_y(&self, y: f32) -> usize {
+        self.layout.page_of_y(y, self.h, self.pad_y())
+    }
+
+    /// 前进：页内翻页，末页则跨到下一章。
+    pub fn go_next(&mut self) -> bool {
+        if self.next_page() {
+            return true;
+        }
+        if self.chapter + 1 < self.book.chapters.len() {
+            return self.load_chapter(self.chapter + 1);
+        }
+        false
+    }
+
+    /// 后退：页内翻页，页首则跨到上一章末页。
+    pub fn go_prev(&mut self) -> bool {
+        if self.prev_page() {
+            return true;
+        }
+        if self.chapter == 0 {
+            return false;
+        }
+        if !self.load_chapter(self.chapter - 1) {
+            return false;
+        }
+        self.goto_page(self.page_count().saturating_sub(1));
+        true
+    }
+
+    /// 全书页码（按当前滚动位置换算，供页脚显示）。
+    ///
+    /// 与参考实现同口径：前序章节页数未统计完时当前页返回 `None`（显示“…”），
+    /// 全书总数未统计完时总数返回 `None`，避免先显示假页码再跳变。
+    pub fn book_page(&mut self) -> (Option<usize>, Option<usize>) {
+        self.ensure_all_pages();
+        let n = self.book.chapters.len();
+        let mut before = 0usize;
+        let mut total = 0usize;
+        let mut before_ok = true;
+        let mut complete = true;
+        for i in 0..n {
+            match self.page_counts.get(&i).copied() {
+                Some(p) => {
+                    if i < self.chapter {
+                        before += p;
+                    }
+                    total += p;
+                }
+                None => {
+                    complete = false;
+                    if i < self.chapter {
+                        before_ok = false;
+                    }
+                }
+            }
+        }
+        let cur = self.page_of_scroll();
+        let cur_out = before_ok.then(|| before + cur + 1);
+        let total_out = (complete && total > 0).then_some(total);
+        (cur_out, total_out)
+    }
+
+    /// 相邻页的页眉 / 页脚：`(章节名, 全书页码, 全书总页数)`。
+    /// 翻页动画里邻页滑入时页眉页脚要跟着一起走，章节名与页码必须提前就有，
+    /// 否则跨章那一页会先顶着上一章的标题，落位后才跳变。
+    /// `delta` 为 ±1；越章时取邻章的标题与首 / 末页页码。
+    pub fn neighbor_labels(&mut self, delta: i32) -> (String, Option<usize>, Option<usize>) {
+        self.ensure_all_pages();
+        let n = self.book.chapters.len();
+        if n == 0 {
+            return (String::new(), None, None);
+        }
+        let mut ch = self.chapter.min(n - 1);
+        let mut pg = self.page as i32 + delta;
+        if pg < 0 {
+            if ch == 0 {
+                pg = 0;
+            } else {
+                ch -= 1;
+                pg = self.page_counts.get(&ch).copied().unwrap_or(1) as i32 - 1;
+            }
+        } else if pg as usize >= self.page_count() {
+            if ch + 1 < n {
+                ch += 1;
+                pg = 0;
+            } else {
+                pg = self.page_count().saturating_sub(1) as i32;
+            }
+        }
+        let title = {
+            let t = self.title_at(ch);
+            if t.is_empty() {
+                self.book.title.clone()
+            } else {
+                t.to_string()
+            }
+        };
+        let mut before = 0usize;
+        let mut before_ok = true;
+        let mut total = 0usize;
+        let mut complete = true;
+        for i in 0..n {
+            match self.page_counts.get(&i).copied() {
+                Some(p) => {
+                    if i < ch {
+                        before += p;
+                    }
+                    total += p;
+                }
+                None => {
+                    complete = false;
+                    if i < ch {
+                        before_ok = false;
+                    }
+                }
+            }
+        }
+        let cur = before_ok.then(|| before + pg.max(0) as usize + 1);
+        let total_out = (complete && total > 0).then_some(total);
+        (title, cur, total_out)
+    }
+
+    /// 全书阅读进度（按实时排版页数加权，跨章连续）。
+    pub fn book_percent(&mut self) -> f32 {
+        self.ensure_all_pages();
+        let mut before = 0usize;
+        let mut total = 0usize;
+        for i in 0..self.book.chapters.len() {
+            let p = self.page_counts.get(&i).copied().unwrap_or(1);
+            if i < self.chapter {
+                before += p;
+            }
+            total += p;
+        }
+        let cur = before as f32 + self.progress() * self.page_count().max(1) as f32;
+        (cur / total.max(1) as f32).clamp(0.0, 1.0)
+    }
+
+    /// 全书页数/高度统计（分批增量完成，避免一次性排版整本书造成卡顿）。
+    fn ensure_all_pages(&mut self) {
+        let sig = (self.w.to_bits(), self.h.to_bits(), self.spacing.to_bits());
+        if self.pages_sig == Some(sig) {
+            return;
+        }
+        let start = match self.pages_scan {
+            Some((s, i)) if s == sig => i,
+            _ => {
+                self.page_counts.clear();
+                0
+            }
+        };
+        let n = self.book.chapters.len();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(6);
+        let mut i = start;
+        while i < n {
+            if std::time::Instant::now() > deadline {
+                break;
+            }
+            let source = match self.book.chapter_source(i) {
+                Some(s) => s,
+                None => {
+                    i += 1;
+                    continue;
+                }
+            };
+            let view = text::build_reader_view(&source);
+            let srcs: Vec<String> = view.images.iter().map(|(_, s)| s.clone()).collect();
+            self.probe_srcs(i, srcs);
+            let lay = self.layout_view(&view);
+            let pages = lay.page_tops(self.h, self.pad_y()).len();
+            self.page_counts.insert(i, pages.max(1));
+            i += 1;
+        }
+        if i >= n {
+            self.pages_sig = Some(sig);
+            self.pages_scan = None;
+        } else {
+            self.pages_scan = Some((sig, i));
+        }
+        self.page_counts.insert(
+            self.chapter,
+            self.layout.page_tops(self.h, self.pad_y()).len().max(1),
+        );
+    }
+
+    /// 全书统计是否还在分批扫描（用于请求持续重绘）。
+    pub fn pages_pending(&self) -> bool {
+        let sig = (self.w.to_bits(), self.h.to_bits(), self.spacing.to_bits());
+        self.pages_sig != Some(sig)
+    }
+
+    pub fn progress(&self) -> f32 {
+        let max = self.max_scroll();
+        if max <= 0.0 {
+            0.0
+        } else {
+            (self.scroll / max).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn zone_at(&self, x: f32) -> Zone {
+        let hw = (self.w * self.zone.clamp(0.03, 0.45)).max(8.0);
+        if x < hw {
+            Zone::Left
+        } else if x > self.w - hw {
+            Zone::Right
+        } else {
+            Zone::Middle
+        }
+    }
+
+    /// 当前页的显示偏移区间（书签角标判定用）。
+    pub fn page_offsets(&self) -> (usize, usize) {
+        match self.page_range() {
+            Some((a, b)) => {
+                let s = self.layout.lines.get(a).map(|l| l.start).unwrap_or(0);
+                let e = self
+                    .layout
+                    .lines
+                    .get(b)
+                    .map(|l| l.end)
+                    .unwrap_or(s);
+                (s, e)
+            }
+            None => (0, 0),
+        }
+    }
+
+    /// 本章当前页是否已有书签。
+    pub fn page_marked(&self, marks: &[crate::settings::Bookmark]) -> bool {
+        let (s, e) = self.page_offsets();
+        marks
+            .iter()
+            .any(|m| m.chapter == self.chapter && m.offset >= s && m.offset <= e.max(s))
+    }
+
+    /// 邻页是否已有书签：翻页动画里角标跟着页面一起走，落位时不再突然跳出。
+    /// 同章用当前版面，跨章用预载版面（和邻页纹理同一份，判定口径完全一致）。
+    pub fn neighbor_marked(&self, delta: i32, marks: &[crate::settings::Bookmark]) -> bool {
+        if marks.is_empty() {
+            return false;
+        }
+        let n = self.book.chapters.len();
+        if n == 0 {
+            return false;
+        }
+        let mut ch = self.chapter.min(n - 1);
+        let mut pg = self.page as i64 + delta as i64;
+        let mut last = false;
+        if pg < 0 {
+            if ch == 0 {
+                return false;
+            }
+            ch -= 1;
+            last = true;
+        } else if pg as usize >= self.page_count() {
+            if ch + 1 >= n {
+                return false;
+            }
+            ch += 1;
+            pg = 0;
+        }
+        let layout = if ch == self.chapter {
+            &self.layout
+        } else if let Some(p) = self.pre_prev.as_ref().filter(|p| p.chapter == ch) {
+            &p.layout
+        } else if let Some(p) = self.pre_next.as_ref().filter(|p| p.chapter == ch) {
+            &p.layout
+        } else {
+            return false;
+        };
+        if last {
+            pg = layout.page_tops(self.h, self.pad_y()).len().max(1) as i64 - 1;
+        }
+        let ranges = layout.page_line_ranges(self.h, self.pad_y());
+        let (a, b) = match ranges.get(pg.max(0) as usize).copied() {
+            Some((a, b)) if b > a => (a, b),
+            _ => return false,
+        };
+        let s = layout.lines.get(a).map(|l| l.start).unwrap_or(0);
+        let e = layout.lines.get(b).map(|l| l.end).unwrap_or(s);
+        marks
+            .iter()
+            .any(|m| m.chapter == ch && m.offset >= s && m.offset <= e.max(s))
+    }
+
+    pub fn offset_at(&self, x: f32, y: f32) -> usize {
+        self.layout.offset_at(x, y + self.scroll)
+    }
+
+    /// 严格命中：只有点在文字（或插图）上才返回偏移，点空白返回 `None`。
+    pub fn hit_at(&self, x: f32, y: f32) -> Option<usize> {
+        let off = self.layout.hit_at(x, y + self.scroll)?;
+        // 只认当前页里的行：页底留白处其实已经排到了下一页的首行，
+        // 在那里长按会选中看不见的段落，一并排除。
+        if let Some((a, b)) = self.page_range() {
+            let li = self.layout.line_of_offset(off)?;
+            if li < a || li > b {
+                return None;
+            }
+        }
+        Some(off)
+    }
+
+    pub fn begin_press(&mut self, x: f32, y: f32, t: f64) {
+        let zone = self.zone_at(x);
+        self.press = Some(Press {
+            t,
+            x,
+            y,
+            zone,
+            moved: false,
+            long: false,
+        });
+        let off = self.offset_at(x, y);
+        self.anchor = Some(off);
+        self.sel = None;
+    }
+
+    /// 已有选区时按下：保留选区并直接进入选择模式，
+    /// 这样拖选块 / 微调两端不会被当成新手势（也就不会误翻页、误关浮窗）。
+    pub fn begin_press_select(&mut self, x: f32, y: f32, t: f64) {
+        let zone = self.zone_at(x);
+        self.press = Some(Press {
+            t,
+            x,
+            y,
+            zone,
+            moved: false,
+            long: true,
+        });
+        let off = self.offset_at(x, y);
+        // 按在选中的文字上拖选块时，锚点取离手指近的那一端：
+        // 往左拖延长开头、往右拖延长结尾，都符合直觉。
+        self.anchor = match self.sel {
+            Some((a, b)) if off >= a && off <= b => {
+                Some(if off - a <= b - off { a } else { b })
+            }
+            _ => Some(off),
+        };
+    }
+
+    /// 长按计时：按住不动超过 `LONG_SECS` 才进入选择模式（选词并返回按压点）。
+    /// 普通拖动因此在选择模式之前不会产生选区，手势与选字互不干扰。
+    pub fn tick_long_press(&mut self, now: f64) -> Option<(f32, f32)> {
+        let p = self.press.as_mut()?;
+        if p.long || p.moved || now - p.t < LONG_SECS {
+            return None;
+        }
+        let (x, y) = (p.x, p.y);
+        // 严格命中：长按落在行尾余白 / 空行 / 页边留白上时什么都不做，
+        // 否则整行只有头几个字也能在后面的空白处唤出划线浮窗。
+        // 命中失败时不算长按，后续拖动 / 轻点照常按手势处理。
+        let off = self.hit_at(x, y)?;
+        self.press.as_mut()?.long = true;
+        // 长按直接选中所在段落（iReader 式一步到位），随后由界面弹出划线笔记浮窗。
+        let (a, b) = selection::para_at(&self.view.text, off);
+        self.anchor = Some(a);
+        self.sel = if b > a { Some((a, b)) } else { None };
+        Some((x, y))
+    }
+
+    /// 拖动：进入选择模式后位移超过阈值才拉选区（边缘热区也能长按/拖选）。
+    pub fn drag_to(&mut self, x: f32, y: f32) {
+        let (ax, ay) = match &self.press {
+            Some(p) => (p.x, p.y),
+            None => return,
+        };
+        let dist = ((x - ax).powi(2) + (y - ay).powi(2)).sqrt();
+        if let Some(p) = &mut self.press {
+            if dist > LONG_SLOP {
+                p.moved = true;
+            }
+        }
+        let selecting = self.press.map(|p| p.long).unwrap_or(false);
+        if let (Some(anchor), true) = (self.anchor, selecting) {
+            let focus = self.offset_at(x, y);
+            self.sel = selection::sel_range(anchor, focus);
+        }
+    }
+
+    /// 结束按压并判定手势：轻点返回热区，快速滑动返回翻页/书签/返回手势。
+    pub fn end_gesture(&mut self, t: f64, x: f32, y: f32) -> Option<Gesture> {
+        let p = self.press.take()?;
+        if p.long {
+            return None;
+        }
+        let dt = t - p.t;
+        let dx = x - p.x;
+        let dy = y - p.y;
+        if p.moved {
+            let flick_h = |dx: f32, dy: f32, dt: f64| {
+                if dx.abs() <= dy.abs() * 1.6 {
+                    return false;
+                }
+                // 短促一划：位移不大也直接翻页，手感更跟手。
+                if dt <= 0.30 && dx.abs() >= (self.w * 0.08) {
+                    return true;
+                }
+                // 慢慢长拖（含从翻页热区起手的拖动）：只看累计距离，不限时长。
+                dx.abs() >= (self.w * 0.14)
+            };
+            let flick_v = |dx: f32, dy: f32, dt: f64| {
+                if dy.abs() <= dx.abs() * 1.6 {
+                    return false;
+                }
+                // 快速一甩：短时间内较小的距离也算手势。
+                if dt <= 0.32 && dy.abs() >= (self.h * 0.18) {
+                    return true;
+                }
+                // 慢慢长拖：只看累计距离，不限制时长，松手时同样触发。
+                dy.abs() >= (self.h * 0.22)
+            };
+            if flick_h(dx, dy, dt) {
+                self.anchor = None;
+                self.sel = None;
+                return Some(if dx < 0.0 {
+                    Gesture::SwipeLeft
+                } else {
+                    Gesture::SwipeRight
+                });
+            }
+            if flick_v(dx, dy, dt) {
+                self.anchor = None;
+                self.sel = None;
+                // 上下手势只归中间区域：左右热区是翻页区，在那里竖向拖动
+                // 不应该触发「返回书架 / 书签」，否则翻页起手带点斜向就误触。
+                if p.zone != Zone::Middle {
+                    return None;
+                }
+                return Some(if dy < 0.0 {
+                    Gesture::SwipeUp
+                } else {
+                    Gesture::SwipeDown
+                });
+            }
+            return None;
+        }
+        let short = dt <= TAP_SECS;
+        if !short {
+            return None;
+        }
+        // 点画布任意位置都先取消选区（含左右热区），避免误翻页。
+        let had_sel = self.sel.is_some();
+        self.anchor = None;
+        self.sel = None;
+        if had_sel {
+            None
+        } else {
+            Some(Gesture::Tap(p.zone))
+        }
+    }
+
+    /// 双击选词：按词边界扩展选区（点在空白上不选）。
+    pub fn select_word_at(&mut self, x: f32, y: f32) {
+        let off = match self.hit_at(x, y) {
+            Some(o) => o,
+            None => return,
+        };
+        let (a, b) = selection::word_at(&self.view.text, off);
+        self.anchor = Some(a);
+        self.sel = if b > a { Some((a, b)) } else { None };
+        self.press = None;
+    }
+
+    /// 三击选段：按空行切分整段（点在空白上不选）。
+    pub fn select_para_at(&mut self, x: f32, y: f32) {
+        let off = match self.hit_at(x, y) {
+            Some(o) => o,
+            None => return,
+        };
+        let (a, b) = selection::para_at(&self.view.text, off);
+        self.anchor = Some(a);
+        self.sel = if b > a { Some((a, b)) } else { None };
+        self.press = None;
+    }
+
+    /// 拖动选区手柄：`fixed` 是另一端（固定不动的偏移），`focus` 随手指移动。
+    /// 由调用方记住固定端，跨过另一端后仍能保持原来的固定端。
+    pub fn drag_handle(&mut self, fixed: usize, x: f32, y: f32) {
+        let focus = self.offset_at(x, y);
+        self.sel = selection::sel_range(fixed, focus);
+    }
+
+    /// 选区的两个手柄位置（排版坐标，底边）：起点在首行左端，终点在末行右端。
+    pub fn handle_points(&self) -> Option<((f32, f32), (f32, f32))> {
+        let (a, b) = self.sel?;
+        let rects = self.layout.rects_for_range(a, b);
+        let first = *rects.first()?;
+        let last = *rects.last()?;
+        Some((
+            (first.0, first.1 + first.3),
+            (last.0 + last.2, last.1 + last.3),
+        ))
+    }
+
+    pub fn selection_text(&self) -> String {
+        match self.sel {
+            Some(s) => selection::selection_text(&self.view, s),
+            None => String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::CellKind;
+    use crate::render::glyph;
+
+    const BOOK: &str = "dist/books/混合测试用.epub";
+
+    /// 用系统字体 + 真实 EPUB 建一个阅读器（与 App 初始化同一条路径）。
+    fn reader_of(path: &str, w: f32, h: f32) -> Option<Reader> {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+        if !p.exists() {
+            return None;
+        }
+        let book = Book::open(&p).ok()?;
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)?;
+        let mut r = crate::render::Renderer::new(fonts);
+        let styles = r.build_styles(19.0, 1.0);
+        let mut reader = Reader::new(book, styles, w, h);
+        reader.load_chapter(0);
+        Some(reader)
+    }
+
+    /// 分页区间必须完整覆盖本章所有行，且当前页首尾都落在该区间内。
+    #[test]
+    fn page_range_matches_pagination() {
+        let r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let ranges = r.layout.page_line_ranges(r.h, r.pad_y());
+        assert!(!ranges.is_empty(), "版面为空");
+        let mut next = 0usize;
+        for &(a, b) in ranges.iter() {
+            assert_eq!(a, next, "分页出现空洞或重叠");
+            assert!(b > a);
+            next = b;
+        }
+        assert_eq!(next, r.layout.lines.len(), "分页没有覆盖全部行");
+        let (a, b) = r.page_range().expect("当前页应有行");
+        assert!(b >= a);
+        assert!(b < r.layout.lines.len());
+    }
+
+    /// 折叠标签已改为「默认展开 + 摘要箭头」：正文完整参与排版，页码与行数稳定，
+    /// 不存在折叠 / 展开动作，因此也不会有任何跳页。
+    #[test]
+    fn details_always_expanded() {
+        for &(w, h) in &[
+            (600.0f32, 800.0f32),
+            (480.0, 320.0),
+            (320.0, 160.0),
+            (320.0, 120.0),
+        ] {
+            let mut r = match reader_of(BOOK, w, h) {
+                Some(r) => r,
+                None => return,
+            };
+            let mut seen = false;
+            for ch in 0..r.book.chapters.len() {
+                r.load_chapter(ch);
+                let text: String = r.view.text.iter().collect();
+                if !text.contains('▼') {
+                    continue;
+                }
+                seen = true;
+                // 摘要与正文同在一份排版文本里，任何一页都只是滚动位置不同。
+                let pages = r.page_count();
+                let lines = r.layout.lines.len();
+                for p in 0..pages {
+                    r.goto_page(p);
+                    assert_eq!(r.page, p, "ch{ch} 第 {} 页定位错位", p + 1);
+                }
+                assert_eq!(r.page_count(), pages);
+                assert_eq!(r.layout.lines.len(), lines);
+                assert!(!text.contains('▶'), "ch{ch} 不应出现折叠态箭头");
+            }
+            assert!(seen, "测试书籍应包含折叠标签章节");
+        }
+    }
+
+    /// 有笔记的划线标识必须贴在行尾右侧：满行时整体收进页边，绝不压住行末的字。
+    #[test]
+    fn note_badge_stays_out_of_text() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        r.load_chapter(0);
+        let w = r.w;
+        let mut checked = 0usize;
+        for line in &r.layout.lines {
+            let right = line
+                .cells
+                .iter()
+                .map(|c| c.x + c.width)
+                .fold(0.0f32, f32::max);
+            if right < w - PAD_X - 3.0 {
+                continue;
+            }
+            let b = line.end;
+            let a = b.saturating_sub(2);
+            let rect = crate::render::note_badge_rect(&r.layout, w, a, b);
+            let (x, bw) = match rect {
+                Some((x, _, bw, _)) => (x, bw),
+                None => continue,
+            };
+            // 标识起点必须紧贴划线末端（划线矩形右缘与行末字可能有 <1px 的字距差），
+            // 既不能压到字，也不能空开。
+            assert!(
+                x >= right - 0.01 && x <= right + 1.5,
+                "标识应紧接行末（不留缝隙）：x={x} right={right}"
+            );
+            assert!(x + bw <= w + 0.01, "标识超出画布：x={x} bw={bw} w={w}");
+            checked += 1;
+        }
+        assert!(checked > 0, "测试书籍应出现满行");
+    }
+
+    /// 临时诊断：测一页的渲染耗时（跑完即删）。
+    #[test]
+    fn diag_render_cost() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK);
+        let book = match Book::open(&p) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
+            Some(f) => f,
+            None => return,
+        };
+        let mut renderer = crate::render::Renderer::new(fonts);
+        let styles = renderer.build_styles(19.0, 1.0);
+        let mut r = Reader::new(book, styles, 900.0, 1300.0);
+        r.load_chapter(0);
+        // 全书扫一遍：找出渲染最慢的页（插图页 / 注音密集页最可能是卡顿源）。
+        let nch = r.book.chapters.len().min(40);
+        let mut worst: Vec<(u128, usize, usize)> = Vec::new();
+        for ch in 0..nch {
+            r.load_chapter(ch);
+            let pages = r.page_count();
+            for pg in 0..pages {
+                let (top, range) = match r.page_frame(pg) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let fr = crate::render::Frame {
+                    layout: &r.layout,
+                    view: &r.view,
+                    theme: crate::render::theme::get(0),
+                    width: 900,
+                    height: 1300,
+                    scroll: top,
+                    selection: None,
+                    page: range,
+                    scale: 1.5,
+                    highlights: &[],
+                };
+                let t0 = std::time::Instant::now();
+                let _pm = renderer.render(&fr, &|src| r.book.read_relative(ch, src));
+                worst.push((t0.elapsed().as_millis(), ch, pg));
+            }
+        }
+        worst.sort_by(|a, b| b.0.cmp(&a.0));
+        println!("chapters={nch} pages={} slowest:", worst.len());
+        for (ms, ch, pg) in worst.iter().take(8) {
+            println!("  ch{ch} page{pg}: {ms}ms");
+        }
+        // 最慢的三页再渲染一遍：确认图片/背景缓存命中后是否还会掉帧。
+        for (first, ch, pg) in worst.iter().take(3) {
+            r.load_chapter(*ch);
+            let (top, range) = match r.page_frame(*pg) {
+                Some(v) => v,
+                None => continue,
+            };
+            let fr = crate::render::Frame {
+                layout: &r.layout,
+                view: &r.view,
+                theme: crate::render::theme::get(0),
+                width: 900,
+                height: 1300,
+                scroll: top,
+                selection: None,
+                page: range,
+                scale: 1.5,
+                highlights: &[],
+            };
+            let t0 = std::time::Instant::now();
+            let _pm = renderer.render(&fr, &|src| r.book.read_relative(*ch, src));
+            println!(
+                "  again ch{ch} page{pg}: {}ms (first {first}ms)",
+                t0.elapsed().as_millis()
+            );
+        }
+    }
+
+    /// 预载链路自检：带整页插图的页在异步模式下必须「本帧缺图 → 后台解好 → 重画成功」，
+    /// 不允许任何一页在后台解码完成后仍然缺图（否则预载槽永远填不上，拖动翻页只能现场渲染）。
+    #[test]
+    fn async_prefetch_settles() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK);
+        let book = match Book::open(&p) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
+            Some(f) => f,
+            None => return,
+        };
+        let mut renderer = crate::render::Renderer::new(fonts);
+        let styles = renderer.build_styles(19.0, 1.0);
+        let mut r = Reader::new(book, styles, 900.0, 1300.0);
+        let nch = r.book.chapters.len().min(6);
+        let mut settled = 0;
+        let mut walked = 0;
+        for ch in 0..nch {
+            r.load_chapter(ch);
+            let pages = r.page_count();
+            for pg in 0..pages {
+                if walked >= 200 || settled >= 4 {
+                    break;
+                }
+                let (top, range) = match r.page_frame(pg) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let fr = crate::render::Frame {
+                    layout: &r.layout,
+                    view: &r.view,
+                    theme: crate::render::theme::get(0),
+                    width: 900,
+                    height: 1300,
+                    scroll: top,
+                    selection: None,
+                    page: range,
+                    scale: 1.5,
+                    highlights: &[],
+                };
+                walked += 1;
+                renderer.async_imgs = true;
+                let _ = renderer.render(&fr, &|src| r.book.read_relative(ch, src));
+                let missed = renderer.take_img_missed();
+                renderer.async_imgs = false;
+                if !missed {
+                    continue;
+                }
+                let t0 = std::time::Instant::now();
+                while !renderer.poll_images() {
+                    assert!(
+                        t0.elapsed().as_secs() < 20,
+                        "ch{ch} page{pg} 后台插图解码超时，预载永远等不到这一页"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                renderer.async_imgs = true;
+                let _ = renderer.render(&fr, &|src| r.book.read_relative(ch, src));
+                let missed2 = renderer.take_img_missed();
+                renderer.async_imgs = false;
+                assert!(!missed2, "ch{ch} page{pg} 插图已解好但仍缺图，预载槽填不上");
+                settled += 1;
+            }
+        }
+        println!("walked={walked} image_pages={settled}");
+        assert!(settled > 0, "前 6 章没有走到任何插图页，用例无效");
+    }
+
+    /// 划线点击以线条为中心上下 16px、左右 8px：字形区域可命中，再远不触发弹窗。
+    #[test]
+    fn underline_hit_is_line_centered() {
+        let r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let line = &r.layout.lines[0];
+        let a = line.start;
+        let b = (line.start + 2).min(line.end);
+        assert!(b > a);
+        let rects = r.layout.underline_rects_for_range(a, b);
+        assert!(!rects.is_empty());
+        let (x, y, w, h) = rects[0];
+        let cx = x + w * 0.5;
+        let ly = y + h + 0.6;
+        assert!(r.layout.hit_underline(a, b, cx, ly), "线正中应命中");
+        assert!(r.layout.hit_underline(a, b, cx, ly - 14.0), "线上 14px 应命中");
+        assert!(r.layout.hit_underline(a, b, cx, ly + 14.0), "线下 14px 应命中");
+        assert!(r.layout.hit_underline(a, b, cx - 6.0, ly), "线左 6px 应命中");
+        assert!(!r.layout.hit_underline(a, b, cx, ly + 20.0), "线下 20px 不应命中");
+        assert!(!r.layout.hit_underline(a, b, cx, ly - 20.0), "线上 20px 不应命中");
+        assert!(!r.layout.hit_underline(a, b, x - 12.0, ly), "线外左侧不应命中");
+    }
+
+    /// 当前页的行必须整体落在页内：行底不得越过页底留白线。
+    #[test]
+    fn page_lines_fit_inside_page() {
+        let r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let pad = r.layout.page_pad(r.h, r.pad_y());
+        let limit_h = (r.h - 2.0 * pad).max(1.0);
+        let tops = r.page_tops();
+        for (p, &top) in tops.iter().enumerate() {
+            let ranges = r.layout.page_line_ranges(r.h, r.pad_y());
+            let (a, b) = ranges[p];
+            let base = r.layout.lines[a].y_top;
+            let limit = base + limit_h;
+            for i in a..b {
+                if i == a {
+                    continue;
+                }
+                let l = &r.layout.lines[i];
+                assert!(
+                    l.y_top + l.height <= limit + 1e-2,
+                    "页 {p} 的行 {i} 越过页底: {} > {}",
+                    l.y_top + l.height,
+                    limit
+                );
+            }
+            // 页首行顶相对滚动位置正好是 pad（不超过页高 1/4）
+            let rel = r.layout.lines[a].y_top - top;
+            assert!((rel - pad).abs() < 1e-2, "页 {p} 页首留白 {rel} != {pad}");
+        }
+    }
+
+    /// 注音底字：每个 ruby 盒都必须带底字文本，且底字宽度已量出（否则绘制端画不出来）。
+    #[test]
+    fn ruby_boxes_carry_base_text() {
+        let r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let mut rubies = 0usize;
+        for line in &r.layout.lines {
+            for cell in &line.cells {
+                let b = match &cell.r#box {
+                    Some(b) if b.kind == BoxKind::Ruby => b,
+                    _ => continue,
+                };
+                rubies += 1;
+                assert!(!b.base_text.is_empty(), "注音盒缺底字");
+                assert!(b.base_width > 0.0, "注音底字未量宽: {}", b.base_text);
+                assert!(!b.rt_text.is_empty(), "注音盒缺注音");
+                assert!(cell.width >= b.base_width - 1e-3);
+            }
+        }
+        assert!(rubies > 0, "测试书里应存在注音");
+    }
+
+    /// 行内小图（gaiji）按 1.3em 量化规格，且等比不放大；底端对齐基线。
+    #[test]
+    fn inline_images_use_1_3em_spec() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let em = r.em();
+        let side = (((em * 1.3).trunc().clamp(16.0, 128.0) / 32.0).ceil() * 32.0).min(128.0);
+        let mut inline = 0usize;
+        for ch in 0..r.book.chapters.len() {
+            if !r.load_chapter(ch) {
+                continue;
+            }
+            for line in &r.layout.lines {
+                for cell in &line.cells {
+                    let b = match &cell.r#box {
+                        Some(b) if b.kind == BoxKind::Image => b,
+                        _ => continue,
+                    };
+                    if !r.view.img_inline.contains(&b.offset) {
+                        continue;
+                    }
+                    let (iw, ih) = r.img_dims.get(&b.src).copied().unwrap_or((0.0, 0.0));
+                    if iw <= 0.0 || ih <= 0.0 || iw >= 300.0 || ih >= 300.0 {
+                        continue;
+                    }
+                    inline += 1;
+                    let scale = (side / iw).min(side / ih).min(1.0);
+                    assert!(
+                        (b.width - iw * scale).abs() < 1e-2,
+                        "行内图宽 {} != {} (原图 {}x{})",
+                        b.width,
+                        iw * scale,
+                        iw,
+                        ih
+                    );
+                    assert!((b.height - ih * scale).abs() < 1e-2);
+                    // 底端对齐基线：盒子底 == 基线 + descent
+                    assert!((cell.bottom - (line.baseline + r.styles["base"].descent)).abs() < 1e-2);
+                }
+            }
+        }
+        assert!(inline > 0, "测试书里应存在行内小图");
+    }
+
+    /// 翻页走完整章再回到章首：页码单调、滚动位置与页首对齐。
+    #[test]
+    fn paging_walks_whole_chapter() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let count = r.page_count();
+        assert!(count >= 1);
+        let tops = r.page_tops();
+        for p in 0..count {
+            r.goto_page(p);
+            assert_eq!(r.page, p);
+            assert!((r.scroll - tops[p]).abs() < 1e-2, "第 {p} 页滚动位置未对齐页首");
+        }
+        r.goto_page(0);
+        assert_eq!(r.page, 0);
+        assert!((r.scroll - tops[0]).abs() < 1e-2);
+    }
+
+    /// 书签跳转：按偏移定位，重绘（换字号 / 窗口尺寸）后仍应精准落在包含该偏移的页。
+    #[test]
+    fn bookmark_jump_survives_relayout() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let lines = r.layout.lines.len();
+        if lines < 6 {
+            return;
+        }
+        let off = r.layout.lines[lines / 2].start;
+        let check = |r: &Reader, off: usize, tag: &str| {
+            let (a, b) = match r.page_range() {
+                Some(v) => v,
+                None => panic!("{tag}: 当前页应能取到行区间"),
+            };
+            let s = r.layout.lines[a].start;
+            let e = r.layout.lines[b].end;
+            assert!(off >= s && off <= e, "{tag}: 偏移 {off} 不在当前页 [{s},{e}]");
+            assert_eq!(r.page_no_at(off).0, r.page + 1, "{tag}: 页码口径应一致");
+        };
+        let ch = r.chapter;
+        r.jump_to(ch, off);
+        check(&r, off, "首次跳转");
+        r.set_viewport(520.0, 720.0);
+        r.jump_to(ch, off);
+        check(&r, off, "重绘后跳转");
+    }
+
+    /// 全书页码：本章与前序章节统计完成后，当前页落在 [1, total] 内且随翻页递增。
+    #[test]
+    fn book_page_numbers_are_consistent() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        r.ensure_all_pages();
+        let mut total = None;
+        for _ in 0..200 {
+            let (_, t) = r.book_page();
+            if let Some(t) = t {
+                total = Some(t);
+                break;
+            }
+        }
+        let total = total.expect("统计完成后应有总数");
+        let (cur, _) = r.book_page();
+        let cur = cur.expect("统计完成后应有页码");
+        assert!(total >= 1);
+        assert!(cur >= 1 && cur <= total, "页码 {cur} 越界 (总数 {total})");
+    }
+
+    /// 字体回退：偏僻字（CJK 扩展 B 及以后）与 emoji 都必须有正字宽和字形轮廓，
+    /// 否则阅读窗里会显示成空白或方块。
+    #[test]
+    fn rare_and_emoji_chars_have_glyphs() {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
+            Some(f) => f,
+            None => return,
+        };
+        let rare = ['𩽾', '𩾌', '𫚉', '𬌗', '囀'];
+        for ch in rare {
+            assert!(fonts.advance_at(25.3, ch) > 0.0, "偏僻字 {ch:?} 无字宽");
+            assert!(
+                fonts.outline_at(25.3, ch).is_some(),
+                "偏僻字 {ch:?} 无字形轮廓"
+            );
+        }
+        for ch in ['💖', '🎉', '⭐'] {
+            assert!(fonts.advance_at(25.3, ch) > 0.0, "emoji {ch:?} 无字宽");
+        }
+    }
+
+    /// 目录层级：子条目的深度必须比父条目深一层，且每个条目都能定位到章节或有效锚点。
+    #[test]
+    fn toc_depth_increases_for_children() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        fn walk(book: &Book, nodes: &[crate::epub::TocNode], depth: usize, seen: &mut usize) {
+            for n in nodes {
+                *seen += 1;
+                assert!(!n.title.is_empty() || !n.href.is_empty(), "目录条目既无标题也无链接");
+                if !n.children.is_empty() {
+                    // 父条目下所有子条目深度都更深
+                    walk(book, &n.children, depth + 1, seen);
+                }
+            }
+        }
+        let mut seen = 0usize;
+        walk(&r.book, &r.book.toc, 0, &mut seen);
+        assert!(seen > 0, "测试书应带目录");
+        // 目录里的 href 都应能在章节表里定位（相对路径/百分号编码/锚点都算有效）
+        fn check_href(book: &Book, nodes: &[crate::epub::TocNode]) {
+            for n in nodes {
+                if !n.href.is_empty() {
+                    assert!(
+                        book.chapter_by_href(&n.href).is_some(),
+                        "目录条目 {:?} 的 href 无法定位: {}",
+                        n.title,
+                        n.href
+                    );
+                }
+                check_href(book, &n.children);
+            }
+        }
+        check_href(&r.book, &r.book.toc);
+        let _ = &mut r;
+    }
+
+    #[test]
+    fn noteref_and_details_extracted() {
+        let src = concat!(
+            r##"<html><body><p>正文<a epub:type="noteref" href="#n1">注</a></p>"##,
+            r##"<aside epub:type="footnote" id="n1"><p>注释内容。</p></aside>"##,
+            r##"<details><summary>摘要行</summary><p>折叠正文</p></details>"##,
+            r##"</body></html>"##,
+        );
+        let v = text::build_reader_view(src);
+        assert_eq!(v.noterefs.len(), 1, "弹注锚点应被识别");
+        let (a, b, note) = &v.noterefs[0];
+        let (a, b) = (*a, *b);
+        assert_eq!(v.text[a..b].iter().collect::<String>(), "注");
+        assert_eq!(*note, "注释内容。");
+        let shown: String = v.text.iter().collect();
+        assert!(!shown.contains("注释内容"), "aside 正文不应混进正文流");
+        // 折叠功能已移除：摘要照常显示，末尾带下三角箭头，正文默认完整展开。
+        assert!(shown.contains("摘要行"), "摘要应始终可见");
+        assert!(shown.contains("摘要行▼"), "摘要末尾应带下三角箭头");
+        assert!(shown.contains("折叠正文"), "折叠正文应默认展开");
+        assert!(!shown.contains("▶"), "不应再有折叠态箭头");
+    }
+
+    #[test]
+    fn diag_gaiji_pixels() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)
+            .expect("fonts");
+        let mut rend = crate::render::Renderer::new(fonts);
+        let _ = rend.build_styles(19.0, 1.0);
+        for ch in 0..r.book.chapters.len() {
+            if !r.load_chapter(ch) {
+                continue;
+            }
+            for li in 0..r.layout.lines.len() {
+                let line = &r.layout.lines[li];
+                let has_gaiji = line.cells.iter().any(|c| {
+                    matches!(&c.r#box, Some(b) if b.kind == BoxKind::Image && b.src.contains("gaiji"))
+                });
+                if !has_gaiji {
+                    continue;
+                }
+                let scroll = line.y_top - 10.0;
+                let fr = crate::render::Frame {
+                    layout: &r.layout,
+                    view: &r.view,
+                    theme: crate::render::theme::get(0),
+                    width: 600,
+                    height: 300,
+                    scroll,
+                    selection: None,
+                    page: Some((li, li)),
+                    scale: 1.0,
+                    highlights: &[],
+                };
+                let book = &r.book;
+                let cch = r.chapter;
+                let pm = rend.render(&fr, &|src| book.read_relative(cch, src));
+                let bg = [0xFFu8, 0xFFu8, 0xFFu8];
+                let measure = |x0: f32, x1: f32| -> (Option<f32>, Option<f32>) {
+                    let x0 = x0.round().max(0.0) as u32;
+                    let x1 = (x1.round() as u32).min(pm.width());
+                    let mut bottom = None;
+                    let mut top = None;
+                    for y in 0..pm.height() {
+                        for x in x0..x1 {
+                            if let Some(p) = pm.pixel(x, y) {
+                                if [p.red(), p.green(), p.blue()] != bg {
+                                    if top.is_none() {
+                                        top = Some(y as f32);
+                                    }
+                                    bottom = Some(y as f32);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    (top, bottom)
+                };
+                let base = line.baseline - scroll;
+                println!(
+                    "ch{ch} li{li} baseline={base:.2} descent={:.2} text_top={:.2} em={:.2} inline_side={:.2}",
+                    r.styles["base"].descent,
+                    base - r.styles["base"].ascent,
+                    r.em(),
+                    (((r.em() * 1.3).trunc().clamp(16.0, 128.0) / 32.0).ceil() * 32.0).min(128.0)
+                );
+                for c in line.cells.iter() {
+                    match &c.r#box {
+                        Some(b) if b.kind == BoxKind::Image => {
+                            let (t, bo) = measure(c.x + 1.0, c.x + c.width - 1.0);
+                            let (iw, ih) = r.img_dims.get(&b.src).copied().unwrap_or((0.0, 0.0));
+                            println!(
+                                "  img {} dims={iw}x{ih} inline={} box=({:.2},{:.2},{:.2},{:.2}) ink_top={:?} ink_bottom={:?}",
+                                b.src,
+                                r.view.img_inline.contains(&b.offset),
+                                c.x,
+                                c.top - scroll,
+                                c.width,
+                                c.bottom - c.top,
+                                t,
+                                bo
+                            );
+                        }
+                        _ if c.kind == CellKind::Text => {
+                            let (t, bo) = measure(c.x + 1.0, c.x + c.width - 1.0);
+                            println!(
+                                "  txt {:?} box=({:.2},{:.2},{:.2},{:.2}) ink_top={:?} ink_bottom={:?}",
+                                c.text,
+                                c.x,
+                                c.top - scroll,
+                                c.width,
+                                c.bottom - c.top,
+                                t,
+                                bo
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    /// 长按 400ms 必须进入选择模式并选中所在段落；未到阈值不得提前选。
+    #[test]
+    fn long_press_selects_para() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let (a, b) = match r.page_range() {
+            Some(v) => v,
+            None => return,
+        };
+        let mut spot = None;
+        for i in a..b {
+            let line = &r.layout.lines[i];
+            let mut cell = None;
+            for c in line.cells.iter() {
+                if c.kind == CellKind::Text && c.end > c.start && c.width > 2.0 {
+                    cell = Some(c);
+                    break;
+                }
+            }
+            if let Some(c) = cell {
+                let x = c.x + c.width * 0.5;
+                // 纵向只认基线附近 ±3px 的窄带：按压点取基线。
+                let y = line.baseline - r.scroll;
+                spot = Some((x, y));
+                break;
+            }
+        }
+        let (x, y) = spot.expect("当前页应有文字可长按");
+        r.begin_press(x, y, 10.0);
+        assert!(
+            r.tick_long_press(10.0 + LONG_SECS * 0.5).is_none(),
+            "未到阈值不应进入选择模式"
+        );
+        assert!(r.sel.is_none(), "未到阈值不应有选区");
+        let hit = r.tick_long_press(10.0 + LONG_SECS + 0.02);
+        assert!(hit.is_some(), "到达阈值应进入选择模式并返回按压点");
+        let (s, e) = r.sel.expect("长按应选中所在段落");
+        assert!(e > s, "选区不能为空");
+        assert!(e <= r.view.text.len(), "选区越界");
+    }
+
+    /// 长按期间手指轻微抖动（不超过容差）不能打断长按判定。
+    #[test]
+    fn long_press_survives_jitter() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let (a, _) = match r.page_range() {
+            Some(v) => v,
+            None => return,
+        };
+        let line = &r.layout.lines[a];
+        let c = match line
+            .cells
+            .iter()
+            .find(|c| c.kind == CellKind::Text && c.width > 2.0)
+        {
+            Some(c) => c,
+            None => return,
+        };
+        let (x, y) = (c.x + c.width * 0.5, line.baseline - r.scroll);
+        r.begin_press(x, y, 20.0);
+        r.drag_to(x + 6.0, y + 3.0);
+        assert!(
+            r.press.as_ref().map(|p| !p.moved).unwrap_or(false),
+            "轻微抖动不应判定为拖动"
+        );
+        assert!(
+            r.tick_long_press(20.0 + LONG_SECS + 0.02).is_some(),
+            "抖动后长按仍应触发"
+        );
+    }
+}

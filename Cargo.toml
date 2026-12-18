@@ -1,0 +1,38 @@
+[package]
+name = "sumire-epub-rs"
+version = "0.1.0"
+edition = "2021"
+description = "Sumire EPUB reader (Windows single exe)"
+
+[[bin]]
+name = "sumire"
+path = "src/main.rs"
+
+[dependencies]
+winit = "0.30"
+egui = { version = "0.38", default-features = false }
+egui-winit = { version = "0.38", default-features = false, features = ["clipboard"] }
+egui_glow = { version = "0.38", default-features = false }
+glutin = "0.32"
+glutin-winit = "0.5"
+tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
+ab_glyph = "0.2"
+fontdb = { version = "0.24", default-features = false, features = ["fs", "memmap"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
+quick-xml = { version = "0.42", default-features = false }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# 图片解码 / 光栅化是翻页卡顿的根源：image 与 tiny-skia 单独开到 O3，
+# 全局 opt-level=z 会让这两块慢好几倍（一张整页插图解码 + 缩放要 800ms 以上）。
+[profile.release.package.image]
+opt-level = 3
+
+[profile.release.package.tiny-skia]
+opt-level = 3

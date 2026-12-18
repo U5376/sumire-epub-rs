@@ -1,0 +1,1218 @@
+//! 页面合成：把 `Layout` 画进 `tiny_skia::Pixmap`（SPEC §7.1 的合成顺序）。
+
+pub mod glyph;
+pub mod theme;
+
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+
+use tiny_skia::{
+    Color, FillRule, Paint, Path, PathBuilder, Pixmap, PixmapPaint, Stroke, Transform,
+};
+
+use crate::layout::{BoxKind, CellKind, Layout, StyleMetrics, StyleMap};
+use crate::text::{is_zero_w, ReaderView};
+
+pub const H_SCALES: [f32; 6] = [1.45, 1.30, 1.18, 1.10, 1.04, 1.0];
+
+/// 弹注锚点（iReader 风格）的蓝色：文字与下划线同色。
+pub const NOTE_BLUE: [u8; 3] = [26, 106, 194];
+
+/// 与 Python `round()` 同口径的取整（.5 时取偶数），标题字号按此计算才不会与参考实现差 1pt。
+pub fn py_round(v: f32) -> f32 {
+    let f = v.floor();
+    let d = v - f;
+    if d > 0.5 || (d == 0.5 && (f as i64) % 2 != 0) {
+        f + 1.0
+    } else {
+        f
+    }
+}
+
+pub struct Renderer {
+    pub fonts: Arc<glyph::Fonts>,
+    pub style_px: HashMap<String, f32>,
+    glyphs: HashMap<(u32, char, bool), Option<Rc<Path>>>,
+    images: HashMap<String, Option<Rc<Pixmap>>>,
+    /// 插图缓存按显存预算先进先出淘汰：整表清空会让已看过的页全部重解码，
+    /// 翻回去时又掉几百毫秒。
+    img_order: Vec<String>,
+    img_bytes: usize,
+    /// 插图是否整张不透明：不透明时 1:1 绘制可以直接整行拷贝，不走逐像素合成。
+    img_flags: HashMap<String, bool>,
+    /// 预载时插图解码交给后台线程：整页插图解码 + 缩放要 200ms 以上，
+    /// 卡在 UI 线程上翻页必掉帧。`true` 时缺图先跳过，由后台线程补上。
+    pub async_imgs: bool,
+    /// 本轮渲染是否有插图被推到后台（预载的成品先别缓存，图齐了再画一次）。
+    img_missed: bool,
+    img_tx: Option<Sender<ImgJob>>,
+    img_ready: Arc<Mutex<Vec<(String, Option<(Pixmap, bool)>)>>>,
+    img_pending: Vec<String>,
+    /// 后台插图交付代数：每收到一批新图 +1。缺图页据此判断「图是不是已经到位」，
+    /// 不依赖谁先调用 `poll_images`（渲染路径自己也会顺手收图）。
+    img_gen: u64,
+    /// 已铺满整页的底图（按画布尺寸缓存，独立于正文插图缓存：
+    /// 插图一多就把 images 清空的话，底图会每页重算一遍，翻页直接卡住）。
+    bg_cache: HashMap<String, Option<Rc<Pixmap>>>,
+    /// 已铺满整页的底图是否完全不透明：不透明时直接整块拷贝，省掉一次全页重采样。
+    bg_flags: HashMap<String, bool>,
+}
+
+/// 后台解码任务：字节在 UI 线程读出（zip 解压很快），解码与缩放留在工作线程。
+struct ImgJob {
+    key: String,
+    bytes: Vec<u8>,
+    ink: Option<([u8; 3], [u8; 3])>,
+    tw: u32,
+    th: u32,
+}
+
+pub struct Frame<'a> {
+    pub layout: &'a Layout,
+    pub view: &'a ReaderView,
+    pub theme: theme::Theme,
+    pub width: u32,
+    pub height: u32,
+    pub scroll: f32,
+    pub selection: Option<(usize, usize)>,
+    /// 只画这一段行（闭区间）；`None` 表示按视口可见范围画。
+    pub page: Option<(usize, usize)>,
+    /// 物理像素渲染倍率：排版坐标仍是逻辑像素，光栅化按此倍率放大，纹理与屏幕 1:1 不发糊。
+    pub scale: f32,
+    /// 本章划线（区间 + 逐条颜色 + 样式 + 是否带笔记），画在文字下层。
+    pub highlights: &'a [(usize, usize, [u8; 3], u8, bool)],
+}
+
+fn measure(fonts: &glyph::Fonts, px: f32, text: &str) -> f32 {
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        w += fonts.advance_at(px, ch);
+    }
+    w
+}
+
+fn scale_of(fr: &Frame) -> f32 {
+    if fr.scale > 0.25 {
+        fr.scale
+    } else {
+        1.0
+    }
+}
+
+/// 纵向像素对齐：字形基线落在整物理像素上，横竖笔画才不会被半像素采样糊掉。
+fn snap(v: f32) -> f32 {
+    v.round()
+}
+
+/// 1:1 贴图：目标坐标取整后按行拷贝（预乘 RGBA）。
+/// tiny_skia 的逐像素合成在 opt-level=z 下慢到几百毫秒一张整页插图，
+/// 这里不透明源整行 memcpy，半透明源才逐像素混合。
+fn blit_pixmap(dst: &mut Pixmap, src: &Pixmap, opaque: bool, dx: i32, dy: i32) {
+    let (dw, dh) = (dst.width() as i32, dst.height() as i32);
+    let (sw, sh) = (src.width() as i32, src.height() as i32);
+    let x0 = dx.max(0);
+    let y0 = dy.max(0);
+    let x1 = (dx + sw).min(dw);
+    let y1 = (dy + sh).min(dh);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let dwu = dw as usize;
+    let swu = sw as usize;
+    let ss = src.data();
+    let dd = dst.data_mut();
+    let span = (x1 - x0) as usize * 4;
+    for y in y0..y1 {
+        let srow = (y - dy) as usize * swu * 4 + (x0 - dx) as usize * 4;
+        let drow = y as usize * dwu * 4 + x0 as usize * 4;
+        if opaque {
+            dd[drow..drow + span].copy_from_slice(&ss[srow..srow + span]);
+            continue;
+        }
+        for k in 0..span / 4 {
+            let si = srow + k * 4;
+            let di = drow + k * 4;
+            let a = ss[si + 3] as u32;
+            if a == 255 {
+                dd[di..di + 4].copy_from_slice(&ss[si..si + 4]);
+            } else if a != 0 {
+                let keep = 255 - a;
+                dd[di] = (ss[si] as u32 + dd[di] as u32 * keep / 255) as u8;
+                dd[di + 1] = (ss[si + 1] as u32 + dd[di + 1] as u32 * keep / 255) as u8;
+                dd[di + 2] = (ss[si + 2] as u32 + dd[di + 2] as u32 * keep / 255) as u8;
+                dd[di + 3] = 255;
+            }
+        }
+    }
+}
+
+/// 插图绘制变换：图已预缩放到目标像素尺寸，这里只按「目标尺寸 / 实际尺寸」做 1:1 映射。
+/// 尺寸完全一致时用最近邻，省掉一次双线性重采样（大插图能省几十毫秒）。
+fn pixmap_transform(sx: f32, sy: f32, x: f32, y: f32) -> (Transform, PixmapPaint) {
+    let exact = (sx - 1.0).abs() < 0.01 && (sy - 1.0).abs() < 0.01;
+    let quality = if exact {
+        tiny_skia::FilterQuality::Nearest
+    } else {
+        tiny_skia::FilterQuality::Bilinear
+    };
+    let pp = PixmapPaint {
+        quality,
+        ..PixmapPaint::default()
+    };
+    let ts = Transform::from_row(sx, 0.0, 0.0, sy, x, y);
+    (ts, pp)
+}
+
+/// 有笔记划线的尾端标识矩形（未缩放排版坐标）：(x, y, 宽, 高)。
+/// 标识是「接着划线继续画的一小段线条」，贴在划线最后一行的下划线上，
+/// 因此看起来是一条连续的线，而不是另贴上去的方块。
+/// 绘制端与命中测试共用同一套几何，避免点不中。
+pub fn note_badge_rect(
+    layout: &Layout,
+    max_right: f32,
+    a: usize,
+    b: usize,
+) -> Option<(f32, f32, f32, f32)> {
+    if b <= a {
+        return None;
+    }
+    let rects = layout.underline_rects_for_range(a, b);
+    let &(x, y, w, h) = rects.last()?;
+    let uy = y + h;
+    let room = (max_right - (x + w)).max(6.0);
+    let len = 14.0f32.min(room).max(6.0);
+    let th = 3.2f32;
+    // 起点紧接划线末字，不留缝隙：标记是划线往右的延续，不是另贴一块。
+    // 纵向与划线落笔处对齐（划线绘制端在底边下方 0.6px 处），
+    // 这样标记中心与线条重合，看上去是一整条连续的线。
+    Some((x + w, uy + 0.6 - th * 0.5, len, th))
+}
+
+/// 波浪划线路径：按 4px 周期在基线上下起伏（振幅由调用方按渲染倍率给出）。
+fn wave_path(x0: f32, x1: f32, y: f32, amp: f32) -> Option<Path> {
+    if x1 - x0 < 1.0 {
+        return None;
+    }
+    let step = 4.0f32;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x0, y);
+    let mut x = x0;
+    let mut up = true;
+    while x < x1 {
+        x = (x + step).min(x1);
+        pb.line_to(x, if up { y - amp } else { y + amp });
+        up = !up;
+    }
+    pb.finish()
+}
+
+impl Renderer {
+    pub fn new(fonts: glyph::Fonts) -> Self {
+        Renderer {
+            fonts: Arc::new(fonts),
+            style_px: HashMap::new(),
+            glyphs: HashMap::new(),
+            images: HashMap::new(),
+            img_order: Vec::new(),
+            img_bytes: 0,
+            img_flags: HashMap::new(),
+            async_imgs: false,
+            img_missed: false,
+            img_tx: None,
+            img_ready: Arc::new(Mutex::new(Vec::new())),
+            img_pending: Vec::new(),
+            img_gen: 0,
+            bg_cache: HashMap::new(),
+            bg_flags: HashMap::new(),
+        }
+    }
+
+    /// 把后台线程解好的插图收进缓存，返回这一轮是否收到新图。
+    pub fn poll_images(&mut self) -> bool {
+        let batch = match self.img_ready.lock() {
+            Ok(mut q) => std::mem::take(&mut *q),
+            Err(_) => return false,
+        };
+        let got = !batch.is_empty();
+        if got {
+            self.img_gen = self.img_gen.wrapping_add(1);
+        }
+        for (key, p) in batch {
+            self.img_pending.retain(|k| k != &key);
+            let opaque = p.as_ref().map(|(_, o)| *o).unwrap_or(false);
+            let pix = p.map(|(pm, _)| Rc::new(pm));
+            if let Some(pm) = pix.as_ref() {
+                self.img_bytes += pm.width() as usize * pm.height() as usize * 4;
+            }
+            self.img_order.push(key.clone());
+            while self.img_bytes > 96 << 20 && self.img_order.len() > 1 {
+                let old = self.img_order.remove(0);
+                if let Some(Some(pm)) = self.images.remove(&old) {
+                    self.img_bytes = self
+                        .img_bytes
+                        .saturating_sub(pm.width() as usize * pm.height() as usize * 4);
+                }
+                self.img_flags.remove(&old);
+            }
+            self.img_flags.insert(key.clone(), opaque);
+            self.images.insert(key, pix);
+        }
+        got
+    }
+
+    /// 取走「本轮渲染有图被推到后台」的标记（预载端据此丢弃缺图的成品纹理）。
+    pub fn take_img_missed(&mut self) -> bool {
+        std::mem::take(&mut self.img_missed)
+    }
+
+    /// 后台插图交付代数：变了就说明有新图落地，缺图页可以重画一次。
+    pub fn img_gen(&self) -> u64 {
+        self.img_gen
+    }
+
+    /// 还有插图在后台解码：缺图页该继续等，别急着按「无图」重画。
+    pub fn img_busy(&self) -> bool {
+        !self.img_pending.is_empty()
+    }
+
+    /// 换字体族（清字形缓存，样式需由调用方重建）。
+    pub fn set_fonts(&mut self, fonts: glyph::Fonts) {
+        self.fonts = Arc::new(fonts);
+        self.glyphs.clear();
+        self.style_px.clear();
+    }
+
+    /// 生成一套样式度量（宽度缓存挂在度量对象上，跨章复用）。
+    ///
+    /// 字号对外以 pt 计（与参考实现 Tk 的 `tkfont.Font(size=...)` 同口径），
+    /// 排版本内部统一换算成 px（96 DPI 下 1pt = 4/3 px）。
+    pub fn build_styles(&mut self, size: f32, spacing: f32) -> Arc<StyleMap> {
+        let pt = 96.0 / 72.0;
+        let base_px = size * pt;
+        let rt_px = (size - 3.0).max(7.0) * pt;
+        let mut pxmap: HashMap<String, f32> = HashMap::new();
+        for name in ["base", "bold", "italic", "bold_italic"] {
+            pxmap.insert(name.to_string(), base_px);
+        }
+        for name in ["rt", "rt_bold"] {
+            pxmap.insert(name.to_string(), rt_px);
+        }
+        for (i, k) in H_SCALES.iter().enumerate() {
+            let h_pt = py_round(size * k).max(7.0);
+            pxmap.insert(format!("h{}", i + 1), h_pt * pt);
+        }
+        let mut map: StyleMap = HashMap::new();
+        for (name, px) in pxmap.iter() {
+            let fonts = self.fonts.clone();
+            let p = *px;
+            let ascent = fonts.ascent_at(p);
+            let descent = -fonts.descent_at(p);
+            let linespace = (ascent + descent + fonts.line_gap_at(p)) * spacing;
+            let m = StyleMetrics::new(p, ascent, descent, linespace, move |t: &str| {
+                measure(&fonts, p, t)
+            });
+            map.insert(name.clone(), m);
+        }
+        self.style_px = pxmap;
+        Arc::new(map)
+    }
+
+    fn px_of(&self, style: &str) -> f32 {
+        self.style_px
+            .get(style)
+            .copied()
+            .unwrap_or_else(|| self.fonts.px)
+    }
+
+    fn glyph(&mut self, px: f32, ch: char, bold: bool) -> Option<Rc<Path>> {
+        let key = (px.to_bits(), ch, bold);
+        if let Some(v) = self.glyphs.get(&key) {
+            return v.clone();
+        }
+        let p = if bold {
+            self.fonts
+                .outline_bold_at(px, ch)
+                .or_else(|| self.fonts.outline_at(px, ch))
+        } else {
+            self.fonts.outline_at(px, ch)
+        }
+        .map(Rc::new);
+        if self.glyphs.len() > 4096 {
+            self.glyphs.clear();
+        }
+        self.glyphs.insert(key, p.clone());
+        p
+    }
+
+    /// 取插图（已按目标像素尺寸预缩放），返回 (图, 是否整张不透明)。
+    fn image(
+        &mut self,
+        src: &str,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+        ink: Option<([u8; 3], [u8; 3])>,
+        tw: u32,
+        th: u32,
+    ) -> Option<(Rc<Pixmap>, bool)> {
+        let key = match ink {
+            Some((fg, bg)) => format!(
+                "{}|{}x{}|i{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+                src, tw, th, fg[0], fg[1], fg[2], bg[0], bg[1], bg[2]
+            ),
+            None => format!("{}|{}x{}", src, tw, th),
+        };
+        self.poll_images();
+        if let Some(v) = self.images.get(&key) {
+            let opaque = self.img_flags.get(&key).copied().unwrap_or(false);
+            return v.clone().map(|pm| (pm, opaque));
+        }
+        // 预载渲染：解码丢给后台线程，本帧先不画这张图，等图好了再重画一次。
+        // 这样翻页动画里不会有几百毫秒的同步解码。
+        if self.async_imgs {
+            let bytes = match load(src) {
+                Some(b) => b,
+                // 读不到图（损坏条目 / 缺文件）：按无图处理，别把这一页永远挂在等待表里。
+                None => {
+                    self.images.insert(key.clone(), None);
+                    self.img_flags.insert(key, false);
+                    return None;
+                }
+            };
+            let queued = if self.img_pending.iter().any(|k| k == &key) {
+                true
+            } else {
+                let ready = self.img_ready.clone();
+                let tx = self.img_tx.get_or_insert_with(|| spawn_img_worker(ready));
+                let job = ImgJob {
+                    key: key.clone(),
+                    bytes,
+                    ink,
+                    tw,
+                    th,
+                };
+                if tx.send(job).is_ok() {
+                    self.img_pending.push(key.clone());
+                    true
+                } else {
+                    false
+                }
+            };
+            // 后台线程已经死了（发不出任务）：按无图处理，别让这一页永远等不到图。
+            if !queued {
+                self.images.insert(key.clone(), None);
+                self.img_flags.insert(key, false);
+                return None;
+            }
+            self.img_missed = true;
+            return None;
+        }
+        let (p, opaque) = match load(src).and_then(|b| decode_pixmap_op(&b, ink)) {
+            Some((p, o)) => (resize_pixmap(&p, tw, th), o),
+            None => (None, false),
+        };
+        let p = p.map(Rc::new);
+        if let Some(pm) = p.as_ref() {
+            self.img_bytes += pm.width() as usize * pm.height() as usize * 4;
+        }
+        self.img_order.push(key.clone());
+        // 预算 96MB：一本书的插图远超这个量，按插入顺序淘汰最旧的，不做整表清空。
+        while self.img_bytes > 96 << 20 && self.img_order.len() > 1 {
+            let old = self.img_order.remove(0);
+            if let Some(Some(pm)) = self.images.remove(&old) {
+                self.img_bytes = self
+                    .img_bytes
+                    .saturating_sub(pm.width() as usize * pm.height() as usize * 4);
+            }
+            self.img_flags.remove(&old);
+        }
+        self.img_flags.insert(key.clone(), opaque);
+        self.images.insert(key, p.clone());
+        p.map(|pm| (pm, opaque))
+    }
+
+    /// 画一张预缩放好的插图：尺寸与画布 1:1 时直接整行拷贝（tiny_skia 的
+    /// 逐像素合成在 opt-level=z 下极慢，一张整页插图能吃掉 300ms 以上）。
+    fn draw_img(&self, pm: &mut Pixmap, img: &Pixmap, opaque: bool, x: f32, y: f32, tw: u32, th: u32) {
+        if img.width() == tw && img.height() == th {
+            blit_pixmap(pm, img, opaque, x.round() as i32, y.round() as i32);
+        } else {
+            let sx = tw as f32 / img.width() as f32;
+            let sy = th as f32 / img.height() as f32;
+            let (ts, pp) = pixmap_transform(sx, sy, x, y);
+            pm.draw_pixmap(0, 0, img.as_ref(), &pp, ts, None);
+        }
+    }
+
+    /// 主题底图铺成整页大小：小纹理平铺（原版背景图都是无缝贴图），
+    /// 整页图按画布尺寸重采样。结果按 (图源, 画布尺寸) 缓存，翻页重绘不重复解码。
+    fn background(&mut self, bg: theme::BgImg, pw: u32, ph: u32) -> Option<(Rc<Pixmap>, bool)> {
+        let key = format!(
+            "#bg|{:x}|{}x{}|{}",
+            bg.bytes.as_ptr() as usize,
+            pw,
+            ph,
+            bg.tile as u8
+        );
+        if let Some(v) = self.bg_cache.get(&key) {
+            let opaque = self.bg_flags.get(&key).copied().unwrap_or(false);
+            return v.clone().map(|pm| (pm, opaque));
+        }
+        let p = decode_pixmap(bg.bytes, None)
+            .and_then(|base| {
+                if !bg.tile {
+                    return resize_pixmap(&base, pw, ph);
+                }
+                let mut out = Pixmap::new(pw, ph)?;
+                let (bw, bh) = (base.width() as usize, base.height() as usize);
+                if bw == 0 || bh == 0 {
+                    return None;
+                }
+                // 目标初始全透明，把贴图按行整段拷贝与「逐块 draw_pixmap」结果一致，
+                // 但省掉几万次绘制调用：平铺一次只要几毫秒。
+                let src = base.data();
+                let (pw_u, ph_u) = (pw as usize, ph as usize);
+                let dst = out.data_mut();
+                for y in 0..ph_u {
+                    let sy = y % bh;
+                    let src_row = &src[sy * bw * 4..(sy + 1) * bw * 4];
+                    let row_off = y * pw_u * 4;
+                    let mut x = 0usize;
+                    while x < pw_u {
+                        let n = bw.min(pw_u - x);
+                        let d0 = row_off + x * 4;
+                        dst[d0..d0 + n * 4].copy_from_slice(&src_row[..n * 4]);
+                        x += n;
+                    }
+                }
+                Some(out)
+            })
+            .map(Rc::new);
+        // 生成时顺手量一次透明度：后续每页都靠这个标记决定能不能整块拷贝。
+        let opaque = p
+            .as_ref()
+            .is_some_and(|pm| pm.pixels().iter().all(|px| px.alpha() == 255));
+        if self.bg_cache.len() > 8 {
+            self.bg_cache.clear();
+            self.bg_flags.clear();
+        }
+        self.bg_flags.insert(key.clone(), opaque);
+        self.bg_cache.insert(key, p.clone());
+        p.map(|pm| (pm, opaque))
+    }
+
+    pub fn render(&mut self, fr: &Frame, load: &dyn Fn(&str) -> Option<Vec<u8>>) -> Pixmap {
+        let s = if fr.scale > 0.25 { fr.scale } else { 1.0 };
+        let pw = ((fr.width as f32) * s).round().max(1.0) as u32;
+        let ph = ((fr.height as f32) * s).round().max(1.0) as u32;
+        let mut pm = Pixmap::new(pw, ph).unwrap();
+        pm.fill(Color::from_rgba8(
+            fr.theme.bg[0],
+            fr.theme.bg[1],
+            fr.theme.bg[2],
+            255,
+        ));
+        // 日间主题的底图：小纹理平铺、整页图拉伸，先铺满整张画布再画字。
+        if let Some(bg) = fr.theme.bg_img {
+            if let Some((img, opaque)) = self.background(bg, pw, ph) {
+                if opaque && img.width() == pw && img.height() == ph {
+                    // 尺寸一致且完全不透明：整块内存拷贝，比全页双线性重采样快两个数量级。
+                    pm.data_mut().copy_from_slice(img.data());
+                } else {
+                    let pp = PixmapPaint {
+                        quality: tiny_skia::FilterQuality::Bilinear,
+                        ..PixmapPaint::default()
+                    };
+                    pm.draw_pixmap(0, 0, img.as_ref().as_ref(), &pp, Transform::identity(), None);
+                }
+            }
+        }
+
+        let scroll = fr.scroll;
+        let visible = match fr.page {
+            Some(r) => r,
+            None => fr
+                .layout
+                .visible_range(scroll, scroll + fr.height as f32),
+        };
+        if visible.1 < visible.0 || fr.layout.lines.is_empty() {
+            return pm;
+        }
+
+        if !fr.highlights.is_empty() {
+            let mut paint = Paint::default();
+            paint.anti_alias = true;
+            // 划线粗细：渲染缩放 + 1 个像素，既压得住字脚又不至于太细。
+            let t = s.max(1.0) + 1.0;
+            for &(a, b, color, style, has_note) in fr.highlights {
+                paint.set_color(Color::from_rgba8(color[0], color[1], color[2], 255));
+                let rects = fr.layout.underline_rects_for_range(a, b);
+                for &(x, y, w, h) in &rects {
+                    // 划线贴字形下缘（与 ruby 行同一口径）再留一点空隙，不压字脚。
+                    let uy = (y - fr.scroll + h) * s + 0.6 * s;
+                    let x0 = x * s;
+                    let x1 = (x + w) * s;
+                    match style {
+                        1 => {
+                            if let Some(path) = wave_path(x0, x1, uy, 1.1 * s) {
+                                pm.stroke_path(
+                                    &path,
+                                    &paint,
+                                    &Stroke {
+                                        width: (t * 0.65).max(1.0),
+                                        ..Default::default()
+                                    },
+                                    Transform::identity(),
+                                    None,
+                                );
+                            }
+                        }
+                        2 => {
+                            let r = (t * 0.8).max(0.8);
+                            let step = (t * 2.4).max(3.0);
+                            let mut cx = x0 + r;
+                            while cx + r <= x1 {
+                                if let Some(c) = PathBuilder::from_circle(cx, uy, r) {
+                                    pm.fill_path(
+                                        &c,
+                                        &paint,
+                                        FillRule::Winding,
+                                        Transform::identity(),
+                                        None,
+                                    );
+                                }
+                                cx += step;
+                            }
+                        }
+                        _ => {
+                            if let Some(r) = tiny_skia::Rect::from_xywh(x0, uy, x1 - x0, t) {
+                                pm.fill_rect(r, &paint, Transform::identity(), None);
+                            }
+                        }
+                    }
+                }
+                // 有笔记的划线：接着划线尾端再画一小段线，与划线连成一条，
+                // 只在末尾加一个很小的圆点，不遮挡正文。
+                if has_note {
+                    if let Some((x, y, w, h)) =
+                        note_badge_rect(fr.layout, fr.width as f32 / s, a, b)
+                    {
+                        let bx = x * s;
+                        let by = (y - fr.scroll) * s;
+                        let bw = w * s;
+                        let bh = h * s;
+                        if let Some(r) = tiny_skia::Rect::from_xywh(bx, by, bw, bh) {
+                            pm.fill_rect(r, &paint, Transform::identity(), None);
+                        }
+                        if let Some(c) = PathBuilder::from_circle(bx + bw, by + bh * 0.5, bh * 1.3) {
+                            pm.fill_path(&c, &paint, FillRule::Winding, Transform::identity(), None);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((a, b)) = fr.selection {
+            if b > a {
+                let rects = fr.layout.rects_for_range(a, b);
+                let mut paint = Paint::default();
+                paint.set_color(Color::from_rgba8(
+                    fr.theme.sel[0],
+                    fr.theme.sel[1],
+                    fr.theme.sel[2],
+                    fr.theme.sel[3],
+                ));
+                for (x, y, w, h) in rects {
+                    if let Some(r) =
+                        tiny_skia::Rect::from_xywh(x * s, (y - scroll) * s, w * s, h * s)
+                    {
+                        pm.fill_rect(r, &paint, Transform::identity(), None);
+                    }
+                }
+            }
+        }
+
+        let t_draw = std::time::Instant::now();
+        self.draw_images(&mut pm, fr, visible.0, visible.1, load);
+        let t_img = t_draw.elapsed();
+        self.draw_rules(&mut pm, fr, visible.0, visible.1);
+        self.draw_text(&mut pm, fr, visible.0, visible.1);
+        self.draw_base(&mut pm, fr, visible.0, visible.1, load);
+        self.draw_rt(&mut pm, fr, visible.0, visible.1);
+        self.draw_emph(&mut pm, fr, visible.0, visible.1);
+        self.draw_deco(&mut pm, fr);
+        let total = t_draw.elapsed();
+        if total.as_millis() > 30 {
+            eprintln!(
+                "DIAG draw imgs={:?} rest={:?} total={:?}",
+                t_img,
+                total - t_img,
+                total
+            );
+        }
+        pm
+    }
+
+    fn draw_text(&mut self, pm: &mut Pixmap, fr: &Frame, a: usize, b: usize) {
+        let s = scale_of(fr);
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color(Color::from_rgba8(
+            fr.theme.fg[0],
+            fr.theme.fg[1],
+            fr.theme.fg[2],
+            255,
+        ));
+        // 弹注锚点文字按 iReader 样式上蓝色。
+        let mut note_paint = Paint::default();
+        note_paint.anti_alias = true;
+        note_paint.set_color(Color::from_rgba8(NOTE_BLUE[0], NOTE_BLUE[1], NOTE_BLUE[2], 255));
+        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
+            let line = &fr.layout.lines[li];
+            for cell in &line.cells {
+                if cell.kind != CellKind::Text {
+                    continue;
+                }
+                let px = self.px_of(&cell.style);
+                let bold = matches!(
+                    cell.style.as_str(),
+                    "bold" | "bold_italic" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                );
+                let italic = matches!(cell.style.as_str(), "italic" | "bold_italic");
+                let y = snap((line.baseline - fr.scroll) * s);
+                let mut x = cell.x;
+                for (i, ch) in cell.text.chars().enumerate() {
+                    let off = cell.start + i;
+                    let is_note = fr
+                        .view
+                        .noterefs
+                        .iter()
+                        .any(|&(na, nb, _)| off >= na && off < nb);
+                    let stroke_paint = if is_note { &note_paint } else { &paint };
+                    if !is_zero_w(ch) {
+                        if let Some(path) = self.glyph(px, ch, bold) {
+                            let ts = Transform::from_row(
+                                s,
+                                0.0,
+                                if italic { -0.18 * s } else { 0.0 },
+                                s,
+                                x * s,
+                                y,
+                            );
+                            if let Some(p) = path.as_ref().clone().transform(ts) {
+                                pm.fill_path(&p, stroke_paint, FillRule::Winding, Transform::identity(), None);
+                            }
+                        }
+                    }
+                    x += self.fonts.advance_at(px, ch);
+                }
+            }
+        }
+    }
+
+    /// 注音底字（rb 正文）：盒子占位后底字不在文本流里，必须由绘制端居中画出。
+    /// 底字里若含 gaiji 图片，图片与文字一起居中排在注音下方。
+    fn draw_base(
+        &mut self,
+        pm: &mut Pixmap,
+        fr: &Frame,
+        a: usize,
+        b: usize,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    ) {
+        let s = scale_of(fr);
+        let ink = Some((fr.theme.fg, fr.theme.bg));
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color(Color::from_rgba8(
+            fr.theme.fg[0],
+            fr.theme.fg[1],
+            fr.theme.fg[2],
+            255,
+        ));
+        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
+            let line = &fr.layout.lines[li];
+            for cell in &line.cells {
+                let b = match &cell.r#box {
+                    Some(b) if b.kind == BoxKind::Ruby => b,
+                    _ => continue,
+                };
+                if b.base_text.is_empty() && b.base_imgs.is_empty() {
+                    continue;
+                }
+                let px = self.px_of(&cell.style);
+                let bold = matches!(
+                    cell.style.as_str(),
+                    "bold" | "bold_italic" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
+                );
+                let italic = matches!(cell.style.as_str(), "italic" | "bold_italic");
+                let text_w: f32 = b
+                    .base_text
+                    .chars()
+                    .map(|c| self.fonts.advance_at(px, c))
+                    .sum();
+                let img_w: f32 = b.base_imgs.iter().map(|(_, w, _)| *w).sum();
+                let base_w = if b.base_width > 0.0 {
+                    b.base_width
+                } else {
+                    text_w + img_w
+                };
+                let mut x = cell.x + ((cell.width - base_w) * 0.5).max(0.0);
+                let baseline = snap((line.baseline - fr.scroll) * s);
+                for (src, w, h) in &b.base_imgs {
+                    let tw = ((*w * s).round() as u32).max(1);
+                    let th = ((*h * s).round() as u32).max(1);
+                    if let Some((img, opaque)) = self.image(src, load, ink, tw, th) {
+                        self.draw_img(pm, &img, opaque, x * s, baseline - *h * s, tw, th);
+                    }
+                    x += *w;
+                }
+                for ch in b.base_text.chars() {
+                    if !is_zero_w(ch) {
+                        if let Some(path) = self.glyph(px, ch, bold) {
+                            let ts = Transform::from_row(
+                                s,
+                                0.0,
+                                if italic { -0.18 * s } else { 0.0 },
+                                s,
+                                x * s,
+                                baseline,
+                            );
+                            if let Some(p) = path.as_ref().clone().transform(ts) {
+                                pm.fill_path(
+                                    &p,
+                                    &paint,
+                                    FillRule::Winding,
+                                    Transform::identity(),
+                                    None,
+                                );
+                            }
+                        }
+                    }
+                    x += self.fonts.advance_at(px, ch);
+                }
+            }
+        }
+    }
+
+    fn draw_rt(&mut self, pm: &mut Pixmap, fr: &Frame, a: usize, b: usize) {
+        let s = scale_of(fr);
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color(Color::from_rgba8(
+            fr.theme.rt_fg[0],
+            fr.theme.rt_fg[1],
+            fr.theme.rt_fg[2],
+            255,
+        ));
+        let rt_px = self.px_of("rt");
+        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
+            let line = &fr.layout.lines[li];
+            for cell in &line.cells {
+                let b = match &cell.r#box {
+                    Some(b) if b.kind == BoxKind::Ruby => b,
+                    _ => continue,
+                };
+                let rt = &b.rt_text;
+                if rt.is_empty() {
+                    continue;
+                }
+                let rt_w = if b.rt_width > 0.0 {
+                    b.rt_width
+                } else {
+                    rt.chars().map(|c| self.fonts.advance_at(rt_px, c)).sum()
+                };
+                let mut x = cell.x + ((cell.width - rt_w) * 0.5).max(0.0);
+                let baseline = snap((cell.rt_baseline - fr.scroll) * s);
+                for ch in rt.chars() {
+                    if !is_zero_w(ch) {
+                        if let Some(path) = self.glyph(rt_px, ch, false) {
+                            if let Some(p) = path
+                                .as_ref()
+                                .clone()
+                                .transform(Transform::from_row(s, 0.0, 0.0, s, x * s, baseline))
+                            {
+                                pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+                            }
+                        }
+                    }
+                    x += self.fonts.advance_at(rt_px, ch);
+                }
+            }
+        }
+    }
+
+    fn draw_emph(&mut self, pm: &mut Pixmap, fr: &Frame, a: usize, b: usize) {
+        if fr.view.emph.is_empty() {
+            return;
+        }
+        let s = scale_of(fr);
+        let mut paint = Paint::default();
+        paint.anti_alias = true;
+        paint.set_color(Color::from_rgba8(
+            fr.theme.emph[0],
+            fr.theme.emph[1],
+            fr.theme.emph[2],
+            255,
+        ));
+        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
+            let line = &fr.layout.lines[li];
+            if line.emph_y < 0.0 {
+                continue;
+            }
+            for cell in &line.cells {
+                if cell.kind != CellKind::Text {
+                    continue;
+                }
+                let px = self.px_of(&cell.style);
+                let mut x = cell.x;
+                for (i, ch) in cell.text.chars().enumerate() {
+                    let off = cell.start + i;
+                    let hit = fr
+                        .view
+                        .emph
+                        .iter()
+                        .any(|&(s, e)| off >= s && off < e);
+                    if hit {
+                        let w = self.fonts.advance_at(px, ch);
+                        if let Some(p) = tiny_skia::PathBuilder::from_circle(
+                            (x + w * 0.5) * s,
+                            snap((line.emph_y - fr.scroll) * s),
+                            line.emph_r * s,
+                        ) {
+                            pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
+                        }
+                    }
+                    x += self.fonts.advance_at(px, ch);
+                }
+            }
+        }
+    }
+
+    fn draw_deco(&mut self, pm: &mut Pixmap, fr: &Frame) {
+        if fr.view.deco.is_empty() {
+            return;
+        }
+        let s = scale_of(fr);
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(
+            fr.theme.fg[0],
+            fr.theme.fg[1],
+            fr.theme.fg[2],
+            255,
+        ));
+        for (start, end, kind) in &fr.view.deco {
+            // 弹注锚点的下划线跟文字同色（iReader 蓝色），其余装饰用正文色。
+            let is_note = fr
+                .view
+                .noterefs
+                .iter()
+                .any(|&(na, nb, _)| *start < nb && *end > na);
+            if is_note {
+                paint.set_color(Color::from_rgba8(NOTE_BLUE[0], NOTE_BLUE[1], NOTE_BLUE[2], 255));
+            } else {
+                paint.set_color(Color::from_rgba8(
+                    fr.theme.fg[0],
+                    fr.theme.fg[1],
+                    fr.theme.fg[2],
+                    255,
+                ));
+            }
+            let rects = fr.layout.rects_for_range(*start, *end);
+            for (x, y, w, h) in rects {
+                let t = ((h / 16.0).max(1.0)) * s;
+                let yy = if kind == "strike" {
+                    y + h * 0.5
+                } else {
+                    y + h - t / s - 1.0
+                };
+                if let Some(r) =
+                    tiny_skia::Rect::from_xywh(x * s, (yy - fr.scroll) * s, w * s, t)
+                {
+                    pm.fill_rect(r, &paint, Transform::identity(), None);
+                }
+            }
+        }
+    }
+
+    fn draw_rules(&mut self, pm: &mut Pixmap, fr: &Frame, a: usize, b: usize) {
+        let s = scale_of(fr);
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(
+            fr.theme.rule[0],
+            fr.theme.rule[1],
+            fr.theme.rule[2],
+            255,
+        ));
+        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
+            let line = &fr.layout.lines[li];
+            for cell in &line.cells {
+                let b = match &cell.r#box {
+                    Some(b) if b.kind == BoxKind::Hr => b,
+                    _ => continue,
+                };
+                let cy = ((cell.top + cell.bottom) * 0.5 - fr.scroll) * s;
+                if let Some(r) =
+                    tiny_skia::Rect::from_xywh(cell.x * s, cy, cell.width * s, s.max(1.0))
+                {
+                    pm.fill_rect(r, &paint, Transform::identity(), None);
+                }
+                let _ = b;
+            }
+        }
+    }
+
+    fn draw_images(
+        &mut self,
+        pm: &mut Pixmap,
+        fr: &Frame,
+        a: usize,
+        b: usize,
+        load: &dyn Fn(&str) -> Option<Vec<u8>>,
+    ) {
+        let s = scale_of(fr);
+        for li in a..=b.min(fr.layout.lines.len().saturating_sub(1)) {
+            let line = &fr.layout.lines[li];
+            for cell in &line.cells {
+                let b = match &cell.r#box {
+                    Some(b) if b.kind == BoxKind::Image => b,
+                    _ => continue,
+                };
+                let src = b.src.clone();
+                let ink = Some((fr.theme.fg, fr.theme.bg));
+                let w = cell.width.max(1.0);
+                let h = (cell.bottom - cell.top).max(1.0);
+                let tw = ((w * s).round() as u32).max(1);
+                let th = ((h * s).round() as u32).max(1);
+                let img = match self.image(&src, load, ink, tw, th) {
+                    Some(i) => i,
+                    None => continue,
+                };
+                self.draw_img(
+                    pm,
+                    &img.0,
+                    img.1,
+                    cell.x * s,
+                    (cell.top - fr.scroll) * s,
+                    tw,
+                    th,
+                );
+            }
+        }
+    }
+}
+
+/// 起一条后台解码线程：一次只做一张图，做完把结果塞回 UI 线程。
+fn spawn_img_worker(ready: Arc<Mutex<Vec<(String, Option<(Pixmap, bool)>)>>>) -> Sender<ImgJob> {
+    let (tx, rx) = mpsc::channel::<ImgJob>();
+    std::thread::spawn(move || {
+        while let Ok(job) = rx.recv() {
+            let p = decode_pixmap_op(&job.bytes, job.ink)
+                .and_then(|(p, o)| resize_pixmap(&p, job.tw, job.th).map(|r| (r, o)));
+            if let Ok(mut q) = ready.lock() {
+                q.push((job.key, p));
+            }
+        }
+    });
+    tx
+}
+
+/// 解码图片为 tiny-skia 需要的预乘 RGBA Pixmap。
+///
+/// `ink = (字色, 底色)` 时（深色主题）对小于 300x300 的透明底小图（gaiji 字形 / 脚注图标）
+/// 按参考实现「墨迹化」：白底合成色反推透明度，再用主题色重绘，避免深色字形看不见、白底留白框。
+pub fn decode_pixmap(bytes: &[u8], ink: Option<([u8; 3], [u8; 3])>) -> Option<Pixmap> {
+    decode_pixmap_op(bytes, ink).map(|(p, _)| p)
+}
+
+/// 同 `decode_pixmap`，额外报告是否全不透明。
+/// 不透明图不需要逐像素预乘 alpha（180 万像素的整页插图那一步要几十毫秒）。
+pub fn decode_pixmap_op(
+    bytes: &[u8],
+    ink: Option<([u8; 3], [u8; 3])>,
+) -> Option<(Pixmap, bool)> {
+    let (mut data, w, h) = decode_rgba(bytes)?;
+    if let Some((fg, bg)) = ink {
+        inkify(&mut data, w, h, fg, bg);
+    }
+    let opaque = data.chunks_exact(4).all(|px| px[3] == 255);
+    if !opaque {
+        for px in data.chunks_exact_mut(4) {
+            let a = px[3] as f32 / 255.0;
+            px[0] = (px[0] as f32 * a) as u8;
+            px[1] = (px[1] as f32 * a) as u8;
+            px[2] = (px[2] as f32 * a) as u8;
+        }
+    }
+    let p = Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(w, h)?)?;
+    Some((p, opaque))
+}
+
+/// 与 `decode_pixmap` 同口径墨迹化，但返回非预乘 RGBA（给 egui 纹理用）。
+pub fn decode_rgba_ink(
+    bytes: &[u8],
+    ink: Option<([u8; 3], [u8; 3])>,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let (mut data, w, h) = decode_rgba(bytes)?;
+    if let Some((fg, bg)) = ink {
+        inkify(&mut data, w, h, fg, bg);
+    }
+    Some((data, w, h))
+}
+
+/// 透明底小图（gaiji 字形 / 脚注图标）按主题色重绘：白底合成色反推透明度，
+/// 单色图直接用主题字色，彩色图按底色偏移还原，避免字形与背景同色看不见。
+fn inkify(data: &mut [u8], w: u32, h: u32, fg: [u8; 3], bg: [u8; 3]) {
+    let small = w < 300 && h < 300;
+    let has_alpha = small && data.chunks_exact(4).any(|p| p[3] < 255);
+    if !has_alpha {
+        return;
+    }
+    let mut rgb = vec![0u8; data.len() / 4 * 3];
+    for (i, px) in data.chunks_exact(4).enumerate() {
+        let a = px[3] as f32 / 255.0;
+        for c in 0..3 {
+            let v = px[c] as f32 * a + 255.0 * (1.0 - a);
+            rgb[i * 3 + c] = v as u8;
+        }
+    }
+    let mut sat = 0usize;
+    let mut samples = 0usize;
+    for px in rgb.chunks_exact(3).step_by(8) {
+        samples += 1;
+        let v = px[0].max(px[1]).max(px[2]) - px[0].min(px[1]).min(px[2]);
+        if v > 32 {
+            sat += 1;
+        }
+    }
+    let colorful = sat * 50 > samples;
+    for (i, px) in data.chunks_exact_mut(4).enumerate() {
+        let c = [rgb[i * 3], rgb[i * 3 + 1], rgb[i * 3 + 2]];
+        let a = 255 - c[0].min(c[1]).min(c[2]);
+        let t = a as f32 / 255.0;
+        for k in 0..3 {
+            let v = if colorful {
+                c[k] as f32 + (255.0 - bg[k] as f32) * t + bg[k] as f32 - 255.0
+            } else {
+                bg[k] as f32 + (fg[k] as f32 - bg[k] as f32) * t
+            };
+            px[k] = v.clamp(0.0, 255.0) as u8;
+        }
+        px[3] = 255;
+    }
+}
+
+/// 按显示像素尺寸重采样图片（预乘 RGBA 空间）。
+///
+/// 参考实现是先把图解码/缩放成显示规格再 1:1 绘制；这里同样预缩放，
+/// 避免绘制时用双线性拉伸（gaiji 之类小图放大会明显发糊）。
+pub fn resize_pixmap(p: &Pixmap, tw: u32, th: u32) -> Option<Pixmap> {
+    let (w, h) = (p.width(), p.height());
+    if w == tw && h == th {
+        return Some(p.clone());
+    }
+    // 自己实现重采样：image crate 的多相滤波在 opt-level=z 下没有向量化，
+    // 一张整页插图（约 180 万像素）要 600ms 以上，翻页直接卡死。
+    // 缩小走面积平均（每源像素只读一次，线性复杂度），放大走双线性。
+    let (w, h, tw, th) = (w as usize, h as usize, tw as usize, th as usize);
+    if w == 0 || h == 0 || tw == 0 || th == 0 {
+        return None;
+    }
+    // 目标尺寸与原图相差不到一成时重采样几乎不改变画面，但绘制端做双线性
+    // 缩放的代价比在 CPU 上重采样更高（tiny-skia 非整数变换每帧都要走通用路径），
+    // 所以仍然预先缩到目标尺寸，让绘制端能走 1:1 整行拷贝。
+    let src = p.data();
+    let mut out = vec![0u8; tw * th * 4];
+    if tw <= w && th <= h {
+        let xs: Vec<(usize, usize)> = (0..tw)
+            .map(|x| {
+                let a = x * w / tw;
+                let b = (((x + 1) * w + tw - 1) / tw).max(a + 1).min(w);
+                (a, b)
+            })
+            .collect();
+        let ys: Vec<(usize, usize)> = (0..th)
+            .map(|y| {
+                let a = y * h / th;
+                let b = (((y + 1) * h + th - 1) / th).max(a + 1).min(h);
+                (a, b)
+            })
+            .collect();
+        for y in 0..th {
+            let (y0, y1) = ys[y];
+            let drow = y * tw * 4;
+            for x in 0..tw {
+                let (x0, x1) = xs[x];
+                let d = drow + x * 4;
+                // 大多数缩小（含接近 1:1）每个目标像素只落在一个源像素上，
+                // 直接拷贝，不必走四路累加。
+                if x1 - x0 == 1 && y1 - y0 == 1 {
+                    let si = y0 * w * 4 + x0 * 4;
+                    out[d..d + 4].copy_from_slice(&src[si..si + 4]);
+                    continue;
+                }
+                let (mut sr, mut sg, mut sb, mut sa) = (0u32, 0u32, 0u32, 0u32);
+                for sy in y0..y1 {
+                    let mut i = sy * w * 4 + x0 * 4;
+                    for _ in x0..x1 {
+                        sr += src[i] as u32;
+                        sg += src[i + 1] as u32;
+                        sb += src[i + 2] as u32;
+                        sa += src[i + 3] as u32;
+                        i += 4;
+                    }
+                }
+                let n = ((x1 - x0) * (y1 - y0)) as u32;
+                out[d] = (sr / n) as u8;
+                out[d + 1] = (sg / n) as u8;
+                out[d + 2] = (sb / n) as u8;
+                out[d + 3] = (sa / n) as u8;
+            }
+        }
+    } else {
+        let xstep = w as f32 / tw as f32;
+        let ystep = h as f32 / th as f32;
+        for y in 0..th {
+            let fy = ((y as f32 + 0.5) * ystep - 0.5).max(0.0);
+            let y0 = (fy.floor() as usize).min(h - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let wy = fy - y0 as f32;
+            let r0 = y0 * w * 4;
+            let r1 = y1 * w * 4;
+            let drow = y * tw * 4;
+            for x in 0..tw {
+                let fx = ((x as f32 + 0.5) * xstep - 0.5).max(0.0);
+                let x0 = (fx.floor() as usize).min(w - 1);
+                let x1 = (x0 + 1).min(w - 1);
+                let wx = fx - x0 as f32;
+                let d = drow + x * 4;
+                for c in 0..4 {
+                    let p00 = src[r0 + x0 * 4 + c] as f32;
+                    let p10 = src[r0 + x1 * 4 + c] as f32;
+                    let p01 = src[r1 + x0 * 4 + c] as f32;
+                    let p11 = src[r1 + x1 * 4 + c] as f32;
+                    let top = p00 + (p10 - p00) * wx;
+                    let bot = p01 + (p11 - p01) * wx;
+                    out[d + c] = (top + (bot - top) * wy).round().min(255.0) as u8;
+                }
+            }
+        }
+    }
+    for px in out.chunks_exact_mut(4) {
+        let a = px[3];
+        for c in 0..3 {
+            if px[c] > a {
+                px[c] = a;
+            }
+        }
+    }
+    Pixmap::from_vec(out, tiny_skia::IntSize::from_wh(tw as u32, th as u32)?)
+}
+
+/// 解码为未预乘 RGBA（egui 纹理用）。
+pub fn decode_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    Some((rgba.into_raw(), w, h))
+}
