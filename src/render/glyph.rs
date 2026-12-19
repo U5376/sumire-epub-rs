@@ -46,12 +46,22 @@ pub struct GlyphMask {
 ///
 /// `px` 是物理像素下的 em 尺寸（排版坐标 * 渲染倍率），`sub` 是横向亚像素
 /// 偏移（0 / 0.25 / 0.5 / 0.75 像素），`italic` 走合成斜体（水平错切 0.18）。
-fn rasterize_mask(face: &FontArc, px: f32, ch: char, italic: bool, sub: f32) -> Option<GlyphMask> {
+fn rasterize_face(face: &FontArc, px: f32, ch: char, italic: bool, sub: f32) -> Option<GlyphMask> {
     let outline = face.outline(face.glyph_id(ch))?;
+    rasterize_outline(&outline, face.units_per_em().unwrap_or(1000.0), px, italic, sub)
+}
+
+/// 光栅化一份字形轮廓（与具体字体来源无关，回退字体提取出来的轮廓同样走这里）。
+fn rasterize_outline(
+    outline: &ab_glyph::Outline,
+    upem: f32,
+    px: f32,
+    italic: bool,
+    sub: f32,
+) -> Option<GlyphMask> {
     if outline.curves.is_empty() {
         return None;
     }
-    let upem = face.units_per_em().unwrap_or(1000.0);
     let k = px / upem;
     let shear = if italic { -0.18 } else { 0.0 };
     // 字体单位 → 物理像素（y 翻到屏幕方向），再按合成斜体水平错切、加亚像素偏移。
@@ -125,12 +135,39 @@ fn rasterize_mask(face: &FontArc, px: f32, ch: char, italic: bool, sub: f32) -> 
     })
 }
 
-/// 回退状态：候选字体按优先级排列，命中过的字体保留复用，缺字结果按字符缓存。
+/// 从系统字体里按需提取出来的单个字形。
+///
+/// 只留轮廓与字宽，不留字体文件：SimSun-ExtB 21MB、MS Gothic 8.6MB 这类大字体
+/// 常常只为正文里一两个偏僻字出场，整份常驻比正文本身还贵。提取后同一字形在
+/// 各字号、各亚像素档位间复用，渲染结果与整份加载完全一致。
+struct SparseGlyph {
+    upem: f32,
+    /// 字体单位下的水平 advance。
+    advance: f32,
+    outline: Option<ab_glyph::Outline>,
+}
+
+impl SparseGlyph {
+    fn advance_px(&self, px: f32) -> f32 {
+        if self.upem > 0.0 {
+            self.advance * px / self.upem
+        } else {
+            px
+        }
+    }
+}
+
+/// 回退状态：候选字体按优先级排列，命中过的字形按字符缓存（缺字结果同样缓存）。
 struct Fallback {
     db: Arc<fontdb::Database>,
     ids: Vec<fontdb::ID>,
-    faces: Vec<FontArc>,
-    cache: HashMap<char, Option<usize>>,
+    cache: HashMap<char, Option<Arc<SparseGlyph>>>,
+}
+
+/// 一次字形挑选的结果：直接来自常驻字面，或来自回退字体的按需提取。
+enum Pick {
+    Face(FontArc),
+    Sparse(Arc<SparseGlyph>),
 }
 
 const CJK_STACK: &[&str] = &[
@@ -206,28 +243,184 @@ const FALLBACK_STACK: &[&str] = &[
     "Noto Emoji",
 ];
 
-fn load_id(db: &fontdb::Database, id: fontdb::ID) -> Option<FontArc> {
-    let (data, index) = db.with_face_data(id, |data, index| (data.to_vec(), index))?;
-    FontVec::try_from_vec_and_index(data, index)
-        .ok()
-        .map(FontArc::new)
+fn be_u16(b: &[u8], at: usize) -> Option<u16> {
+    let v = b.get(at..at + 2)?;
+    Some(u16::from_be_bytes([v[0], v[1]]))
 }
 
-fn load_face(db: &fontdb::Database, family: &str) -> Option<(fontdb::ID, FontArc)> {
-    let id = db.query(&fontdb::Query {
+fn be_u32(b: &[u8], at: usize) -> Option<u32> {
+    let v = b.get(at..at + 4)?;
+    Some(u32::from_be_bytes([v[0], v[1], v[2], v[3]]))
+}
+
+/// sfnt 表目录起点（TTC 集合按 face index 取偏移）。
+fn sfnt_dir(data: &[u8], index: u32) -> Option<usize> {
+    if !data.starts_with(b"ttcf") {
+        return Some(0);
+    }
+    let n = be_u32(data, 8)? as usize;
+    if index as usize >= n {
+        return None;
+    }
+    Some(be_u32(data, 12 + index as usize * 4)? as usize)
+}
+
+/// 字体文件是否带矢量轮廓表（glyf / CFF / CFF2）。
+///
+/// 彩色位图字体（Noto Color Emoji 这类只有 CBDT/CBLC 的）没有任何轮廓，
+/// ab_glyph 与 fontdue 都画不出字形，把十几 MB 的字体读进内存纯属白占。
+///
+/// 只读 sfnt 表目录（文件头 + 每表 16 字节记录），不做全文件扫描：系统里有
+/// 20MB 级别的 CJK 扩展字体，全扫一遍会把整份字体都拉进工作集。
+pub(crate) fn has_outline(data: &[u8], index: u32) -> bool {
+    let Some(dir) = sfnt_dir(data, index) else {
+        return false;
+    };
+    let Some(num) = be_u16(data, dir + 4) else {
+        return false;
+    };
+    (0..num as usize).any(|i| {
+        let at = dir + 12 + i * 16;
+        match data.get(at..at + 4) {
+            Some(t) => t == b"glyf" || t == b"CFF " || t == b"CFF2",
+            None => false,
+        }
+    })
+}
+
+/// 共享的字体字节（通常是一份只读的 mmap），克隆只加引用计数。
+pub(crate) type Blob = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
+/// 取字面的共享（mmap）字节：不把整份字体文件拷进堆。
+///
+/// 字体文件动辄十几 MB（微软雅黑 18MB、Segoe UI Emoji 10MB），整份拷贝
+/// 进堆后正文渲染和界面字体各占一份；映射成只读共享数据后，堆里只留
+/// 引用，工作集只按实际读到的页增长。
+pub(crate) fn shared_blob(db: &fontdb::Database, id: fontdb::ID) -> Option<(Blob, u32)> {
+    let face = db.face(id)?;
+    if let fontdb::Source::SharedFile(_, data) = &face.source {
+        return Some((data.clone(), face.index));
+    }
+    // 数据库是 `Arc` 共享的：在元数据副本上做映射（副本只含路径与名字，
+    // 不含字体字节），返回的 Arc 与副本无关，可以长期持有。
+    // SAFETY: 系统字体文件在运行期不会被改写，映射按只读使用。
+    let mut tmp = db.clone();
+    unsafe { tmp.make_shared_face_data(id) }
+}
+
+/// 自持有字节的字面：`FontRef` 借用的字节由同一个结构持有，
+/// 所以 `FontArc` 克隆出去后字节仍然存活，不需要外部再管生命周期。
+struct BlobFont {
+    #[allow(dead_code)]
+    blob: Blob,
+    face: FontRef<'static>,
+}
+
+macro_rules! delegate {
+    ($($fn:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        $(
+            #[inline]
+            fn $fn(&self, $($arg: $ty),*) -> $ret { self.face.$fn($($arg),*) }
+        )*
+    };
+}
+
+impl Font for BlobFont {
+    fn units_per_em(&self) -> Option<f32> {
+        self.face.units_per_em()
+    }
+
+    delegate! {
+        ascent_unscaled() -> f32;
+        descent_unscaled() -> f32;
+        line_gap_unscaled() -> f32;
+        glyph_id(c: char) -> ab_glyph::GlyphId;
+        h_advance_unscaled(id: ab_glyph::GlyphId) -> f32;
+        h_side_bearing_unscaled(id: ab_glyph::GlyphId) -> f32;
+        v_advance_unscaled(id: ab_glyph::GlyphId) -> f32;
+        v_side_bearing_unscaled(id: ab_glyph::GlyphId) -> f32;
+        kern_unscaled(first: ab_glyph::GlyphId, second: ab_glyph::GlyphId) -> f32;
+        outline(id: ab_glyph::GlyphId) -> Option<ab_glyph::Outline>;
+        glyph_count() -> usize;
+    }
+
+    fn codepoint_ids(&self) -> ab_glyph::CodepointIdIter<'_> {
+        self.face.codepoint_ids()
+    }
+
+    fn glyph_raster_image2(
+        &self,
+        id: ab_glyph::GlyphId,
+        pixel_size: u16,
+    ) -> Option<ab_glyph::v2::GlyphImage<'_>> {
+        self.face.glyph_raster_image2(id, pixel_size)
+    }
+}
+
+/// 用共享字节构造字面。
+fn font_from_blob(blob: Blob, index: u32) -> Option<FontArc> {
+    let bytes: &[u8] = blob.as_ref().as_ref();
+    // SAFETY: 字节由返回的 `FontArc`（内部 `BlobFont`）持有，其存活期间
+    // 映射不会释放、字节不会移动，因此延长到 'static 是安全的。
+    let bytes: &'static [u8] = unsafe { std::mem::transmute(bytes) };
+    let face = FontRef::try_from_slice_and_index(bytes, index).ok()?;
+    Some(FontArc::new(BlobFont { blob, face }))
+}
+
+fn load_id(db: &fontdb::Database, id: fontdb::ID) -> Option<FontArc> {
+    if let Some((blob, index)) = shared_blob(db, id) {
+        if !has_outline(blob.as_ref().as_ref(), index) {
+            return None;
+        }
+        if let Some(f) = font_from_blob(blob, index) {
+            return Some(f);
+        }
+    }
+    // 映射不可用时退回拷贝整份字体。
+    let (data, index) = db.with_face_data(id, |data, index| {
+        if !has_outline(data, index) {
+            return None;
+        }
+        Some((data.to_vec(), index))
+    })??;
+    FontVec::try_from_vec_and_index(data, index).ok().map(FontArc::new)
+}
+
+/// 该字面是否自带 CJK 字形（借看原始字节判定，不拷贝字体文件）。
+/// 界面用它判断「已选正文字体」是否还需要再挂一个 CJK 回退字体。
+pub(crate) fn has_cjk(db: &fontdb::Database, id: fontdb::ID) -> bool {
+    db.with_face_data(id, |data, index| {
+        FontRef::try_from_slice_and_index(data, index)
+            .map(|f| f.glyph_id('中').0 != 0 && f.glyph_id('あ').0 != 0)
+            .unwrap_or(false)
+    })
+    .unwrap_or(false)
+}
+
+fn face_id(db: &fontdb::Database, family: &str) -> Option<fontdb::ID> {
+    db.query(&fontdb::Query {
         families: &[fontdb::Family::Name(family)],
         ..Default::default()
-    })?;
-    load_id(db, id).map(|f| (id, f))
+    })
 }
 
-fn first_face(db: &fontdb::Database) -> Option<(fontdb::ID, FontArc)> {
-    let id = db.faces().next()?.id;
-    load_id(db, id).map(|f| (id, f))
+/// 同一个字面只解析一份：正文字体、拉丁字体、粗体常常指向同一族的不同字面，
+/// 分别加载会把同一份字体文件在内存里复制好几遍。
+fn shared_face(
+    db: &fontdb::Database,
+    id: fontdb::ID,
+    cache: &mut HashMap<fontdb::ID, FontArc>,
+) -> Option<FontArc> {
+    if let Some(f) = cache.get(&id) {
+        return Some(f.clone());
+    }
+    let f = load_id(db, id)?;
+    cache.insert(id, f.clone());
+    Some(f)
 }
 
 /// 取同一字族下的粗体字面（没有粗体时返回 None，绘制端退回合成粗体）。
-fn load_bold_of(db: &fontdb::Database, id: fontdb::ID) -> Option<FontArc> {
+fn bold_of(db: &fontdb::Database, id: fontdb::ID) -> Option<fontdb::ID> {
     let family = db
         .face(id)
         .and_then(|f| f.families.first().map(|(n, _)| n.clone()))?;
@@ -239,7 +432,7 @@ fn load_bold_of(db: &fontdb::Database, id: fontdb::ID) -> Option<FontArc> {
     if bid == id {
         return None;
     }
-    load_id(db, bid)
+    Some(bid)
 }
 
 /// 候选字体排序：栈内字体按栈序在前，其余按系统扫描顺序在后。
@@ -271,37 +464,42 @@ pub fn load(
     cjk_family: Option<&str>,
     latin_family: Option<&str>,
 ) -> Option<Fonts> {
-    let cjk = cjk_family
-        .and_then(|f| load_face(&db, f))
-        .or_else(|| CJK_STACK.iter().find_map(|f| load_face(&db, *f)))
-        .or_else(|| first_face(&db))?;
-    let cjk_id = cjk.0;
-    let cjk = cjk.1;
-    let latin = latin_family
-        .and_then(|f| load_face(&db, f))
-        .or_else(|| LATIN_STACK.iter().find_map(|f| load_face(&db, *f)));
-    let emoji = EMOJI_STACK.iter().find_map(|f| load_face(&db, *f));
-    let cjk_bold = load_bold_of(&db, cjk_id);
-    let latin_bold = latin.as_ref().and_then(|(id, _)| load_bold_of(&db, *id));
+    // 正文 / 拉丁 / 粗体常指向同一族甚至同一字面（界面里选的是「微软雅黑」，
+    // 拉丁栈也落到它），按字面 ID 共享一份解析结果，避免同族字体被解析多遍。
+    let mut cache: HashMap<fontdb::ID, FontArc> = HashMap::new();
+    let cjk_id = cjk_family
+        .and_then(|f| face_id(&db, f))
+        .or_else(|| CJK_STACK.iter().find_map(|f| face_id(&db, *f)))
+        .or_else(|| db.faces().next().map(|f| f.id))?;
+    let cjk = shared_face(&db, cjk_id, &mut cache)?;
+    let latin_id = latin_family
+        .and_then(|f| face_id(&db, f))
+        .or_else(|| LATIN_STACK.iter().find_map(|f| face_id(&db, *f)));
+    let latin = latin_id.and_then(|id| shared_face(&db, id, &mut cache));
+    let emoji_id = EMOJI_STACK.iter().find_map(|f| face_id(&db, *f));
+    let emoji = emoji_id.and_then(|id| shared_face(&db, id, &mut cache));
+    let cjk_bold = bold_of(&db, cjk_id).and_then(|id| shared_face(&db, id, &mut cache));
+    let latin_bold = latin_id
+        .and_then(|id| bold_of(&db, id))
+        .and_then(|id| shared_face(&db, id, &mut cache));
     let mut skip = vec![cjk_id];
-    if let Some((id, _)) = &latin {
-        skip.push(*id);
+    if let Some(id) = latin_id {
+        skip.push(id);
     }
-    if let Some((id, _)) = &emoji {
-        skip.push(*id);
+    if let Some(id) = emoji_id {
+        skip.push(id);
     }
     let ids = candidate_ids(&db, &skip);
     Some(Fonts {
         cjk,
-        latin: latin.map(|x| x.1),
-        emoji: emoji.map(|x| x.1),
+        latin,
+        emoji,
         cjk_bold,
         latin_bold,
         px,
         fallback: Mutex::new(Fallback {
             db,
             ids,
-            faces: Vec::new(),
             cache: HashMap::new(),
         }),
         masks: Mutex::new(HashMap::new()),
@@ -309,12 +507,8 @@ pub fn load(
 }
 
 impl Fonts {
-    fn face_for(&self, ch: char) -> FontArc {
-        self.face_pick(ch, false)
-    }
-
     /// 按是否粗体挑选字面：粗体优先用同族粗体字面（缺字时退回常规字面）。
-    fn face_pick(&self, ch: char, bold: bool) -> FontArc {
+    fn pick(&self, ch: char, bold: bool) -> Pick {
         let latin = if bold {
             self.latin_bold.as_ref().or(self.latin.as_ref())
         } else {
@@ -324,7 +518,7 @@ impl Fonts {
             if (ch as u32) < 0x2000 && !is_cjk_punct(ch) {
                 let id = latin.glyph_id(ch);
                 if id.0 != 0 {
-                    return latin.clone();
+                    return Pick::Face(latin.clone());
                 }
             }
         }
@@ -334,65 +528,75 @@ impl Fonts {
             &self.cjk
         };
         if cjk.glyph_id(ch).0 != 0 {
-            return cjk.clone();
+            return Pick::Face(cjk.clone());
         }
         if let Some(e) = &self.emoji {
             if e.glyph_id(ch).0 != 0 {
-                return e.clone();
+                return Pick::Face(e.clone());
             }
         }
         if !ch.is_control() && !is_zero_width_format(ch) {
-            if let Some(f) = self.fallback_face(ch) {
-                return f;
+            if let Some(g) = self.fallback_glyph(ch) {
+                return Pick::Sparse(g);
             }
         }
-        cjk.clone()
+        Pick::Face(cjk.clone())
     }
 
-    /// 缺字时遍历候选系统字体（先用已命中字体，再按优先级加载剩余候选）。
-    fn fallback_face(&self, ch: char) -> Option<FontArc> {
+    /// 缺字时遍历候选系统字体，命中后只把该字形的轮廓与字宽提取出来缓存。
+    ///
+    /// 不把命中的字体整份读进内存：系统字体动辄十几 MB，而正文里的偏僻字
+    /// 每个往往只出现一两次，整份加载的代价远高于按字形提取。
+    fn fallback_glyph(&self, ch: char) -> Option<Arc<SparseGlyph>> {
         let mut fb = self.fallback.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(v) = fb.cache.get(&ch) {
-            return v.and_then(|i| fb.faces.get(i).cloned());
+            return v.clone();
         }
-        let mut found: Option<usize> = None;
-        for i in 0..fb.faces.len() {
-            if fb.faces[i].glyph_id(ch).0 != 0 {
-                found = Some(i);
+        let mut found: Option<Arc<SparseGlyph>> = None;
+        for &id in fb.ids.iter() {
+            let hit = fb
+                .db
+                .with_face_data(id, |data, index| {
+                    if !has_outline(data, index) {
+                        return None;
+                    }
+                    let face = FontRef::try_from_slice_and_index(data, index).ok()?;
+                    let gid = face.glyph_id(ch);
+                    if gid.0 == 0 {
+                        return None;
+                    }
+                    Some(Arc::new(SparseGlyph {
+                        upem: face.units_per_em().unwrap_or(1000.0),
+                        advance: face.h_advance_unscaled(gid),
+                        outline: face.outline(gid),
+                    }))
+                })
+                .flatten();
+            if let Some(g) = hit {
+                if crate::mem_heap_on() {
+                    let fam = fb
+                        .db
+                        .face(id)
+                        .and_then(|f| f.families.first().map(|(n, _)| n.clone()))
+                        .unwrap_or_default();
+                    eprintln!("fallback-glyph: U+{:04X} <- {fam}（只提取字形，不常驻字体）", ch as u32);
+                }
+                found = Some(g);
                 break;
             }
         }
-        if let Some(i) = found {
-            let face = fb.faces[i].clone();
-            fb.cache.insert(ch, Some(i));
-            return Some(face);
-        }
-        let mut k = 0usize;
-        while k < fb.ids.len() {
-            let id = fb.ids[k];
-            k += 1;
-            let hit = fb.db.with_face_data(id, |data, index| {
-                FontRef::try_from_slice_and_index(data, index)
-                    .map(|f| f.glyph_id(ch).0 != 0)
-                    .unwrap_or(false)
-            });
-            if hit == Some(true) {
-                if let Some(face) = load_id(&fb.db, id) {
-                    fb.faces.push(face.clone());
-                    let idx = fb.faces.len() - 1;
-                    fb.cache.insert(ch, Some(idx));
-                    return Some(face);
-                }
-            }
-        }
-        fb.cache.insert(ch, None);
-        None
+        fb.cache.insert(ch, found.clone());
+        found
     }
 
     pub fn advance_at(&self, px: f32, ch: char) -> f32 {
-        let face = self.face_for(ch);
-        let scaled = face.as_scaled(em_scale(&face, px));
-        scaled.h_advance(face.glyph_id(ch))
+        match self.pick(ch, false) {
+            Pick::Face(face) => {
+                let scaled = face.as_scaled(em_scale(&face, px));
+                scaled.h_advance(face.glyph_id(ch))
+            }
+            Pick::Sparse(g) => g.advance_px(px),
+        }
     }
 
     /// 取字形覆盖率位图（`px` 为物理像素下的 em 尺寸，`sub` 为 0~3 的亚像素档位）。
@@ -411,13 +615,16 @@ impl Fonts {
                 return v.clone();
             }
         }
-        let m = rasterize_mask(
-            &self.face_pick(ch, bold),
-            px,
-            ch,
-            italic,
-            (sub & 3) as f32 * 0.25,
-        )
+        let m = {
+            let sub_px = (sub & 3) as f32 * 0.25;
+            match self.pick(ch, bold) {
+                Pick::Face(face) => rasterize_face(&face, px, ch, italic, sub_px),
+                Pick::Sparse(g) => g
+                    .outline
+                    .as_ref()
+                    .and_then(|o| rasterize_outline(o, g.upem, px, italic, sub_px)),
+            }
+        }
         .map(Arc::new);
         let mut g = self.masks.lock().unwrap_or_else(|e| e.into_inner());
         // 位图按字形 × 字号 × 4 档亚像素缓存，单页工作集不过一两千条，整本也就几千条；
@@ -430,8 +637,13 @@ impl Fonts {
     }
 
     pub fn outline_at(&self, px: f32, ch: char) -> Option<Path> {
-        let face = self.face_for(ch);
-        glyph_path(&face, px, ch)
+        match self.pick(ch, false) {
+            Pick::Face(face) => glyph_path(&face, px, ch),
+            Pick::Sparse(g) => g
+                .outline
+                .as_ref()
+                .and_then(|o| path_from_outline(o, g.upem, px)),
+        }
     }
 
     pub fn ascent_at(&self, px: f32) -> f32 {
@@ -501,7 +713,11 @@ fn is_zero_width_format(ch: char) -> bool {
 fn glyph_path(font: &FontArc, px: f32, ch: char) -> Option<Path> {
     let id = font.glyph_id(ch);
     let outline = font.outline(id)?;
-    let upem = font.units_per_em().unwrap_or(1000.0);
+    path_from_outline(&outline, font.units_per_em().unwrap_or(1000.0), px)
+}
+
+/// 把一份字形轮廓转成 tiny-skia 路径（回退字体提取出来的轮廓同样走这里）。
+fn path_from_outline(outline: &ab_glyph::Outline, upem: f32, px: f32) -> Option<Path> {
     let k = px / upem;
     let mut b = PathBuilder::new();
     let mut started = false;

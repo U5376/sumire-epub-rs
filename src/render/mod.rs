@@ -158,8 +158,10 @@ pub fn py_round(v: f32) -> f32 {
 }
 
 /// 插图缓存预算（按显示尺寸的 RGBA 字节数计）。整本图的插图远超这个量，
-/// 预算给足一些，往前翻时才不会把刚看过的图淘汰掉又去重解码。
-const IMG_BUDGET: usize = 192 << 20;
+/// 预算只留「当前页 + 前后几页」那一批：1080p 一张整页大图约 8MB，
+/// 96MB 够放十来张，正好覆盖 ±3 页的预载窗口；再往前翻才淘汰最久没看的那张。
+/// 超预算按插入顺序淘汰，不做整表清空——否则翻回去的页要全部重解码。
+const IMG_BUDGET: usize = 96 << 20;
 
 /// 共享的插图缓存：UI 线程与预载工作线程用同一份「解码 + 缩放」结果。
 ///
@@ -171,13 +173,16 @@ pub struct ImgStore {
     inner: Mutex<ImgStoreInner>,
     /// 一张图落地（或确认无图）时唤醒等它的线程。
     done: Condvar,
+    /// 常驻字节上限；测试里可缩小到几 KB，把「超预算即淘汰」跑成秒级用例。
+    budget: usize,
 }
 
 struct ImgStoreInner {
     images: HashMap<String, Option<Arc<Pixmap>>>,
     /// 插图是否整张不透明：不透明时 1:1 绘制可以直接整行拷贝，不走逐像素合成。
     flags: HashMap<String, bool>,
-    /// 按显存预算先进先出淘汰：整表清空会让已看过的页全部重解码。
+    /// 按显存预算淘汰：队列头最久没被用过，超预算就从队头丢。
+    /// 命中时条目会被挪到队尾（见 `get`），刚看过的图不会被新预载的挤掉。
     order: Vec<String>,
     bytes: usize,
     /// 正在后台解码的键。UI 与预载线程据此避免同一张大图被两边各解一遍：
@@ -206,7 +211,16 @@ impl ImgStore {
                 running: HashSet::new(),
             }),
             done: Condvar::new(),
+            budget: IMG_BUDGET,
         }
+    }
+
+    /// 指定预算构造：只给测试用，验证「超预算按插入顺序淘汰」确实生效。
+    #[cfg(test)]
+    fn with_budget(budget: usize) -> Self {
+        let mut s = Self::new();
+        s.budget = budget;
+        s
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, ImgStoreInner> {
@@ -231,6 +245,12 @@ impl ImgStore {
     /// 这一张是否已经解过（有图或无图都算）：预解码据此跳过重复任务。
     pub fn contains(&self, key: &str) -> bool {
         self.lock().images.contains_key(key)
+    }
+
+    /// 当前占用（字节, 条目数）。诊断用：确认淘汰确实把常驻量压在预算内。
+    pub fn usage(&self) -> (usize, usize) {
+        let g = self.lock();
+        (g.bytes, g.images.len())
     }
 
     /// 这一张是否正在被后台线程解码（已经离开队列，马上就会有结果）。
@@ -301,7 +321,7 @@ impl ImgStore {
         }
         g.flags.insert(key.clone(), opaque);
         g.images.insert(key, pix);
-        while g.bytes > IMG_BUDGET && g.order.len() > 1 {
+        while g.bytes > self.budget && g.order.len() > 1 {
             let old = g.order.remove(0);
             if let Some(Some(pm)) = g.images.remove(&old) {
                 g.bytes = g
@@ -917,8 +937,8 @@ impl Renderer {
                 return v.map(|pm| (pm, opaque));
             }
         }
-        let (p, opaque) = match decode_pixmap_op(&bytes, ink) {
-            Some((p, o)) => (resize_pixmap(&p, tw, th), o),
+        let (p, opaque) = match decode_pixmap_to(&bytes, ink, tw, th) {
+            Some((p, o)) => (Some(p), o),
             None => (None, false),
         };
         let p = p.map(Arc::new);
@@ -1564,9 +1584,7 @@ fn spawn_img_worker(ready: Arc<Mutex<Vec<ImgOut>>>, store: Arc<ImgStore>) -> Arc
                         })
                     }
                 };
-                let p = bytes
-                    .and_then(|b| decode_pixmap_op(&b, job.ink))
-                    .and_then(|(p, o)| resize_pixmap(&p, job.tw, job.th).map(|r| (r, o)));
+                let p = bytes.and_then(|b| decode_pixmap_to(&b, job.ink, job.tw, job.th));
                 // 直接写进共享缓存：UI 与预载线程谁在等这张图都立刻被叫醒，
                 // 不用再等 UI 线程下一次 `poll_images` 才拿到结果。
                 match p {
@@ -1597,7 +1615,47 @@ pub fn decode_pixmap_op(
     bytes: &[u8],
     ink: Option<([u8; 3], [u8; 3])>,
 ) -> Option<(Pixmap, bool)> {
-    let (mut data, w, h) = decode_rgba(bytes)?;
+    let (data, w, h) = decode_rgba(bytes)?;
+    pixmap_from_rgba(data, w, h, ink)
+}
+
+/// 解码成显示规格的 `Pixmap`：WebP 直接按目标尺寸解码，省掉整页重采样。
+///
+/// libwebp 的缩放器在 YUV→RGB 那一步就完成缩放（C + SIMD），缩小和放大都支持；
+/// Rust 侧的 Lanczos3 每输出像素要 7 抽头 × 4 通道，2.2M 像素的整页插图放大要
+/// 110ms 以上，而放大到 2 倍以内画质差别看不出来。放大超过 2 倍才退回 Lanczos。
+pub fn decode_pixmap_to(
+    bytes: &[u8],
+    ink: Option<([u8; 3], [u8; 3])>,
+    tw: u32,
+    th: u32,
+) -> Option<(Pixmap, bool)> {
+    let (tw, th) = (tw.max(1), th.max(1));
+    if let Some((sw, sh)) = webp_size(bytes) {
+        // 墨迹化只对小图（<300px）生效，缩放解码只对大图划算，两者不重叠。
+        let small = sw < 300 && sh < 300;
+        let big = sw as u64 * sh as u64 > 200_000 || tw as u64 * th as u64 > 200_000;
+        let near = tw <= sw.saturating_mul(2) && th <= sh.saturating_mul(2);
+        if !small && big && near {
+            if let Some((data, w, h)) = webp_rgba(bytes, Some((tw, th))) {
+                // 缩放器没按目标出图（不支持该比例）时，别把错尺寸的图当成品返回。
+                if w == tw && h == th {
+                    return pixmap_from_rgba(data, w, h, None);
+                }
+            }
+        }
+    }
+    let (p, o) = decode_pixmap_op(bytes, ink)?;
+    Some((resize_pixmap(&p, tw, th)?, o))
+}
+
+/// 未预乘 RGBA 转 tiny-skia 的预乘 Pixmap，顺带墨迹化并报告是否全不透明。
+fn pixmap_from_rgba(
+    mut data: Vec<u8>,
+    w: u32,
+    h: u32,
+    ink: Option<([u8; 3], [u8; 3])>,
+) -> Option<(Pixmap, bool)> {
     if let Some((fg, bg)) = ink {
         inkify(&mut data, w, h, fg, bg);
     }
@@ -1883,10 +1941,121 @@ fn par_rows(pixels: usize) -> usize {
 
 /// 解码为未预乘 RGBA（egui 纹理用）。
 pub fn decode_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    if let Some(v) = webp_rgba(bytes, None) {
+        return Some(v);
+    }
     let img = image::load_from_memory(bytes).ok()?;
     // `into_rgba8` 而不是 `to_rgba8`：整页插图有 700 万像素，
     // 后者要先克隆一份再转换，白扔一次几十 MB 的拷贝。
     let rgba = img.into_rgba8();
     let (w, h) = rgba.dimensions();
     Some((rgba.into_raw(), w, h))
+}
+
+fn is_webp(bytes: &[u8]) -> bool {
+    bytes.len() >= 16 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+}
+
+/// WebP 走 libwebp（C 实现，SSE2/AVX2 加速），不用 `image` 的纯 Rust VP8 解码器。
+///
+/// 这是彩页翻页卡顿的根因：纯 Rust 解一张 1821x1300 的整页彩图要 250~350ms，
+/// 而一页的翻页预算只有一帧；libwebp 同样的图只要十几毫秒。
+/// `scaled` 给显示尺寸时直接按目标尺寸解码（libwebp 在 YUV→RGB 那一步顺带缩放），
+/// 连整页 Lanczos 重采样（一张大图 60ms 以上）也一并省掉。
+fn webp_rgba(bytes: &[u8], scaled: Option<(u32, u32)>) -> Option<(Vec<u8>, u32, u32)> {
+    if !is_webp(bytes) {
+        return None;
+    }
+    unsafe {
+        let mut cfg = libwebp_sys::WebPDecoderConfig::new().ok()?;
+        cfg.output.colorspace = libwebp_sys::WEBP_CSP_MODE::MODE_RGBA;
+        if let Some((tw, th)) = scaled {
+            cfg.options.use_scaling = 1;
+            cfg.options.scaled_width = tw as i32;
+            cfg.options.scaled_height = th as i32;
+        }
+        cfg.options.use_threads = 1;
+        let status = libwebp_sys::WebPDecode(bytes.as_ptr(), bytes.len(), &mut cfg);
+        if status != libwebp_sys::VP8StatusCode::VP8_STATUS_OK {
+            return None;
+        }
+        let (w, h) = (cfg.output.width as u32, cfg.output.height as u32);
+        let buf = cfg.output.u.RGBA;
+        let stride = buf.stride as usize;
+        if buf.rgba.is_null() || w == 0 || h == 0 || stride < w as usize * 4 {
+            libwebp_sys::WebPFreeDecBuffer(&mut cfg.output);
+            return None;
+        }
+        let mut out = Vec::with_capacity(w as usize * h as usize * 4);
+        for y in 0..h as usize {
+            let row = buf.rgba.add(y * stride);
+            out.extend_from_slice(std::slice::from_raw_parts(row, w as usize * 4));
+        }
+        libwebp_sys::WebPFreeDecBuffer(&mut cfg.output);
+        Some((out, w, h))
+    }
+}
+
+/// WebP 源图尺寸（不解码，只读文件头）。判断「缩小解码是否划算」用。
+pub(crate) fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !is_webp(bytes) {
+        return None;
+    }
+    unsafe {
+        let mut feat: libwebp_sys::WebPBitstreamFeatures = std::mem::zeroed();
+        let st = libwebp_sys::WebPGetFeaturesInternal(
+            bytes.as_ptr(),
+            bytes.len(),
+            &mut feat,
+            libwebp_sys::WEBP_DECODER_ABI_VERSION as _,
+        );
+        if st != libwebp_sys::VP8StatusCode::VP8_STATUS_OK {
+            return None;
+        }
+        Some((feat.width as u32, feat.height as u32))
+    }
+}
+
+#[cfg(test)]
+mod store_tests {
+    use super::*;
+
+    /// 超预算必须按插入顺序淘汰，且命中过的图会被挪到队尾、优先保住。
+    #[test]
+    fn store_evicts_oldest_over_budget() {
+        // 预算 8MB，每张 1024x1024 = 4MB：第三张落地时必然淘汰最早的那张。
+        let s = ImgStore::with_budget(8 << 20);
+        let put = |name: &str| {
+            let pm = Arc::new(Pixmap::new(1024, 1024).expect("pixmap"));
+            s.put(name.to_string(), Some(pm), true);
+        };
+        put("a");
+        put("b");
+        assert!(s.get("a").is_some() && s.get("b").is_some());
+        put("c");
+        let (bytes, n) = s.usage();
+        assert!(bytes <= 8 << 20, "常驻 {bytes} 字节超预算");
+        assert_eq!(n, 2, "超预算后只留两张");
+        assert!(s.get("a").is_none(), "最早的 a 应被淘汰");
+        assert!(s.get("b").is_some() && s.get("c").is_some());
+        // 命中 b 把它挪到队尾：再塞一张时淘汰的应是没再命中的 c。
+        assert!(s.get("b").is_some());
+        put("d");
+        assert!(s.get("b").is_some(), "命中过的 b 不应被淘汰");
+        assert!(s.get("c").is_none(), "没再命中的 c 应被淘汰");
+        let (bytes, n) = s.usage();
+        assert!(bytes <= 8 << 20 && n == 2);
+    }
+
+    /// 「无图」条目也计入条目数，但完全不占字节：缺图页不该把真图挤出去。
+    #[test]
+    fn store_missing_entries_cost_nothing() {
+        let s = ImgStore::with_budget(4 << 20);
+        let pm = Arc::new(Pixmap::new(1024, 1024).expect("pixmap"));
+        s.put("img".to_string(), Some(pm), true);
+        s.put("bad".to_string(), None, false);
+        let (bytes, n) = s.usage();
+        assert_eq!(bytes, 4 << 20);
+        assert_eq!(n, 2);
+    }
 }

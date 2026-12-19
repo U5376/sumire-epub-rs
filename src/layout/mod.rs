@@ -235,6 +235,12 @@ pub struct Line {
     pub emph_y: f32,
     /// 傍点半径（与排版预留的带宽同源，绘制端不另算）。
     pub emph_r: f32,
+    /// 本行墨迹上缘（已含注音 / 图片 / 傍点预留的高度）。
+    /// 分页按它算页顶留白：页边距的含义是「墨迹到页边的距离」，
+    /// 行盒顶上方那半截行距是行内空隙，不该算进页边距。
+    pub ink_top: Option<f32>,
+    /// 本行墨迹下缘（正文按基线，图片按盒底）。空行（纯段距）没有墨迹，为 None。
+    pub ink_bottom: Option<f32>,
 }
 
 impl Default for Line {
@@ -249,6 +255,8 @@ impl Default for Line {
             end: 0,
             emph_y: -1.0,
             emph_r: 0.0,
+            ink_top: None,
+            ink_bottom: None,
         }
     }
 }
@@ -927,7 +935,22 @@ impl LayoutEngine {
             emph_flags,
         };
         b.run();
-        Layout::new(b.lines, pad_x, self.styles.clone())
+        let cells: usize = b.lines.iter().map(|l| l.cells.len()).sum();
+        let txt: usize = b
+            .lines
+            .iter()
+            .flat_map(|l| l.cells.iter())
+            .map(|c| c.text.len() + c.style.len() + c.r#box.as_ref().map(|b| b.base_text.len() + b.rt_text.len()).unwrap_or(0))
+            .sum();
+        crate::mem_stage(&format!(
+            "layout b.run ({} 行 {} 单元 文本 {:.1}MB)",
+            b.lines.len(),
+            cells,
+            txt as f64 / (1 << 20) as f64
+        ));
+        let lay = Layout::new(b.lines, pad_x, self.styles.clone());
+        crate::mem_stage("layout Layout::new");
+        lay
     }
 }
 
@@ -1318,6 +1341,7 @@ impl<'a> LineBuilder<'a> {
             (s, s + 1)
         };
         let index = self.lines.len();
+        let has_ink = !cells.is_empty();
         self.lines.push(Line {
             index,
             y_top: y,
@@ -1328,6 +1352,8 @@ impl<'a> LineBuilder<'a> {
             end,
             emph_y,
             emph_r,
+            ink_top: if has_ink { Some(y + extra_top) } else { None },
+            ink_bottom,
         });
         y + height
     }

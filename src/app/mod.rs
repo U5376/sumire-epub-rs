@@ -188,12 +188,15 @@ pub struct App {
     pub shelf_info: Option<PathBuf>,
     /// 等待拖入图片替换封面的书。
     pub cover_target: Option<PathBuf>,
+    /// 内存诊断开关（`SUMIRE_MEM=1`）：每 2 秒打印一次各缓存占用。
+    pub mem_diag: bool,
 }
 
 impl App {
     pub fn new() -> App {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
+        crate::mem_stage("系统字体库");
         let db = Arc::new(db);
         let settings = Settings::load();
         let (tx, rx) = channel();
@@ -207,6 +210,7 @@ impl App {
             Some(settings.font.clone())
         };
         ui::install_fonts(&ctx, &db, ui_pref.as_deref());
+        crate::mem_stage("UI 字体");
         let fonts_list = ui::font_families(&db);
         App {
             gfx: None,
@@ -214,6 +218,7 @@ impl App {
             state: None,
             painter: None,
             settings,
+            mem_diag: std::env::var_os("SUMIRE_MEM").is_some(),
             lib: Library::default(),
             progress: Progress::load(),
             marks: Bookmarks::load(),
@@ -317,6 +322,7 @@ impl App {
             if let Ok(lib) = rx.try_recv() {
                 self.lib = lib;
                 self.lib_rx = None;
+                crate::mem_stage("书架就绪");
                 self.redraw();
             }
         }
@@ -473,6 +479,7 @@ impl App {
         };
         // 英文也优先用所选字体自带的拉丁字形，缺字时才回退系统字体。
         let fonts = glyph::load(self.font_db.clone(), base_px, fam, fam);
+        crate::mem_stage("正文渲染字体");
         let fonts = match fonts {
             Some(f) => f,
             None => {
@@ -499,10 +506,12 @@ impl App {
     }
 
     pub fn open_path(&mut self, path: &Path) {
+        crate::mem_stage("open_path 入口");
         if self.lib_rx.is_some() {
             self.lib_rx = None;
             self.lib = Library::scan();
         }
+        crate::mem_stage("书架扫描");
         let path = if path.starts_with(books_dir()) {
             path.to_path_buf()
         } else {
@@ -521,11 +530,13 @@ impl App {
                 return;
             }
         };
+        crate::mem_stage("Book::open");
         let renderer = match &mut self.renderer {
             Some(r) => r,
             None => return,
         };
         let styles = renderer.build_styles(self.settings.size);
+        crate::mem_stage("build_styles");
         let (w, h) = match &self.gfx {
             Some(g) => {
                 let s = g.window.inner_size();
@@ -542,6 +553,7 @@ impl App {
             id.clone()
         };
         let mut reader = Reader::new(book, styles, w, h.max(1.0));
+        crate::mem_stage("Reader::new");
         reader.spacing = self.settings.spacing;
         reader.para_gap = self.settings.para_gap;
         reader.pad_x = self.settings.pad_x;
@@ -552,9 +564,12 @@ impl App {
         if !reader.load_chapter(resume.0) {
             reader.load_chapter(0);
         }
+        crate::mem_stage("load_chapter");
         reader.relayout(Some(resume.1));
+        crate::mem_stage("relayout");
         reader.snap_to_page();
         self.reader = Some(reader);
+        crate::mem_stage("打开书+排版");
         self.canvas_key = None;
         self.canvas_missing = None;
         self.sidebar = false;
@@ -648,6 +663,9 @@ impl App {
         // 直接复用，动画不会因为整页重渲染而掉帧。
         let t_pre0 = Instant::now();
         self.prefetch_pages();
+        if self.mem_diag {
+            self.mem_report();
+        }
         if trace {
             let t_pre = t_pre0.elapsed();
             let total = t_ui0.elapsed();

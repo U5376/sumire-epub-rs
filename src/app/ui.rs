@@ -34,6 +34,10 @@ const FLIP_SECS: f64 = 0.28;
 const SEEK_BACK_SECS: f64 = 3.0;
 /// 翻页手势判定：横向位移超过该值才进入跟手翻页（逻辑像素）。
 const FLIP_SLOP: f32 = 10.0;
+/// 一次按压内换向的判定距离（逻辑像素）。手指拖回起手点再反向拉出这么远就换向。
+/// 比 `FLIP_SLOP` 小得多：换向只是「接着跟手」，不必重新起手，
+/// 否则拖回原位后要空走 10px 页面才重新跟上，就是那一下不跟手。
+const FLIP_BACK_SLOP: f32 = 2.0;
 /// 竖向手势判定：纵向位移超过该值才起手上下拖动（逻辑像素）。
 const V_DRAG_SLOP: f32 = 12.0;
 /// 手势方向锁的斜率阈值：横 / 竖位移比达到 1.8 倍才认定方向，
@@ -129,63 +133,84 @@ fn add_ui_family(
     family: &str,
     key: &str,
     at: Option<usize>,
-) -> bool {
-    let id = match db.query(&fontdb::Query {
+    seen: &mut Vec<(fontdb::ID, String)>,
+) -> Option<String> {
+    let id = db.query(&fontdb::Query {
         families: &[fontdb::Family::Name(family)],
         ..Default::default()
-    }) {
-        Some(id) => id,
-        None => return false,
+    })?;
+    // 同一字面只登记一份字体数据：设置里选的正文族常常和界面栈首个族是同一个
+    // （微软雅黑 / Microsoft YaHei UI 各 18MB），重复登记等于把字体文件复制两遍。
+    let key = match seen.iter().find(|(i, _)| *i == id) {
+        Some((_, k)) => k.clone(),
+        None => {
+            // 用 mmap 共享字体字节，界面字体不拷一份进堆：微软雅黑 18MB
+            // 拷进来后正文渲染还要再拷一份，映射后两处共读同一份只读页。
+            let (blob, index) = crate::render::glyph::shared_blob(db, id)?;
+            if !crate::render::glyph::has_outline(blob.as_ref().as_ref(), index) {
+                return None;
+            }
+            crate::mem_stage(&format!("UI 字体 {family} 映射 {}MB", blob.as_ref().as_ref().len() >> 20));
+            defs.font_data
+                .insert(key.to_string(), Arc::new(FontData::from_blob(blob, index)));
+            seen.push((id, key.to_string()));
+            key.to_string()
+        }
     };
-    let bytes = match db.with_face_data(id, |d, _i| d.to_vec()) {
-        Some(b) if !b.is_empty() => b,
-        _ => return false,
-    };
-    defs.font_data
-        .insert(key.to_string(), Arc::new(FontData::from_owned(bytes)));
     let fam = defs
         .families
         .entry(FontFamily::Proportional)
         .or_default();
     match at {
-        Some(i) if i <= fam.len() => fam.insert(i, key.to_string()),
-        _ => fam.push(key.to_string()),
+        Some(i) if i <= fam.len() => fam.insert(i, key.clone()),
+        _ => fam.push(key.clone()),
     }
-    true
+    Some(key)
 }
 
 pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Option<&str>) {
     let mut defs = FontDefinitions::default();
+    let mut seen: Vec<(fontdb::ID, String)> = Vec::new();
     let mut at = 0usize;
     // 设置里选定的正文字体优先用于界面，保证 UI 与正文观感一致。
+    // 它自己带 CJK 字形时（微软雅黑这类）就不再挂第二份 CJK 回退字体，
+    // 两个 18MB 的字面同时进界面字体表纯属白占内存。
+    let mut cjk_ready = false;
     if let Some(f) = preferred.filter(|f| !f.is_empty()) {
-        if add_ui_family(&mut defs, db, f, "ui-pref", Some(0)) {
+        let id = db.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(f)],
+            ..Default::default()
+        });
+        cjk_ready = id.is_some_and(|id| crate::render::glyph::has_cjk(db, id));
+        if let Some(key) = add_ui_family(&mut defs, db, f, "ui-pref", Some(0), &mut seen) {
             defs.families
                 .entry(FontFamily::Monospace)
                 .or_default()
-                .push("ui-pref".to_string());
+                .push(key);
             at = 1;
         }
     }
-    if let Some(fam) = UI_STACK.iter().find(|f| {
-        db.query(&fontdb::Query {
-            families: &[fontdb::Family::Name(f)],
-            ..Default::default()
-        })
-        .is_some()
-    }) {
-        if add_ui_family(&mut defs, db, fam, "ui-cjk", Some(at)) {
-            defs.families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .push("ui-cjk".to_string());
-            at += 1;
-            for (i, emoji) in EMOJI_STACK.iter().enumerate() {
-                let key = format!("ui-emoji-{i}");
-                if add_ui_family(&mut defs, db, emoji, &key, Some(at)) {
-                    at += 1;
-                }
+    if !cjk_ready {
+        if let Some(fam) = UI_STACK.iter().find(|f| {
+            db.query(&fontdb::Query {
+                families: &[fontdb::Family::Name(f)],
+                ..Default::default()
+            })
+            .is_some()
+        }) {
+            if let Some(key) = add_ui_family(&mut defs, db, fam, "ui-cjk", Some(at), &mut seen) {
+                defs.families
+                    .entry(FontFamily::Monospace)
+                    .or_default()
+                    .push(key);
+                at += 1;
             }
+        }
+    }
+    for (i, emoji) in EMOJI_STACK.iter().enumerate() {
+        let key = format!("ui-emoji-{i}");
+        if add_ui_family(&mut defs, db, emoji, &key, Some(at), &mut seen).is_some() {
+            at += 1;
         }
     }
     ctx.set_fonts(defs);
@@ -218,6 +243,9 @@ pub struct Flip {
     pub release: Option<(f32, f64, f32, f64)>,
     /// 邻页纹理（本次手势内缓存，避免每帧重渲染）。
     pub tex: Option<egui::TextureHandle>,
+    /// 反方向的邻页纹理：一次按压里左右来回拖时，换方向直接换这一张，
+    /// 不用丢掉整个手势状态再重新整页渲染（那一下就是来回拖的卡顿来源）。
+    pub alt: Option<egui::TextureHandle>,
     /// 正在等后台解码插图的那一页：(缓存键, 当时的插图交付代数)。
     /// 代数一变就说明新图落地，可以重画；等图期间不再逐帧重排正文。
     pub wait: Option<(u64, u64)>,
@@ -3611,11 +3639,17 @@ impl App {
                         .max_rect(bar)
                         .layout(Layout::left_to_right(Align::Center)),
                     |ui| {
-                        if ui.button("－").clicked() {
-                            next_scale = Some((cur_scale * 0.8).max(min_scale));
+                        // 步长固定 ±10 个百分点，与右侧读数同一口径；
+                        // 倍率步进在低倍率时看不出变化、高倍率时又跨得太远。
+                        let step = unit * 0.10;
+                        let minus = ui.button("－");
+                        // 按钮实际高度（受字号与主题内边距影响，不写死），百分比签按它对齐。
+                        let btn_h = minus.rect.height();
+                        if minus.clicked() {
+                            next_scale = Some((cur_scale - step).max(min_scale));
                         }
                         if ui.button("＋").clicked() {
-                            next_scale = Some((cur_scale * 1.25).min(max_scale));
+                            next_scale = Some((cur_scale + step).min(max_scale));
                         }
                         if ui.button("原尺寸").clicked() {
                             // 1:1 指物理像素对齐，不是 100% 逻辑点（否则高 DPI 屏上会被放大而发糊）。
@@ -3624,22 +3658,26 @@ impl App {
                         if ui.button("适配窗口").clicked() {
                             do_fit = true;
                         }
-                        // 百分比垫一块浅灰底：浮窗背后是图片本身，
-                        // 纯文字直接压在图上的时候，浅色图里白字、深色图里暗字都会看不清。
-                        egui::Frame::NONE
-                            .fill(Color32::from_rgb(0xE6, 0xE6, 0xE6))
-                            .corner_radius(egui::CornerRadius::same(4))
-                            .inner_margin(egui::Margin::symmetric(6, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "{}%",
-                                        (cur_scale / unit * 100.0).round() as i32
-                                    ))
-                                    .size(12.0)
-                                    .color(Color32::from_rgb(0x26, 0x26, 0x26)),
-                                );
-                            });
+                        // 百分比：浅灰底签，不是可点区域，所以不套按钮样式（不描边、不响应悬停），
+                        // 只把高度对齐到相邻按钮，读数不跳行。
+                        // 浮窗背后是图片本身，纯文字压图时浅图看不清白字、深图看不清暗字。
+                        let txt = format!("{}%", (cur_scale / unit * 100.0).round() as i32);
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        let fg = Color32::from_rgb(0x26, 0x26, 0x26);
+                        let galley = ui.painter().layout_no_wrap(txt, font, fg);
+                        let pad = ui.spacing().button_padding;
+                        let size = vec2(galley.size().x + pad.x * 2.0, btn_h);
+                        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                        ui.painter()
+                            .rect_filled(rect, egui::CornerRadius::same(4), Color32::from_rgb(0xDC, 0xDC, 0xDC));
+                        ui.painter().galley(
+                            pos2(
+                                rect.center().x - galley.size().x * 0.5,
+                                rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            fg,
+                        );
                         if ui.button("关闭").clicked() {
                             close = true;
                         }
@@ -3831,13 +3869,16 @@ impl App {
                 hl.retain(|&(a, b, _, _, _)| !(a == n.a && b == n.b));
                 hl.push((n.a, n.b, n.color, n.style, !n.text.is_empty()));
             }
-            let reader = match &mut self.reader {
-                Some(r) => r,
+            let scale = ppp;
+            // 先把视口与缓存键定下来，再放开 reader 的借用：下面的缓存命中要改
+            // `page_cache`（命中会把条目挪到队尾），得独占整个 self。
+            let key = match self.reader.as_mut() {
+                Some(r) => {
+                    r.set_viewport(w * z, h * z);
+                    canvas_key(r, self.settings.theme_key(), &hl, scale)
+                }
                 None => return,
             };
-            reader.set_viewport(w * z, h * z);
-            let scale = ppp;
-            let key = canvas_key(reader, self.settings.theme_key(), &hl, scale);
             // 缺图的那一版画布还留着，但后台已经交过新图（代数变了）：重画一次补图。
             let stale = match self.canvas_missing {
                 Some(g) => self.renderer.as_ref().map(|r| r.img_gen()) != Some(g),
@@ -3845,14 +3886,9 @@ impl App {
             };
             if self.canvas.is_some() && self.canvas_key == Some(key) && !stale {
                 (None, key, None, self.canvas_missing)
-            } else if let Some(tex) = self
-                .page_cache
-                .iter()
-                .find(|(k, _)| *k == key)
-                .map(|(_, t)| t.clone())
-            {
+            } else if let Some(tex) = self.cached_page(key) {
                 // 预渲染缓存里正好有这一页：直接拿来当画布，整页重绘省了。
-                // 缓存条目保留：翻回去时还要用，不能因为这次显示就摘掉。
+                // 缓存条目保留（命中已挪到队尾）：翻回去时还要用，不能摘掉。
                 (None, key, Some(tex), None)
             } else if self.canvas.is_some()
                 && self.typo_at > 0.0
@@ -3864,6 +3900,10 @@ impl App {
                 // `TYPO_DEFER` 之后还没成品（后台画崩 / 线程不在）才同步兜底画一次。
                 (None, key, None, self.canvas_missing)
             } else {
+                let reader = match self.reader.as_mut() {
+                    Some(r) => r,
+                    None => return,
+                };
                 let renderer = match &mut self.renderer {
                     Some(r) => r,
                     None => return,
@@ -3959,14 +3999,37 @@ impl App {
         }
 
         // 跟手翻页需要邻页纹理：手势开始时渲染一次并缓存在 Flip 里。
-        if self.flip.as_ref().map(|f| f.tex.is_none()).unwrap_or(false) {
+        if self.flip.as_ref().is_some_and(|f| f.tex.is_none()) {
             self.ensure_flip_tex(ui.ctx(), (w * z).round().max(1.0), (h * z).round().max(1.0), ppp);
+        } else if self
+            .flip
+            .as_ref()
+            .is_some_and(|f| f.alt.is_none() && f.target.is_none())
+        {
+            // 反方向邻页的成品晚一两帧才回来：每帧补试一次，换向时纹理已经在手。
+            self.retry_flip_alt(ppp);
         }
 
         let mut closing = false;
         let mut flip_turn: Option<(i8, usize, Option<usize>)> = None;
         if let Some(tex) = &self.canvas {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+            // 纹理和屏幕像素对齐：整页纹理是按「点 × 缩放 × 像素比」渲染出来的，
+            // 显示矩形只要落在半像素上，双线性采样就会把相邻两个纹素各取一半，
+            // 整页正文一起发虚（拖动时尤其明显）。这里按纹理像素尺寸反算显示矩形，
+            // 并贴到物理像素网格：一个纹素正好铺满一颗物理像素，字才是锐的。
+            let unit = 1.0 / ui.ctx().pixels_per_point().max(1.0);
+            let snap = |v: f32| (v / unit).round() * unit;
+            let tsz = tex.resolution();
+            let tw_pt = tsz[0] as f32 * unit;
+            let th_pt = tsz[1] as f32 * unit;
+            // 缓存里的旧纹理尺寸可能和当前画布对不上（改过侧栏宽度、缩放刚变）：
+            // 对得上（差不到一像素）就按纹理尺寸贴，否则退回拉伸到画布矩形。
+            let fit = (tw_pt - w).abs() < 1.0 && (th_pt - h).abs() < 1.0;
+            let prect = Rect::from_min_size(
+                pos2(snap(rect.left()), snap(rect.top())),
+                if fit { vec2(tw_pt, th_pt) } else { vec2(w, h) },
+            );
             let now = ui.input(|i| i.time);
             let mut dx = 0.0f32;
             let mut dy = 0.0f32;
@@ -4046,7 +4109,7 @@ impl App {
                 }
             }
             if let Some((dir, fx)) = flip_now {
-                self.paint_flip(ui, rect, dir, fx, uv, tint);
+                self.paint_flip(ui, prect, dir, fx, uv, tint);
             } else {
                 // 上下过伸时露出的底衬用固定的 iReader 浅灰，不跟随主题纸色：
                 // 跟随纸色的话夜间是黑底黑字、日间是纸色叠纸色，过伸完全看不出来。
@@ -4062,11 +4125,12 @@ impl App {
                         .with_clip_rect(rect.intersect(ui.clip_rect()))
                         .rect_filled(rect, 0.0, over_bg);
                 }
+                // 位移同样贴到物理像素网格：半像素的平移会让整页采样落在两个纹素中间。
                 ui.painter()
-                    .with_clip_rect(rect.intersect(ui.clip_rect()))
+                    .with_clip_rect(prect.intersect(ui.clip_rect()))
                     .image(
                         tex.id(),
-                        rect.translate(vec2(dx, dy + voff)),
+                        prect.translate(vec2(snap(dx), snap(dy + voff))),
                         uv,
                         tint,
                     );
@@ -4074,13 +4138,13 @@ impl App {
             // 仿真翻页（跨章兜底）：斜向折痕从翻页方向扫过整页，和跟手翻页同一套卷边观感。
             if let Some((dir, e)) = curl {
                 let d: i8 = if dir > 0.0 { 1 } else { -1 };
-                let band_w = (rect.width() * 0.11).max(10.0);
-                let rows = ((rect.height() / 4.0) as usize).clamp(24, 160);
+                let band_w = (prect.width() * 0.11).max(10.0);
+                let rows = ((prect.height() / 2.0) as usize).clamp(48, 320);
                 let mut mesh = egui::Mesh::default();
                 for i in 0..=rows {
                     let yn = i as f32 / rows as f32;
-                    let y = rect.top() + rect.height() * yn;
-                    let fold = fold_x(rect, d, e, yn, 1.0);
+                    let y = prect.top() + prect.height() * yn;
+                    let fold = fold_x(prect, d, e, yn, 1.0);
                     mesh.colored_vertex(pos2(fold, y), Color32::from_black_alpha(150));
                     mesh.colored_vertex(
                         pos2(fold + d as f32 * band_w, y),
@@ -4092,14 +4156,14 @@ impl App {
                     mesh.indices
                         .extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
                 }
-                let cp = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+                let cp = ui.painter().with_clip_rect(prect.intersect(ui.clip_rect()));
                 cp.add(egui::Shape::mesh(mesh));
                 let crease: Vec<Pos2> = (0..=rows)
                     .map(|i| {
                         let yn = i as f32 / rows as f32;
                         pos2(
-                            fold_x(rect, d, e, yn, 1.0),
-                            rect.top() + rect.height() * yn,
+                            fold_x(prect, d, e, yn, 1.0),
+                            prect.top() + prect.height() * yn,
                         )
                     })
                     .collect();
@@ -4595,15 +4659,23 @@ impl App {
                 let w_pt = resp.rect.width().max(1.0);
                 let dx_pt = dx / z;
                 // 一次按压内可以换方向：拖回起手点、再反向拉出判定距离后，
-                // 丢掉当前这半页动画，按新方向重新起手，左右来回拖都能跟手。
-                if let Some(f) = &self.flip {
+                // 翻页方向跟着手指走，左右来回拖都能跟手。
+                if let Some(f) = &mut self.flip {
                     let back = if f.dir > 0 {
-                        dx > FLIP_SLOP
+                        dx > FLIP_BACK_SLOP
                     } else {
-                        dx < -FLIP_SLOP
+                        dx < -FLIP_BACK_SLOP
                     };
                     if back {
-                        self.flip = None;
+                        // 换向只翻方向、对调两侧已画好的邻页纹理，不丢弃整个手势：
+                        // 早先这里直接 `flip = None`，反向那一页的纹理跟着一起扔，
+                        // 下一帧要在 UI 线程上整页重画一次（60~90ms），
+                        // 三页之间来回拖就会一顿一顿。
+                        f.dir = -f.dir;
+                        std::mem::swap(&mut f.tex, &mut f.alt);
+                        f.wait = None;
+                        f.release = None;
+                        self.nav_dir = f.dir;
                     }
                 }
                 let dir = match &self.flip {
@@ -4629,6 +4701,7 @@ impl App {
                                 dx: 0.0,
                                 release: None,
                                 tex: None,
+                                alt: None,
                                 wait: None,
                                 from: reader.page,
                                 corner: if hn >= 0.5 { 1.0 } else { 0.0 },
@@ -4965,6 +5038,7 @@ impl App {
             dx: 0.0,
             release: Some((0.0, t, -(dir as f32) * w, FLIP_SECS)),
             tex: None,
+            alt: None,
             wait: None,
             from: cur_page,
             // 点按 / 键盘 / 滚轮没有起手位置，默认从底角卷起。
@@ -5022,6 +5096,7 @@ impl App {
             dx: 0.0,
             release: Some((0.0, t, -(dir as f32) * w, FLIP_SECS)),
             tex: None,
+            alt: None,
             wait: None,
             from: cur_page,
             corner: 1.0,
@@ -5091,26 +5166,49 @@ impl App {
     }
 
     /// 缓存里的邻页纹理（键命中就直接复用，省掉一次整页重绘）。
-    fn cached_page(&self, key: u64) -> Option<egui::TextureHandle> {
-        self.page_cache
-            .iter()
-            .find(|(k, _)| *k == key)
-            .map(|(_, t)| t.clone())
+    /// 命中时把条目挪到队尾：淘汰按「最久没用的先走」，刚看过的那几页
+    /// 不会被紧接着的预载成品挤掉（否则来回拖时反向那一页正好已被淘汰，
+    /// 只能现场整页重画，手感就是一顿）。
+    fn cached_page(&mut self, key: u64) -> Option<egui::TextureHandle> {
+        let pos = self.page_cache.iter().position(|(k, _)| *k == key)?;
+        let (k, t) = self.page_cache.remove(pos);
+        let tex = t.clone();
+        self.page_cache.push((k, t));
+        Some(tex)
     }
 
-    /// 缓存页纹理上限：一页整屏纹理按 1080p 算约 8MB，
-    /// 16 页 ≈ 128MB，连续彩页往回翻十几页也够用，再往前才淘汰最旧的。
-    const CACHE_PAGES: usize = 16;
+    /// 缓存页纹理的页数上限：来回拖 + 预载窗口几页，8 页就够用。
+    const CACHE_PAGES: usize = 8;
+    /// 页纹理的字节上限（RGBA）。1080p 一页约 8MB，8 页约 64MB；
+    /// 高 DPI 屏一页能到 24MB，只按页数卡会吃到几百兆，所以再按字节兜一道底。
+    const CACHE_BYTES: usize = 96 << 20;
 
-    /// 存一页纹理进缓存：已存在就不重复占位；满了淘汰最旧的那一页。
+    /// 缓存是否还需要再淘汰一页：超页数，或超字节且不止一页。
+    /// 「不止一页」这半句是必须的：刚画好的那一页刚入队就被自己的字节数挤掉，
+    /// 等于每帧都白画一遍——高 DPI 屏一页 24MB，单页超限时也只能留着它。
+    fn cache_over(len: usize, bytes: usize) -> bool {
+        len > Self::CACHE_PAGES || (bytes > Self::CACHE_BYTES && len > 1)
+    }
+
+    /// 存一页纹理进缓存：已存在就不重复占位；超页数 / 超字节就淘汰最旧的。
     fn put_cache(&mut self, key: u64, tex: egui::TextureHandle) {
         if self.page_cache.iter().any(|(k, _)| *k == key) {
             return;
         }
-        if self.page_cache.len() >= Self::CACHE_PAGES {
-            drop(self.page_cache.remove(0));
-        }
         self.page_cache.push((key, tex));
+        let mut bytes: usize = self
+            .page_cache
+            .iter()
+            .map(|(_, t)| {
+                let s = t.resolution();
+                s[0] * s[1] * 4
+            })
+            .sum();
+        while Self::cache_over(self.page_cache.len(), bytes) {
+            let (_, old) = self.page_cache.remove(0);
+            let s = old.resolution();
+            bytes = bytes.saturating_sub(s[0] * s[1] * 4);
+        }
     }
 
     /// 把当前画布纹理存回缓存：刚翻过去的那一页已经在显存里，
@@ -5120,12 +5218,16 @@ impl App {
         if self.canvas_missing.is_some() {
             return;
         }
-        if let (Some(tex), Some(key)) = (&self.canvas, self.canvas_key) {
-            // 这一页可能已经在缓存里，那就别再挤掉另一页的纹理。
-            if self.cached_page(key).is_some() {
-                return;
-            }
-            self.put_cache(key, tex.clone());
+        let key = match self.canvas_key {
+            Some(k) => k,
+            None => return,
+        };
+        // 这一页可能已经在缓存里（命中会把它挪到队尾），那就别再挤掉另一页的纹理。
+        if self.cached_page(key).is_some() {
+            return;
+        }
+        if let Some(tex) = self.canvas.clone() {
+            self.put_cache(key, tex);
         }
     }
 
@@ -5289,8 +5391,9 @@ impl App {
         const BEHIND: i32 = 3;
         const PER_CALL: usize = 8;
         let theme = self.settings.theme();
-        let ahead = if self.nav_dir >= 0 { AHEAD } else { BEHIND };
-        let behind = if self.nav_dir >= 0 { BEHIND } else { AHEAD };
+        // 窗口跟着翻页方向走：`fwd` 是手指正翻向的那一侧，永远拿宽窗口。
+        // 早先这里按 nav_dir 互换两个宽度，回翻时宽窗口反而给了「翻回去的那一侧」，
+        // 手指真正去的方向只剩 3 页，回翻彩页就只能一路追着解码。
         let (srcs, ch) = {
             let reader = match self.reader.as_ref() {
                 Some(r) => r,
@@ -5305,12 +5408,12 @@ impl App {
             // 按「下一张要显示的先后」排队：手指正翻向的那一页图排最前，
             // 反方向那几页排在后面。距离一样时顺序取当前翻页方向，
             // 快速连翻时解码线程才不会把时间花在刚翻过去的那几页上。
-            let mut pages: Vec<(i32, u8)> = Vec::with_capacity((ahead + behind) as usize + 1);
+            let mut pages: Vec<(i32, u8)> = Vec::with_capacity((AHEAD + BEHIND) as usize + 1);
             pages.push((cur, 0));
             let (fwd, bwd) = if self.nav_dir >= 0 { (1, -1) } else { (-1, 1) };
             let mut prio = 1u8;
-            for dist in 1..=(ahead.max(behind)) {
-                for (dir, limit) in [(fwd, ahead), (bwd, behind)] {
+            for dist in 1..=AHEAD.max(BEHIND) {
+                for (dir, limit) in [(fwd, AHEAD), (bwd, BEHIND)] {
                     if dist > limit {
                         continue;
                     }
@@ -5582,10 +5685,13 @@ impl App {
             let key = page_key(reader, top, None, self.settings.theme_key(), &hl, scale);
             (top, range, key, hl)
         };
+        // 反方向邻页的缓存键（同章内才有）：来回拖换向时用它的缓存兜底。
+        let alt_key = self.flip_alt_key(dir, scale, &hl);
         if let Some(tex) = self.cached_page(key) {
             if let Some(f) = &mut self.flip {
                 f.tex = Some(tex);
             }
+            self.fill_flip_alt(alt_key);
             return;
         }
         // 这一页的插图还在后台解码：先不重排正文，等图落地（交付代数变了）再画一次。
@@ -5598,6 +5704,29 @@ impl App {
             if wk == key && wg == gen && busy {
                 return;
             }
+        }
+        // 手指还压在屏上：这一页交给后台线程画，UI 线程绝不在拖动中现场整页绘制。
+        // 现场画一页要 60~90ms，正好卡在「拖出去再拖回来」那一下上；
+        // 后台画好之前先露纸面（滑动是邻页留白、仿真是一层纸色），一两帧就补上。
+        if self.flip.as_ref().is_some_and(|f| f.release.is_none()) {
+            let queued = self
+                .prefetcher
+                .as_ref()
+                .is_some_and(|p| p.queued.contains(&key));
+            let submitted = !queued
+                && self.submit_page_job(
+                    dir as i32,
+                    1,
+                    w_px,
+                    h_px,
+                    scale,
+                    self.settings.theme_key(),
+                );
+            if queued || submitted {
+                ctx.request_repaint();
+                return;
+            }
+            // 后台排不进去（队列满 / 预载线程不在）：只能现场画，否则这一页永远不出现。
         }
         let name = format!(
             "flip_{}",
@@ -5619,6 +5748,56 @@ impl App {
         if let Some(f) = &mut self.flip {
             f.tex = Some(tex);
         }
+        self.fill_flip_alt(alt_key);
+    }
+
+    /// 反方向邻页的缓存键（同章内才有）：来回拖换向时用它的缓存兜底。
+    fn flip_alt_key(
+        &self,
+        dir: i8,
+        scale: f32,
+        hl: &[(usize, usize, [u8; 3], u8, bool)],
+    ) -> Option<u64> {
+        let r = self.reader.as_ref()?;
+        let t = r.page as i32 - dir as i32;
+        if t < 0 || t as usize >= r.page_count() {
+            return None;
+        }
+        let (atop, _) = r.page_frame(t as usize)?;
+        Some(page_key(r, atop, None, self.settings.theme_key(), hl, scale))
+    }
+
+    /// 反方向邻页的纹理已在缓存里就直接挂到 `flip.alt`：
+    /// 一次按压里换向时不用等预载、也不用现场重画。
+    fn fill_flip_alt(&mut self, key: Option<u64>) {
+        if self.flip.as_ref().is_some_and(|f| f.alt.is_some()) {
+            return;
+        }
+        let key = match key {
+            Some(k) => k,
+            None => return,
+        };
+        if let Some(tex) = self.cached_page(key) {
+            if let Some(f) = &mut self.flip {
+                f.alt = Some(tex);
+            }
+        }
+    }
+
+    /// 反方向邻页还没落位时每帧补试一次：来回拖换向的那一刻纹理已经备好，
+    /// 就不用等 UI 线程现场画（那一下 60~90ms，正是「拖回来卡一下」的来源）。
+    /// 只在同章内补：跨章邻页由 `ensure_chapter_flip_tex` 自己管。
+    fn retry_flip_alt(&mut self, scale: f32) {
+        let dir = match &self.flip {
+            Some(f) if f.alt.is_none() && f.target.is_none() => f.dir,
+            _ => return,
+        };
+        let hl = match self.reader.as_ref() {
+            Some(r) => self.notes.ranges(&self.cur_key, r.chapter),
+            None => return,
+        };
+        let key = self.flip_alt_key(dir, scale, &hl);
+        self.fill_flip_alt(key);
     }
 
     /// 跨章跟手翻页：露出邻章的首页 / 末页纹理（和邻章预载共用同一套版面与缓存键）。
@@ -5717,7 +5896,10 @@ impl App {
                 if (d.chapter as i64 - ch as i64).abs() > 1 {
                     continue;
                 }
-            } else if d.page != usize::MAX && (d.page as i64 - pg as i64).abs() > 6 {
+            } else if d.page != usize::MAX && (d.page as i64 - pg as i64).abs() > 4 {
+                // 阈值比预载窗口（±3 页）多留一页：快速连翻时在途任务会晚几帧到，
+                // 落在窗口外的成品对下一次翻页没有用，收下来只会把缓存里
+                // 真正要显示的那几页挤掉，白占一次整屏纹理上传。
                 continue;
             }
             // 这一页已经在缓存里：不必再传一次纹理。
@@ -5857,6 +6039,59 @@ impl App {
         ok
     }
 
+    /// 诊断：`SUMIRE_MEM=1` 时每 2 秒打印一次内存构成。
+    /// 堆占用来自全局计数分配器；纹理占用按分辨率反算——那部分在显存里，
+    /// 堆计数器看不到，只能单独记账。
+    pub(crate) fn mem_report(&mut self) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = self.ctx.input(|i| i.time);
+        let last = LAST.load(Ordering::Relaxed) as f64 / 1000.0;
+        if last != 0.0 && now - last < 2.0 {
+            return;
+        }
+        LAST.store((now * 1000.0) as u64, Ordering::Relaxed);
+        // egui 是响应式的：没有输入就没有帧，采样也就停了。诊断期间每 2 秒自唤醒一次。
+        self.ctx.request_repaint_after(std::time::Duration::from_secs(2));
+        let tex_mb = |t: &egui::TextureHandle| {
+            let s = t.resolution();
+            (s[0] * s[1] * 4) as f64 / (1 << 20) as f64
+        };
+        let (heap, peak) = crate::mem_heap();
+        let img = self
+            .renderer
+            .as_ref()
+            .map(|r| r.store.usage())
+            .unwrap_or((0, 0));
+        let pages: f64 = self.page_cache.iter().map(|(_, t)| tex_mb(t)).sum();
+        let canvas = self.canvas.as_ref().map(tex_mb).unwrap_or(0.0);
+        let covers: f64 = self
+            .covers
+            .values()
+            .filter_map(|c| c.as_ref())
+            .map(tex_mb)
+            .sum();
+        let theme: f64 = self
+            .theme_tex
+            .iter()
+            .filter_map(|c| c.as_ref())
+            .map(tex_mb)
+            .sum();
+        eprintln!(
+            "mem: heap {:.1}MB (峰 {:.1}MB) | 插图 {:.1}MB/{} | 页缓存 {:.1}MB/{} | 画布 {:.1}MB | 封面 {:.1}MB/{} | 主题图 {:.1}MB",
+            heap as f64 / (1 << 20) as f64,
+            peak as f64 / (1 << 20) as f64,
+            img.0 as f64 / (1 << 20) as f64,
+            img.1,
+            pages,
+            self.page_cache.len(),
+            canvas,
+            covers,
+            self.covers.len(),
+            theme,
+        );
+    }
+
     /// 空闲帧预渲染邻页：翻页起手 / 落位直接复用缓存纹理，动画不再掉帧。
     /// 拖动翻页期间也继续补页：手指在屏上时下一帧就可能要翻，停手才补就晚了。
     /// 页面本身交给预载线程画，UI 线程每帧只下发任务 + 回收一两张成品纹理。
@@ -5956,19 +6191,21 @@ impl App {
         // 它必须排在最前；不按方向排序的话，快速回翻会一直等着「前方」那几页
         // 画完，真正要露出的彩页反而排在后面——翻到 11 页往回滚还看到加载动作，
         // 就是这么来的。
-        // 窗口开到 ±5 页：工作线程画一页彩页要 100ms 上下，快速连翻五下就到头了，
-        // 只排前后三页的话第五下开始就得现场画。
-        let mut deltas: Vec<i32> = Vec::with_capacity(10);
+        // 窗口按缓存页数定：停手时 ±3 页（工作线程画一页彩页要 100ms 上下，
+        // 快速连翻三下就到头了）；拖动中只排最近两页——来回拖时后台成品太多，
+        // 会把你马上要用的那页挤出缓存，UI 线程也得不停回收纹理，帧时间就抖。
+        let win = if dragging { 2 } else { 3 };
+        let mut deltas: Vec<i32> = Vec::with_capacity((win * 2) as usize);
         let (ahead, back) = if self.nav_dir >= 0 { (1, -1) } else { (-1, 1) };
-        for d in 1..=5 {
+        for d in 1..=win {
             deltas.push(ahead * d);
         }
-        for d in 1..=5 {
+        for d in 1..=win {
             deltas.push(back * d);
         }
         let mut submitted = 0;
         for (rank, delta) in deltas.into_iter().enumerate() {
-            // 优先级 = 在「下一张要显示」的顺序里的名次：1 最近，10 最远。
+            // 优先级 = 在「下一张要显示」的顺序里的名次：1 最近，越大越远。
             let prio = (rank as u8) + 1;
             if self.submit_page_job(delta, prio, w_px, h_px, ppp, theme_key) {
                 submitted += 1;
@@ -6083,8 +6320,9 @@ impl App {
             Some(t) => p.image(t.id(), rect, uv, Color32::WHITE),
             None => p.rect_filled(rect, 0.0, blank),
         };
-        // 折痕是斜线，采样太粗会看到台阶；按页面高度取行数，斜边才平滑。
-        let rows = ((rect.height() / 4.0) as usize).clamp(24, 160);
+        // 折痕是斜线，mesh 的边不做抗锯齿：行距压到 2 点以内，斜边与渐变的
+        // 台阶才看不出来（之前 4 点一行，斜边上就是一格一格的锯齿）。
+        let rows = ((rect.height() / 2.0) as usize).clamp(48, 320);
         let y_at = |i: usize| rect.top() + rect.height() * (i as f32 / rows as f32);
         let fold_at = |i: usize| {
             let yn = i as f32 / rows as f32;
@@ -6107,6 +6345,19 @@ impl App {
         let out = dir as f32;
         // 起手瞬间纸张还没真的掀起来，阴影与高光随进度淡入，避免边缘突然出现暗带。
         let shade = (prog * 4.0).min(1.0);
+        // 卷起的纸背：掀起来的是一整张纸，不是一条纸边。纸背宽度跟着「掀了多少」
+        // 变化——起手瞬间只在角上折起一小片，翻到一半整张纸立起来最宽，快翻完再收回。
+        let lift = ((prog * 3.0).min(1.0)) * (((1.0 - prog) * 3.0).min(1.0));
+        let paper = if th.dark {
+            mix(blank, Color32::from_rgb(255, 255, 255), 0.07)
+        } else {
+            mix(blank, Color32::from_rgb(0, 0, 0), 0.04)
+        };
+        // 最宽约页面宽度的三成：比原来那条 5% 的细边真实得多，又不会盖掉大半张邻页。
+        let curl_max = w * 0.30 * lift;
+        // 沿折痕方向宽度也变：起手角那头卷得最多，另一头卷得少，纸是斜着掀起来的。
+        let cw_at = |yn: f32| curl_max * (0.45 + 0.55 * (1.0 - (corner - yn).abs()));
+        let curl = curl_max > 0.5;
         // 卷起的纸在邻页上投下的阴影：贴着折痕，向外渐隐。
         band(
             out,
@@ -6114,6 +6365,29 @@ impl App {
             Color32::from_black_alpha((120.0 * shade) as u8),
             Color32::from_black_alpha(0),
         );
+        // 纸背投在邻页上的影子：从纸底下往外淡出。内侧硬边压在纸背下面，
+        // 露出来的只有渐隐的那一段，边缘才不会是一道硬台阶。
+        if curl {
+            let mut drop = egui::Mesh::default();
+            for i in 0..=rows {
+                let (fold, y, yn) = fold_at(i);
+                let cw = cw_at(yn);
+                drop.colored_vertex(
+                    pos2(fold + out * (cw - 3.0), y),
+                    Color32::from_black_alpha((70.0 * shade) as u8),
+                );
+                drop.colored_vertex(
+                    pos2(fold + out * (cw + w * 0.10), y),
+                    Color32::from_black_alpha(0),
+                );
+            }
+            for i in 0..rows {
+                let a = (i * 2) as u32;
+                drop.indices
+                    .extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
+            }
+            p.add(egui::Shape::mesh(drop));
+        }
         // 还没被卷走的当前页：折痕是斜的，逐行按折痕截断纹理。
         // 边缘多给半像素，和阴影带交叠，避免两条 mesh 接缝漏出一条虚线。
         let mut page = egui::Mesh {
@@ -6152,85 +6426,46 @@ impl App {
             Color32::from_black_alpha((70.0 * shade) as u8),
             Color32::from_black_alpha(0),
         );
-        // 卷起的纸背：掀起来的是一整张纸，不是一条纸边。纸背宽度跟着「掀了多少」
-        // 变化——起手瞬间只在角上折起一小片，翻到一半整张纸立起来最宽，快翻完再收回。
-        let lift = ((prog * 3.0).min(1.0)) * (((1.0 - prog) * 3.0).min(1.0));
-        let paper = if th.dark {
-            mix(blank, Color32::from_rgb(255, 255, 255), 0.07)
-        } else {
-            mix(blank, Color32::from_rgb(0, 0, 0), 0.04)
-        };
-        // 最宽约页面宽度的三成：比原来那条 5% 的细边真实得多，又不会盖掉大半张邻页。
-        let curl_max = w * 0.30 * lift;
-        // 沿折痕方向宽度也变：起手角那头卷得最多，另一头卷得少，纸是斜着掀起来的。
-        let cw_at = |yn: f32| curl_max * (0.45 + 0.55 * (1.0 - (corner - yn).abs()));
-        if curl_max > 0.5 {
+        if curl {
             // 纸背是素纸：翻过去的那一面不印字，只给纸色与明暗。之前把正文镜像过来
             // 贴上去，看起来像同一页叠印了两遍，掀起来的那张纸反而分不清正反。
-            // 横截面给三段（贴折痕 / 中段 / 外沿），明暗从亮到暗，纸的弯曲才有体积感。
+            // 横截面按「卷起的圆筒」打光：贴折痕处背光、中段迎光最亮、外沿折向背面
+            // 重新变暗并渐隐到全透明。原先整条纸背是一个平涂的实色块（越靠外沿越暗，
+            // 最后一档才透明），翻起来就是「一坨颜色」；分成十档打光之后纸背有了
+            // 弧度和厚度，斜边也由硬台阶变成渐变，锯齿一并消失。
+            const SLICES: usize = 10;
+            let dark = mix(paper, Color32::from_rgb(0, 0, 0), 0.32);
+            let lit = mix(paper, Color32::from_rgb(255, 255, 255), 0.14);
+            // 明暗只跟横截面位置有关：整页共用一份色阶，逐行只换宽度。
+            let mut tone: [Color32; SLICES + 1] = [Color32::TRANSPARENT; SLICES + 1];
+            for (k, c) in tone.iter_mut().enumerate() {
+                let t = k as f32 / SLICES as f32;
+                let lum = (std::f32::consts::PI * t).sin().powf(0.7);
+                let base = mix(dark, lit, lum);
+                // 纸背略透：透出底下的邻页一点点，比一整块实色更像纸。
+                // 外沿最后一小段收到全透明，斜边才不会留一道硬边。
+                let a = ((1.0 - t) / 0.22).clamp(0.0, 1.0);
+                let alpha = (0.94 * a * 255.0).round() as u8;
+                *c = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
+            }
             let mut back = egui::Mesh::default();
             for i in 0..=rows {
                 let (fold, y, yn) = fold_at(i);
                 let cw = cw_at(yn);
-                back.colored_vertex(pos2(fold, y), mix(paper, Color32::from_rgb(0, 0, 0), 0.04));
-                back.colored_vertex(
-                    pos2(fold + out * cw * 0.55, y),
-                    mix(paper, Color32::from_rgb(0, 0, 0), 0.16),
-                );
-                back.colored_vertex(
-                    pos2(fold + out * cw, y),
-                    mix(paper, Color32::from_rgb(0, 0, 0), 0.40),
-                );
+                for (k, c) in tone.iter().enumerate() {
+                    let t = k as f32 / SLICES as f32;
+                    back.colored_vertex(pos2(fold + out * cw * t, y), *c);
+                }
             }
             for i in 0..rows {
-                let a = (i * 3) as u32;
-                // 每行三个顶点，两段四边形
-                back.indices.extend_from_slice(&[
-                    a, a + 3, a + 1, a + 1, a + 3, a + 4, a + 1, a + 4, a + 2, a + 2, a + 4, a + 5,
-                ]);
+                let a = (i * (SLICES + 1)) as u32;
+                let b = ((i + 1) * (SLICES + 1)) as u32;
+                for k in 0..SLICES as u32 {
+                    back.indices
+                        .extend_from_slice(&[a + k, b + k, a + k + 1, a + k + 1, b + k, b + k + 1]);
+                }
             }
             p.add(egui::Shape::mesh(back));
-            // 纸背外沿补一条抗锯齿的实线：mesh 的斜边不做抗锯齿，不描边会露出台阶。
-            let edge: Vec<Pos2> = (0..=rows)
-                .map(|i| {
-                    let (fold, y, yn) = fold_at(i);
-                    pos2(fold + out * cw_at(yn), y)
-                })
-                .collect();
-            p.add(egui::Shape::line(edge, egui::Stroke::new(1.2, paper)));
-            // 外沿内侧再压一道细暗线：纸有厚度，边缘不会是一根白线直接切过去。
-            let edge_in: Vec<Pos2> = (0..=rows)
-                .map(|i| {
-                    let (fold, y, yn) = fold_at(i);
-                    pos2(fold + out * (cw_at(yn) - 1.2), y)
-                })
-                .collect();
-            p.add(egui::Shape::line(
-                edge_in,
-                egui::Stroke::new(
-                    1.2,
-                    mix(paper, Color32::from_rgb(0, 0, 0), 0.55),
-                ),
-            ));
-            // 纸背投在邻页上的影子：从外沿往外淡出，让掀起来的纸和下面的页分得开。
-            let mut drop = egui::Mesh::default();
-            for i in 0..=rows {
-                let (fold, y, yn) = fold_at(i);
-                drop.colored_vertex(
-                    pos2(fold + out * cw_at(yn), y),
-                    Color32::from_black_alpha((70.0 * shade) as u8),
-                );
-                drop.colored_vertex(
-                    pos2(fold + out * (cw_at(yn) + w * 0.10), y),
-                    Color32::from_black_alpha(0),
-                );
-            }
-            for i in 0..rows {
-                let a = (i * 2) as u32;
-                drop.indices
-                    .extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
-            }
-            p.add(egui::Shape::mesh(drop));
         }
         // 折痕高光：一条斜细亮线，明确纸被折起的位置，同时抹平接缝处的锯齿。
         let crease: Vec<Pos2> = (0..=rows)
@@ -7758,5 +7993,24 @@ fn collect_toc(
         if has_kids && open {
             collect_toc(book, &n.children, depth + 1, cur, collapsed, out);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 页纹理缓存的双维度淘汰：页数超限必淘汰；字节超限也淘汰，
+    /// 但只剩一页时（单页本身就超预算，高 DPI 屏很常见）必须留着，
+    /// 否则刚画好的那一页会被自己的字节数挤掉，等于每帧白画。
+    #[test]
+    fn page_cache_evicts_by_count_and_bytes() {
+        let over = App::cache_over;
+        let (pages, bytes) = (App::CACHE_PAGES, App::CACHE_BYTES);
+        assert!(!over(1, bytes), "只有一页时不淘汰");
+        assert!(!over(1, bytes * 2), "单页超字节也必须留着");
+        assert!(!over(pages, bytes), "页数与字节都没超");
+        assert!(over(pages + 1, 0), "超页数必淘汰");
+        assert!(over(2, bytes + 1), "超字节且不止一页要淘汰");
     }
 }

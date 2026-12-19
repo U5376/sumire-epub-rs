@@ -382,9 +382,13 @@ impl Reader {
         };
         self.chapter = index;
         let sheet = self.chapter_css(index, &source);
+        crate::mem_stage("chapter_css");
         self.view = text::build_reader_view_with_indent(&source, &sheet, self.indent);
+        crate::mem_stage("build_reader_view");
         self.probe_images();
+        crate::mem_stage("probe_images");
         self.relayout(None);
+        crate::mem_stage("load_chapter 内 relayout");
         self.scroll = 0.0;
         self.page = 0;
         self.sel = None;
@@ -685,6 +689,7 @@ impl Reader {
         });
         let boxes = self.make_boxes();
         let ranges = self.style_ranges();
+        crate::mem_stage("relayout 准备");
         let engine = LayoutEngine::from_arc(self.styles.clone());
         let lay = engine.layout(
             &self.view.text,
@@ -700,6 +705,10 @@ impl Reader {
             self.para_gap,
             &self.view.emph,
         );
+        crate::mem_stage(&format!(
+            "relayout engine.layout ({} 行)",
+            lay.lines.len()
+        ));
         self.layout = Rc::new(lay);
         self.pages_sig = None;
         self.page_counts
@@ -2092,22 +2101,24 @@ mod tests {
         for (p, &top) in tops.iter().enumerate() {
             let ranges = r.layout.page_line_ranges(r.h, r.pad_y());
             let (a, b) = ranges[p];
-            let base = r.layout.lines[a].y_top;
+            let first = &r.layout.lines[a];
+            let base = first.ink_top.unwrap_or(first.y_top);
             let limit = base + limit_h;
             for i in a..b {
                 if i == a {
                     continue;
                 }
                 let l = &r.layout.lines[i];
+                let bottom = l.ink_bottom.unwrap_or(l.y_top + l.height);
                 assert!(
-                    l.y_top + l.height <= limit + 1e-2,
+                    bottom <= limit + 1e-2,
                     "页 {p} 的行 {i} 越过页底: {} > {}",
-                    l.y_top + l.height,
+                    bottom,
                     limit
                 );
             }
-            // 页首行顶相对滚动位置正好是 pad（不超过页高 1/4）
-            let rel = r.layout.lines[a].y_top - top;
+            // 页首墨迹上缘相对滚动位置正好是 pad（不超过页高 1/4）
+            let rel = base - top;
             assert!((rel - pad).abs() < 1e-2, "页 {p} 页首留白 {rel} != {pad}");
         }
     }
@@ -2632,6 +2643,447 @@ mod tests {
         let t1 = std::time::Instant::now();
         let ok = r.preload_neighbor(1);
         println!("preload_neighbor(+1): {ok} {}ms", t1.elapsed().as_millis());
+    }
+
+    /// 临时诊断：真实书「第 11 页快速回翻到第 4 页」这条路径逐页耗时。
+    /// 该区间每章只有 1 页且整页是彩图，回翻等于「跨章 + 换图」连续发生。
+    #[test]
+    #[ignore = "临时诊断：跨章回翻逐页计时"]
+    fn diag_backflip_book_pages() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK_REAL);
+        let book = match Book::open(&p) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
+            Some(f) => f,
+            None => return,
+        };
+        let mut renderer = crate::render::Renderer::new(fonts);
+        let styles = renderer.build_styles(19.0);
+        let mut r = Reader::new(book, styles, 900.0, 1300.0);
+        let mut map: Vec<(usize, usize)> = Vec::new();
+        for ch in 0..r.book.chapters.len() {
+            if !r.load_chapter(ch) {
+                continue;
+            }
+            let n = r.page_count();
+            for pg in 0..n {
+                map.push((ch, pg));
+            }
+        }
+        println!("全书页数={} 章数={}", map.len(), r.book.chapters.len());
+        // 按渲染端完全一致的公式取插图目标像素尺寸（`Frame.scale` = 1.5），
+        // 尺寸对上了渲染才能走 1:1 整行拷贝，否则又会退化成逐像素重采样。
+        let page_imgs = |r: &Reader| -> Vec<(String, u32, u32)> {
+            let mut out = Vec::new();
+            let (a, b) = match r.page_range() {
+                Some(v) => v,
+                None => return out,
+            };
+            for line in r
+                .layout
+                .lines
+                .get(a..=b.min(r.layout.lines.len().saturating_sub(1)))
+                .unwrap_or(&[])
+            {
+                for c in &line.cells {
+                    if let Some(bx) = &c.r#box {
+                        if bx.kind == BoxKind::Image && !bx.src.is_empty() {
+                            let tw = ((c.width.max(1.0) * 1.5).round() as u32).max(1);
+                            let th = (((c.bottom - c.top).max(1.0) * 1.5).round() as u32).max(1);
+                            out.push((bx.src.clone(), tw, th));
+                        }
+                    }
+                }
+            }
+            out
+        };
+        for bp in 0..map.len().min(13) {
+            let (ch, pg) = map[bp];
+            if !r.load_chapter(ch) {
+                continue;
+            }
+            r.goto_page(pg);
+            println!(
+                "  第 {} 页 = ch{} p{} imgs={:?}",
+                bp + 1,
+                ch,
+                pg,
+                page_imgs(&r)
+                    .iter()
+                    .map(|(s, w, h)| format!("{s}({w}x{h})"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        // 从第 11 页往回翻到第 4 页：每页都按真实路径计时
+        // 1) 跨章时 load_chapter（命中预载版面）  2) UI 线程邻章预载
+        // 3) UI 线程读本页插图字节  4) 缺图渲染（动画期间那一帧）
+        // 5) 后台解码 + 缩放  6) 图到位后的整页渲染
+        if map.len() < 11 {
+            return;
+        }
+        r.load_chapter(map[10].0);
+        r.goto_page(map[10].1);
+        for bp in (3..=10).rev() {
+            let (ch, pg) = map[bp];
+            let mut t_ch = 0u128;
+            if r.chapter != ch || r.page != pg {
+                let t0 = std::time::Instant::now();
+                r.load_chapter(ch);
+                r.goto_page(pg);
+                t_ch = t0.elapsed().as_millis();
+            }
+            let t0 = std::time::Instant::now();
+            let _ = r.preload_neighbor(-1);
+            let t_pre = t0.elapsed().as_millis();
+            let srcs = page_imgs(&r);
+            let mut t_zip = 0u128;
+            let mut t_dec = 0u128;
+            for (src, tw, th) in &srcs {
+                let t0 = std::time::Instant::now();
+                let bytes = r.book.read_relative(r.chapter, src);
+                t_zip += t0.elapsed().as_millis();
+                let bytes = match bytes {
+                    Some(b) => b,
+                    None => continue,
+                };
+                let t0 = std::time::Instant::now();
+                let out = crate::render::decode_pixmap_to(&bytes, None, *tw, *th);
+                let dec_ms = t0.elapsed().as_millis();
+                t_dec += dec_ms;
+                let src_dim = crate::render::webp_size(&bytes)
+                    .map(|(w, h)| format!("源 {w}x{h}"))
+                    .unwrap_or_else(|| "非 webp".to_string());
+                let dims = out
+                    .as_ref()
+                    .map(|(p, o)| format!("{}x{} opaque={o}", p.width(), p.height()))
+                    .unwrap_or_else(|| "失败".to_string());
+                println!("    {src}: 解码到 {tw}x{th} 用时 {dec_ms}ms，{src_dim}，出图 {dims}");
+            }
+            let (top, range) = match r.page_frame(pg) {
+                Some(v) => v,
+                None => continue,
+            };
+            let (tw, th) = (900u32, 1300u32);
+            fn frame_of<'a>(
+                r: &'a Reader,
+                top: f32,
+                range: Option<(usize, usize)>,
+                tw: u32,
+                th: u32,
+            ) -> crate::render::Frame<'a> {
+                crate::render::Frame {
+                    layout: &r.layout,
+                    view: &r.view,
+                    theme: crate::render::theme::get(0),
+                    width: tw,
+                    height: th,
+                    scroll: top,
+                    selection: None,
+                    page: range,
+                    scale: 1.5,
+                    highlights: &[],
+                }
+            }
+            let load = |s: &str| r.book.read_relative(r.chapter, s);
+            renderer.async_imgs = true;
+            let t0 = std::time::Instant::now();
+            let fr = frame_of(&r, top, range, tw, th);
+            let _pm = renderer.render(&fr, &load);
+            drop(fr);
+            let t_blank = t0.elapsed().as_millis();
+            let _ = renderer.take_img_missed();
+            // 等后台解码落地再画：第二次渲染才是纯合成，不会把「等图」算进去。
+            renderer.async_imgs = false;
+            let tw0 = std::time::Instant::now();
+            while renderer.img_busy() && tw0.elapsed().as_millis() < 2000 {
+                renderer.poll_images();
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            renderer.poll_images();
+            let t0 = std::time::Instant::now();
+            let fr = frame_of(&r, top, range, tw, th);
+            let _pm = renderer.render(&fr, &load);
+            drop(fr);
+            let t_full = t0.elapsed().as_millis();
+            println!(
+                "  第 {} 页 (ch{} p{}): 切章={t_ch}ms 邻章预载={t_pre}ms 读图={t_zip}ms 解码={t_dec}ms 缺图渲染={t_blank}ms 整页渲染={t_full}ms",
+                bp + 1,
+                ch,
+                pg
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct MemCounters {
+        cb: u32,
+        page_faults: u32,
+        peak_ws: usize,
+        ws: usize,
+        quota_peak_paged: usize,
+        quota_paged: usize,
+        quota_peak_np: usize,
+        quota_np: usize,
+        pagefile: usize,
+        peak_pagefile: usize,
+    }
+
+    #[cfg(windows)]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn K32GetProcessMemoryInfo(h: isize, m: *mut MemCounters, cb: u32) -> i32;
+    }
+
+    /// 本进程（工作集, 峰值工作集），单位 KB。
+    #[cfg(windows)]
+    fn mem_kb() -> (usize, usize) {
+        unsafe {
+            let mut m: MemCounters = std::mem::zeroed();
+            m.cb = std::mem::size_of::<MemCounters>() as u32;
+            let _ = K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb);
+            (m.ws / 1024, m.peak_ws / 1024)
+        }
+    }
+
+    /// 诊断：插图各条解码 / 缩放路径的耗时，以及图片缓存常驻内存。
+    ///
+    /// 两个问题一起量：
+    /// 1. 非 WebP（PNG/JPEG）还走 `image` 纯 Rust 解码 + 自研 Lanczos，值不值得也换 C 库；
+    /// 2. 全书插图按「显示规格 RGBA」常驻要多少内存，`IMG_BUDGET` 够不够。
+    #[test]
+    #[ignore = "耗时与内存基准：cargo test --release -- --ignored --nocapture diag_image_cost_and_mem"]
+    fn diag_image_cost_and_mem() {
+        for path in [BOOK_REAL, BOOK] {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+            let book = match Book::open(&p) {
+                Ok(b) => b,
+                Err(_) => continue,
+            };
+            let name = std::path::Path::new(path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(path);
+            println!("=== {name} ===");
+            let mut db = fontdb::Database::new();
+            db.load_system_fonts();
+            let fonts =
+                match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
+                    Some(f) => f,
+                    None => continue,
+                };
+            let mut renderer = crate::render::Renderer::new(fonts);
+            let styles = renderer.build_styles(19.0);
+            let mut r = Reader::new(book, styles, 900.0, 1300.0);
+            // 收集全书插图及其显示像素尺寸（与渲染端同一公式：逻辑点 × scale 1.5）
+            let mut imgs: Vec<(String, u32, u32, usize)> = Vec::new();
+            let mut pages = 0usize;
+            for ch in 0..r.book.chapters.len() {
+                if !r.load_chapter(ch) {
+                    continue;
+                }
+                let n = r.page_count();
+                pages += n;
+                for pg in 0..n {
+                    r.goto_page(pg);
+                    let (a, b) = match r.page_range() {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let lines = r
+                        .layout
+                        .lines
+                        .get(a..=b.min(r.layout.lines.len().saturating_sub(1)))
+                        .unwrap_or(&[]);
+                    for line in lines {
+                        for c in &line.cells {
+                            if let Some(bx) = &c.r#box {
+                                if bx.kind != BoxKind::Image || bx.src.is_empty() {
+                                    continue;
+                                }
+                                let tw = ((c.width.max(1.0) * 1.5).round() as u32).max(1);
+                                let th = (((c.bottom - c.top).max(1.0) * 1.5).round() as u32).max(1);
+                                match imgs.iter_mut().find(|(s, ..)| *s == bx.src) {
+                                    Some(slot) => {
+                                        if tw as u64 * th as u64 > slot.1 as u64 * slot.2 as u64 {
+                                            slot.1 = tw;
+                                            slot.2 = th;
+                                        }
+                                    }
+                                    None => imgs.push((bx.src.clone(), tw, th, ch)),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let (base_ws, _) = mem_kb();
+            println!(
+                "全书 {pages} 页，插图 {} 张（去重）；基线内存 {:.1}MB",
+                imgs.len(),
+                base_ws as f64 / 1024.0
+            );
+            let (mut t_prod, mut t_dec, mut t_resz) = (0f64, 0f64, 0f64);
+            let (mut b_enc, mut b_full, mut b_disp) = (0usize, 0usize, 0usize);
+            let mut keep: Vec<tiny_skia::Pixmap> = Vec::new();
+            // 最大的那张源图：留一份，用来对比非 WebP 格式的解码代价。
+            let mut biggest: Option<(tiny_skia::Pixmap, u32, u32)> = None;
+            let mut fmt_count: Vec<(String, usize)> = Vec::new();
+            for (src, tw, th, ch) in &imgs {
+                let bytes = match r.book.read_relative(*ch, src) {
+                    Some(b) => b,
+                    None => continue,
+                };
+                b_enc += bytes.len();
+                let t0 = std::time::Instant::now();
+                let prod = crate::render::decode_pixmap_to(&bytes, None, *tw, *th);
+                let d_prod = t0.elapsed().as_secs_f64() * 1000.0;
+                let t0 = std::time::Instant::now();
+                let full = crate::render::decode_pixmap(&bytes, None);
+                let d_dec = t0.elapsed().as_secs_f64() * 1000.0;
+                let t0 = std::time::Instant::now();
+                let resz = full
+                    .as_ref()
+                    .and_then(|pm| crate::render::resize_pixmap(pm, *tw, *th));
+                let d_resz = t0.elapsed().as_secs_f64() * 1000.0;
+                t_prod += d_prod;
+                t_dec += d_dec;
+                t_resz += d_resz;
+                let fmt = crate::render::webp_size(&bytes)
+                    .map(|(w, h)| format!("webp {w}x{h}"))
+                    .unwrap_or_else(|| {
+                        image::guess_format(&bytes)
+                            .map(|f| format!("{f:?}"))
+                            .unwrap_or_else(|_| "?".into())
+                    });
+                let key = fmt.split(' ').next().unwrap_or("?").to_string();
+                match fmt_count.iter_mut().find(|(f, _)| f == &key) {
+                    Some(slot) => slot.1 += 1,
+                    None => fmt_count.push((key, 1)),
+                }
+                if let Some(pm) = full.as_ref() {
+                    b_full += pm.width() as usize * pm.height() as usize * 4;
+                    let area = pm.width() as u64 * pm.height() as u64;
+                    let cur = biggest
+                        .as_ref()
+                        .map(|(p, ..)| p.width() as u64 * p.height() as u64)
+                        .unwrap_or(0);
+                    if area > cur {
+                        biggest = Some((pm.clone(), *tw, *th));
+                    }
+                }
+                if let Some((pm, _)) = prod.as_ref() {
+                    b_disp += pm.width() as usize * pm.height() as usize * 4;
+                }
+                if (*tw as u64) * (*th as u64) > 200_000 {
+                    println!(
+                        "  {src}: {fmt} → {tw}x{th} | 生产路径 {d_prod:.0}ms | 全解码 {d_dec:.0}ms | Lanczos {d_resz:.0}ms（出图 {}）",
+                        if resz.is_some() { "ok" } else { "失败" }
+                    );
+                }
+                if let Some((pm, _)) = prod {
+                    keep.push(pm);
+                }
+            }
+            let (ws_all, peak) = mem_kb();
+            println!(
+                "  合计：生产路径 {t_prod:.0}ms；全解码 {t_dec:.0}ms；Lanczos {t_resz:.0}ms；格式 {:?}",
+                fmt_count
+            );
+            // 非 WebP 路径：把同一张最大源图编码成 PNG / JPEG，量 `image` 解码 + 自研 Lanczos。
+            // 用来判断 PNG/JPEG 是否也值得换 C 库（libjpeg-turbo / spng）。
+            if let Some((big, tw, th)) = biggest {
+                let (bw, bh) = (big.width(), big.height());
+                let rgba = match image::RgbaImage::from_raw(bw, bh, big.data().to_vec()) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let dimg = image::DynamicImage::ImageRgba8(rgba);
+                for (name, fmt) in [("PNG", image::ImageFormat::Png), ("JPEG", image::ImageFormat::Jpeg)] {
+                    let mut buf: Vec<u8> = Vec::new();
+                    let enc = if fmt == image::ImageFormat::Jpeg {
+                        image::DynamicImage::ImageRgb8(dimg.to_rgb8())
+                            .write_to(&mut std::io::Cursor::new(&mut buf), fmt)
+                    } else {
+                        dimg.write_to(&mut std::io::Cursor::new(&mut buf), fmt)
+                    };
+                    if enc.is_err() {
+                        continue;
+                    }
+                    let t0 = std::time::Instant::now();
+                    let full = crate::render::decode_pixmap(&buf, None);
+                    let d_dec = t0.elapsed().as_secs_f64() * 1000.0;
+                    let t0 = std::time::Instant::now();
+                    let _ = full
+                        .as_ref()
+                        .and_then(|pm| crate::render::resize_pixmap(pm, tw, th));
+                    let d_resz = t0.elapsed().as_secs_f64() * 1000.0;
+                    println!(
+                        "  {name} 合成图 {bw}x{bh} → {tw}x{th}：文件 {:.2}MB | 解码 {d_dec:.0}ms | Lanczos {d_resz:.0}ms | 合计 {:.0}ms",
+                        buf.len() as f64 / 1048576.0,
+                        d_dec + d_resz
+                    );
+                }
+            }
+            println!(
+                "  字节量：压缩 {:.1}MB；全尺寸 RGBA {:.1}MB；显示规格 RGBA {:.1}MB（{} 张全留 → 内存 {:.1}MB，峰值 {:.1}MB）",
+                b_enc as f64 / 1048576.0,
+                b_full as f64 / 1048576.0,
+                b_disp as f64 / 1048576.0,
+                keep.len(),
+                ws_all as f64 / 1024.0,
+                peak as f64 / 1024.0
+            );
+            drop(keep);
+            // 真实预载路径：整本逐页渲染一遍（插图走后台解码），看共享缓存实际常驻多少。
+            let t0 = std::time::Instant::now();
+            renderer.async_imgs = true;
+            for ch in 0..r.book.chapters.len() {
+                if !r.load_chapter(ch) {
+                    continue;
+                }
+                let n = r.page_count();
+                for pg in 0..n {
+                    r.goto_page(pg);
+                    let (top, range) = match r.page_frame(pg) {
+                        Some(v) => v,
+                        None => continue,
+                    };
+                    let fr = crate::render::Frame {
+                        layout: &r.layout,
+                        view: &r.view,
+                        theme: crate::render::theme::get(0),
+                        width: 900,
+                        height: 1300,
+                        scroll: top,
+                        selection: None,
+                        page: range,
+                        scale: 1.5,
+                        highlights: &[],
+                    };
+                    let _pm = renderer.render(&fr, &|s| r.book.read_relative(ch, s));
+                    renderer.poll_images();
+                }
+            }
+            let tw0 = std::time::Instant::now();
+            while renderer.img_busy() && tw0.elapsed().as_millis() < 5000 {
+                renderer.poll_images();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            let (b_store, n_store) = renderer.store.usage();
+            let (ws_after, peak2) = mem_kb();
+            println!(
+                "  预载缓存：{n_store} 条 / {:.1}MB；整本渲染 {:.0}ms；内存 {:.1}MB，峰值 {:.1}MB",
+                b_store as f64 / 1048576.0,
+                t0.elapsed().as_millis(),
+                ws_after as f64 / 1024.0,
+                peak2 as f64 / 1024.0
+            );
+        }
     }
 
     /// 长按期间手指轻微抖动（不超过容差）不能打断长按判定。

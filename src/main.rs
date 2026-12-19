@@ -9,7 +9,87 @@ mod text;
 
 use std::io::Read;
 
+/// 诊断用的堆计数分配器：`SUMIRE_MEM=1` 时统计存活字节数与峰值。
+/// 关掉时每次分配只多一次 relaxed 读，不会和计数原子抢同一条缓存行。
+struct CountAlloc;
+
+static MEM_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static MEM_LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static MEM_PEAK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+fn mem_on() -> bool {
+    MEM_ON.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub fn mem_heap_on() -> bool {
+    mem_on()
+}
+
+unsafe impl std::alloc::GlobalAlloc for CountAlloc {
+    unsafe fn alloc(&self, l: std::alloc::Layout) -> *mut u8 {
+        let p = std::alloc::System.alloc(l);
+        if mem_on() && !p.is_null() {
+            let live = MEM_LIVE.fetch_add(l.size(), std::sync::atomic::Ordering::Relaxed) + l.size();
+            MEM_PEAK.fetch_max(live, std::sync::atomic::Ordering::Relaxed);
+        }
+        p
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: std::alloc::Layout) {
+        if mem_on() {
+            MEM_LIVE.fetch_sub(l.size(), std::sync::atomic::Ordering::Relaxed);
+        }
+        std::alloc::System.dealloc(p, l);
+    }
+
+    unsafe fn realloc(
+        &self,
+        p: *mut u8,
+        l: std::alloc::Layout,
+        new: usize,
+    ) -> *mut u8 {
+        let q = std::alloc::System.realloc(p, l, new);
+        if mem_on() && !q.is_null() {
+            if new >= l.size() {
+                let d = new - l.size();
+                let live = MEM_LIVE.fetch_add(d, std::sync::atomic::Ordering::Relaxed) + d;
+                MEM_PEAK.fetch_max(live, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                MEM_LIVE.fetch_sub(l.size() - new, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        q
+    }
+}
+
+#[global_allocator]
+static ALLOC: CountAlloc = CountAlloc;
+
+/// 当前堆占用（字节, 峰值字节）。`SUMIRE_MEM=1` 时才有意义。
+pub fn mem_heap() -> (usize, usize) {
+    (
+        MEM_LIVE.load(std::sync::atomic::Ordering::Relaxed),
+        MEM_PEAK.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+
+/// 打印某个阶段的堆占用。`SUMIRE_MEM=1` 时有效，用来定位内存被谁吃掉。
+pub fn mem_stage(tag: &str) {
+    if !mem_on() {
+        return;
+    }
+    let (live, peak) = mem_heap();
+    eprintln!(
+        "mem: [{tag}] 堆 {:.1}MB (峰 {:.1}MB)",
+        live as f64 / (1 << 20) as f64,
+        peak as f64 / (1 << 20) as f64
+    );
+}
+
 fn main() {
+    if std::env::var_os("SUMIRE_MEM").is_some() {
+        MEM_ON.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && args[1].starts_with("--") {
         match args[1].as_str() {

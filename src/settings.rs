@@ -15,7 +15,9 @@ pub const INDENT_MAX: f32 = 3.0;
 pub const PARA_GAP_MIN: f32 = 0.5;
 pub const PARA_GAP_MAX: f32 = 2.5;
 /// 左右页边距（逻辑像素）。文本到页边的距离是排版属性，不随窗口 / 设备屏幕变化。
-pub const PAD_X_MIN: f32 = 8.0;
+/// 下限与上下边距同口径（页眉页脚文字带占位），两个滑条共用同一区间：
+/// 边距只有一个含义「墨迹到页边的距离」，左右上下才能调成一样宽。
+pub const PAD_X_MIN: f32 = PAGE_BAND;
 pub const PAD_X_MAX: f32 = 96.0;
 /// 页眉 / 页脚文字带的占位高度（逻辑像素）：章节名 13px 贴在页顶 2px、
 /// 页码与时间电量 11px 贴在页底 6px，墨迹各占约 15 / 17px，再留 7px 呼吸间距。
@@ -54,7 +56,7 @@ pub struct TypoPreset {
 
 /// 三档默认排版，分别对应 iReader 的「网文 / 默认 / 清爽」三套样式。
 /// 上下边距从 `PAGE_BAND`（页眉页脚文字带占位）起算，三档都留出与文字带的呼吸间距；
-/// 左右边距按固定像素递增，窗口再宽也不会把正文挤成窄条。
+/// 左右边距取同一个值：三档都让上下左右四边等宽，翻页时正文块在页面上才是正的。
 pub const TYPO_PRESETS: [TypoPreset; 3] = [
     // 网文（web）：LineSpace 0.25 / SectSpace 0.5 / IndentChar 0
     TypoPreset {
@@ -62,7 +64,7 @@ pub const TYPO_PRESETS: [TypoPreset; 3] = [
         spacing: 1.25,
         indent: 0.0,
         para_gap: 0.5,
-        pad_x: 18.0,
+        pad_x: PAGE_BAND,
         pad_y: PAGE_BAND,
     },
     // 默认（def）：LineSpace 0.40 / SectSpace 0.5 / IndentChar 2
@@ -72,7 +74,7 @@ pub const TYPO_PRESETS: [TypoPreset; 3] = [
         indent: 2.0,
         para_gap: 0.5,
         pad_x: 26.0,
-        pad_y: PAGE_BAND + 6.0,
+        pad_y: 26.0,
     },
     // 清爽（fresh）：LineSpace 0.80 / SectSpace 1.0 / IndentChar 2
     TypoPreset {
@@ -81,7 +83,7 @@ pub const TYPO_PRESETS: [TypoPreset; 3] = [
         indent: 2.0,
         para_gap: 1.0,
         pad_x: 34.0,
-        pad_y: PAGE_BAND + 14.0,
+        pad_y: 34.0,
     },
 ];
 pub const UI_SCALE_MIN: f32 = 0.75;
@@ -802,9 +804,10 @@ impl Settings {
         }
         s.theme = s.theme.min(day_len);
         s.night = s.night.min(crate::render::theme::NIGHT.len() as u8 - 1);
-        if ver < 6 {
-            // 边距重标（v5 → v6）：v5 的像素值是按「刚好贴到页边」定的（上下 16 / 20），
-            // 会压到页眉页脚文字带，长条插图尤其明显。改按文字带占位重新起算，
+        if ver < 7 {
+            // 边距重标（v6 → v7）：v6 的上下边距是「从行盒顶算起」的，行顶上方
+            // 还有半个行距的空隙，页顶实际比左右宽出一档（看着就是上下不平均）。
+            // v7 改成与左右同一口径（墨迹到页边的距离），预设档位也随之等宽。
             // 旧值无法判断用户当初的意图，直接回到默认档位。
             let d = Settings::default();
             s.pad_x = d.pad_x;
@@ -822,7 +825,7 @@ impl Settings {
             None => String::new(),
         };
         let txt = format!(
-            "ver=6\nsize={}\nspacing={}\nindent={}\npara_gap={}\nctypo={},{},{},{},{}\ntypo_custom={}\npad_x={}\npad_y={}\ntheme={}\nnight={}\nnight_mode={}\ncustom_bg={},{},{}\ncustom_fg={},{},{}\ntop={}\nswipe_back={}\nzone={}\nui_scale={}\nhl_color={},{},{}\nhl_style={}\nbright={}\nsys_bright={}\nanim={}\nwin={}\nfont={}\ntoc_w={}\ntoc_collapsed={}\n",
+            "ver=7\nsize={}\nspacing={}\nindent={}\npara_gap={}\nctypo={},{},{},{},{}\ntypo_custom={}\npad_x={}\npad_y={}\ntheme={}\nnight={}\nnight_mode={}\ncustom_bg={},{},{}\ncustom_fg={},{},{}\ntop={}\nswipe_back={}\nzone={}\nui_scale={}\nhl_color={},{},{}\nhl_style={}\nbright={}\nsys_bright={}\nanim={}\nwin={}\nfont={}\ntoc_w={}\ntoc_collapsed={}\n",
             self.size,
             self.spacing,
             self.indent,

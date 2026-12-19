@@ -32,6 +32,9 @@ impl Layout {
     }
 
     /// 切页核心：返回 `[(行首下标, 行尾下标(不含))]`。
+    /// 页边距按「墨迹到页边的距离」量：页首留白量到首行墨迹上缘，
+    /// 页底留白量到末行墨迹下缘。早先量的是行盒（行盒顶上方还压着半个行距的空隙），
+    /// 页顶就永远比左右多出那半截，看着上下比左右宽一档。
     fn paginate(&self, height: f32, pad: f32) -> Rc<Vec<(usize, usize)>> {
         if height <= 1.0 || self.lines.is_empty() {
             return Rc::new(Vec::new());
@@ -47,10 +50,15 @@ impl Layout {
         let n = self.lines.len();
         let mut i = 0usize;
         while i < n {
-            let base = self.lines[i].y_top;
+            let base = self.lines[i].ink_top.unwrap_or(self.lines[i].y_top);
             let limit = base + limit_h;
             let mut j = i + 1;
-            while j < n && self.lines[j].y_top + self.lines[j].height <= limit {
+            while j < n {
+                let l = &self.lines[j];
+                let bottom = l.ink_bottom.unwrap_or(l.y_top + l.height);
+                if bottom > limit {
+                    break;
+                }
                 j += 1;
             }
             ranges.push((i, j));
@@ -66,12 +74,16 @@ impl Layout {
         self.paginate(height, pad)
     }
 
-    /// 按行顶切页，返回每页的滚动位置（= 页首行顶上方 pad）。
+    /// 按首行墨迹上缘切页，返回每页的滚动位置（= 页首墨迹上缘上方 pad）。
     pub fn page_tops(&self, height: f32, pad: f32) -> Vec<f32> {
         let p = self.page_pad(height, pad);
         self.paginate(height, pad)
             .iter()
-            .map(|r| (self.lines[r.0].y_top - p).max(0.0))
+            .map(|r| {
+                let l = &self.lines[r.0];
+                let top = l.ink_top.unwrap_or(l.y_top);
+                (top - p).max(0.0)
+            })
             .collect()
     }
 
@@ -193,6 +205,48 @@ mod tests {
         for (k, &t) in tops.iter().enumerate() {
             let p = lay.page_of_y(t + lay.page_pad(h, pad) + 1.0, h, pad);
             assert_eq!(p, k);
+        }
+    }
+
+    /// 页顶 / 页底留白按墨迹算：行盒上下各多出的那半截行距（以及字身 descent）
+    /// 不进页边距，页顶与页底的墨迹留白都正好等于 pad，与左右边距同口径。
+    #[test]
+    fn ink_margins_equal_pad() {
+        let (line_h, lead, desc) = (21.85f32, 2.8f32, 2.0f32);
+        let mut lines = Vec::new();
+        let mut y = 30.0f32;
+        for i in 0..80 {
+            let mut l = Line::default();
+            l.index = i;
+            l.y_top = y;
+            l.height = line_h;
+            l.ink_top = Some(y + lead);
+            l.ink_bottom = Some(y + line_h - lead - desc);
+            y += line_h;
+            lines.push(l);
+        }
+        let lay = Layout::new(lines, 15.0, Arc::new(StyleMap::new()));
+        let (h, pad) = (700.0f32, 30.0f32);
+        let p = lay.page_pad(h, pad);
+        let tops = lay.page_tops(h, pad);
+        let ranges = lay.page_line_ranges(h, pad);
+        assert_eq!(tops.len(), ranges.len());
+        for k in 0..tops.len() {
+            let first = &lay.lines[ranges[k].0];
+            let gap_top = first.ink_top.unwrap() - tops[k];
+            assert!((gap_top - p).abs() < 1e-3, "页顶墨迹留白 {gap_top} != {p}");
+            let last = &lay.lines[ranges[k].1 - 1];
+            if ranges[k].1 - 1 > ranges[k].0 {
+                let gap_bottom = h - (last.ink_bottom.unwrap() - tops[k]);
+                assert!(gap_bottom >= p - 1e-3, "页底墨迹留白 {gap_bottom} < {p}");
+                // 末页后面没有行了，页底留白自然可以更大。
+                if k + 1 < tops.len() {
+                    assert!(
+                        gap_bottom < p + line_h,
+                        "页底还能再放一行却提前切页：{gap_bottom}"
+                    );
+                }
+            }
         }
     }
 }
