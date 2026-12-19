@@ -10,14 +10,26 @@ use crate::library::SortMode;
 use crate::reader::{self, Zone};
 use crate::render::{theme, Frame};
 use crate::settings::{
-    FONT_SIZE_MAX, FONT_SIZE_MIN, SPACING_MAX, SPACING_MIN, UI_SCALE_MAX, UI_SCALE_MIN, ZONE_MAX,
-    ZONE_MIN,
+    FONT_SIZE_MAX, FONT_SIZE_MIN, INDENT_MAX, INDENT_MIN, PAD_STEP, PAD_X_MAX, PAD_X_MIN,
+    PAD_Y_MAX, PAD_Y_MIN, PARA_GAP_MAX, PARA_GAP_MIN, SPACING_MAX, SPACING_MIN, TYPO_PRESETS,
+    UI_SCALE_MAX, UI_SCALE_MIN, ZONE_MAX, ZONE_MIN,
 };
 
+/// 排版滑条「停手」判定：最后一次改动之后安静这么久，才认为拖动结束，
+/// 由后台线程把新排版的当前页画出来替换画布（拖动中只排当前页一张）。
+const TYPO_SETTLE: f64 = 0.12;
+/// 排版改动后 UI 线程最多等这么久：后台还没交出成品（画崩 / 线程不在）就同步兜底画一次。
+/// 只兜底一次，之后的帧继续等缓存命中，避免退回「每帧同步整页绘制」的老路。
+const TYPO_DEFER: f64 = 0.35;
 /// 翻页滑入动画时长（秒）。
 const ANIM_SECS: f64 = 0.22;
+/// 设置面板的页数（0 阅读设置：亮度/字号字体/翻页动画/主题；1 排版：预设+细项；
+/// 2 手势：上滑返回书架）。
+const PANEL_PAGES: usize = 3;
 /// 翻页手势松手后补完（或回弹）的时长（秒）。
-const FLIP_SECS: f64 = 0.24;
+/// 0.24 秒偏急，纸页还没「落下去」就已经换页了；0.28 配合三次缓出，
+/// 前段快、尾段慢，连点时每次都能看清一次完整的翻页。
+const FLIP_SECS: f64 = 0.28;
 /// 进度条跳转后浮窗（带返回按钮）保留的时长（秒）。
 const SEEK_BACK_SECS: f64 = 3.0;
 /// 翻页手势判定：横向位移超过该值才进入跟手翻页（逻辑像素）。
@@ -64,6 +76,20 @@ enum BarAct {
     Bright(f32),
     Font(f32),
     Spacing(f32),
+    /// 首行缩进（全角字符个数）。
+    Indent(f32),
+    /// 段距倍数。
+    ParaGap(f32),
+    /// 左右页边距。
+    PadX(f32),
+    /// 上下页边距。
+    PadY(f32),
+    /// 套用第 i 档排版预设（紧凑 / 标准 / 宽松）。
+    Preset(u8),
+    /// 切到「自定义」排版：恢复上次手动调好的那套值。
+    PresetCustom,
+    /// 系统亮度按钮：开启时忽略亮度滑条，跟随系统亮度。
+    SysBright(bool),
     Theme(u8),
     /// 选择夜间主题（独立于日间主题表）。
     NightTheme(u8),
@@ -199,6 +225,9 @@ pub struct Flip {
     pub from: usize,
     /// 起手时手指靠哪一头：1 = 底角卷起，0 = 顶角卷起。
     pub corner: f32,
+    /// 跳章目标（菜单里的上一章 / 下一章）：落位时直接跳该章首页。
+    /// None 表示普通翻页（go_next / go_prev，章末章首自动跨章）。
+    pub target: Option<usize>,
 }
 
 /// 划线笔记浮窗的编辑状态（区间 + 附注 + 该条划线的颜色与样式）。
@@ -265,8 +294,9 @@ fn slider_row(
     .inner
 }
 
-/// 设置页里「左侧标签 + 右侧数值」的一行滑条（百分比显示）。
-fn slider_row_pct(
+/// 设置页里「左侧标签 + 右侧数值」的一行滑条（像素显示）。
+/// 边距这类固定像素量的滑条给整数像素值，比百分比直观，也和实际生效值一致。
+fn slider_row_px(
     ui: &mut egui::Ui,
     label: &str,
     value: &mut f32,
@@ -282,7 +312,34 @@ fn slider_row_pct(
                     [168.0, 18.0],
                     egui::Slider::new(value, range)
                         .step_by(step)
-                        .custom_formatter(|n, _| format!("{:.0}%", n * 100.0)),
+                        .custom_formatter(|n, _| format!("{} px", n.round() as i32)),
+                )
+                .changed();
+        });
+        changed
+    })
+    .inner
+}
+
+/// 设置页里「左侧标签 + 右侧数值」的一行滑条（百分比显示）。
+fn slider_row_pct(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+    decimals: usize,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(12.0));
+        let mut changed = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            changed = ui
+                .add_sized(
+                    [168.0, 18.0],
+                    egui::Slider::new(value, range)
+                        .step_by(step)
+                        .custom_formatter(move |n, _| format!("{:.*}%", decimals, n * 100.0)),
                 )
                 .changed();
         });
@@ -357,15 +414,20 @@ fn page_key(
         scroll,
         r.w,
         r.h,
+        r.pad_x_px(),
+        r.spacing,
         sel,
         theme_key,
         hl,
         scale,
+        r.typo_epoch(),
     )
 }
 
 /// 按「章节 + 行数 + 滚动 + 视口」组缓存键：预载邻章的页面纹理时当前章还没切过去，
 /// 只能拿预载版面的行数当参数，因此把组键逻辑单独抽出来共用。
+/// 排版代数 `epoch` 一并入键：段距 / 上下边距这些不在几何参数里的排版项
+/// 也靠它区分，改了参数后旧代数画出的纹理不会错误命中。
 #[allow(clippy::too_many_arguments)]
 fn page_key_of(
     chapter: usize,
@@ -373,17 +435,23 @@ fn page_key_of(
     scroll: f32,
     w: f32,
     h: f32,
+    pad_x: f32,
+    spacing: f32,
     sel: Option<(usize, usize)>,
     theme_key: u16,
     hl: &[(usize, usize, [u8; 3], u8, bool)],
     scale: f32,
+    epoch: u64,
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hh = std::collections::hash_map::DefaultHasher::new();
+    epoch.hash(&mut hh);
     chapter.hash(&mut hh);
     ((scroll * 4.0) as i64).hash(&mut hh);
     ((w * 2.0) as i64).hash(&mut hh);
     ((h * 2.0) as i64).hash(&mut hh);
+    ((pad_x * 1000.0) as i64).hash(&mut hh);
+    ((spacing * 100.0) as i64).hash(&mut hh);
     ((scale * 100.0) as i64).hash(&mut hh);
     sel.hash(&mut hh);
     lines.hash(&mut hh);
@@ -550,11 +618,21 @@ impl App {
         }
         // 书架固定浅色控件风格：阅读主题只在阅读区生效，回到书架不跟着变暗。
         let dark = self.reader.is_some() && self.settings.is_dark();
-        ctx.set_visuals(if dark {
+        let mut visuals = if dark {
             egui::Visuals::dark()
         } else {
             egui::Visuals::light()
-        });
+        };
+        // 界面文字与正文同一套光栅化口径：正文用 ab_glyph 取未微调的轮廓、
+        // 由 tiny-skia 按覆盖率抗锯齿直接填充；egui 默认的三项则相反——
+        // 字体微调把笔画吸附到像素网格（CJK 小字号下笔画被挪位、互相粘连），
+        // 亚像素分箱为同一字形缓存四份半像素版本（采样发糊），
+        // 夜间模式的颜色映射又把灰度整体加粗。三者叠加就是「标题像连字、
+        // 清晰度和正文完全不同」的来源，这里全部关掉。
+        visuals.text_options.font_hinting = false;
+        visuals.text_options.subpixel_binning = false;
+        visuals.text_options.color_transfer_function = egui::epaint::FontColorTransferFunction::Off;
+        ctx.set_visuals(visuals);
         ctx.all_styles_mut(|s| {
             s.animation_time = 0.2;
             // egui 0.38 默认允许在 Label 上拖选文字：在设置窗口里拖滑条、拖标题栏
@@ -1497,9 +1575,13 @@ impl App {
         // 每条 lane 依次是：横向偏移、章节名、章节名透明度、页码、页码透明度、书签。
         // 横向偏移恒为 0（页眉页脚固定不动），保留字段只为绘制端统一处理。
         let mut lanes: Vec<(f32, String, f32, String, f32, bool)> = Vec::new();
-        match &self.flip {
-            Some(f) => {
-                let prog = ((-(f.dir as f32) * f.dx) / w_pt).clamp(0.0, 1.0);
+        // 页码与章节名不做交叉淡化：两条 lane 画在同一位置，半透明叠加会让两段
+        // 不同的文字糊成一团（跨章切标题时最明显），看起来就是在抖。
+        // 越过翻页判定阈值就直接整块换成邻页的字，之后落位也不会再跳一次。
+        let mut shown: Option<(String, String, bool)> = None;
+        if let Some(f) = &self.flip {
+            let prog = ((-(f.dir as f32) * f.dx) / w_pt).clamp(0.0, 1.0);
+            if prog >= FLIP_COMMIT {
                 let (t, cur, total) = match &mut self.reader {
                     Some(r) => r.neighbor_labels(f.dir as i32),
                     None => (String::new(), None, None),
@@ -1508,21 +1590,17 @@ impl App {
                     Some(r) => r.neighbor_marked(f.dir as i32, &marks),
                     None => false,
                 };
-                let nb = page_label(cur, total);
-                let same_chapter = t.is_empty() || t == title;
-                if prog > 0.0 {
-                    // 旧字在前半程淡出、新字在后半程淡入：两条 lane 都画在同一位置，
-                    // 同时半透明叠加会让两段不同的文字糊成一团（跨章切标题、页码最明显）。
-                    let ka = if same_chapter {
-                        0.0
-                    } else {
-                        (prog * 2.0 - 1.0).clamp(0.0, 1.0)
-                    };
-                    let tt = if same_chapter { String::new() } else { t };
-                    lanes.push((0.0, tt, ka, nb, (prog * 2.0 - 1.0).clamp(0.0, 1.0), marked_nb));
-                }
-                lanes.push((0.0, title, 1.0, pages, (1.0 - prog * 2.0).clamp(0.0, 1.0), marked_cur));
+                // 邻页同一章时沿用当前章名，避免标题闪一下又变回来。
+                let tt = if t.is_empty() || t == title {
+                    title.clone()
+                } else {
+                    t
+                };
+                shown = Some((tt, page_label(cur, total), marked_nb));
             }
+        }
+        match shown {
+            Some((t, pg, mk)) => lanes.push((0.0, t, 1.0, pg, 1.0, mk)),
             None => lanes.push((0.0, title, 1.0, pages, 1.0, marked_cur)),
         }
         let clock = clock_text();
@@ -1540,10 +1618,13 @@ impl App {
         let font = egui::FontId::proportional(11.0);
         // 章节名和正文同一款字（常规字重），只把字号放大一点，贴着页面顶边 2px。
         let head_font = egui::FontId::proportional(13.0);
-        let left = base.left() + reader::PAD_X;
-        let right = base.right() - reader::PAD_X;
+        // 页眉页脚用固定的贴边距离，不跟正文的左右边距联动：
+        // 调排版边距只该影响正文，章节名 / 页码 / 时间电量的位置不能跟着跑。
+        let pad_x = reader::HEAD_PAD;
+        let left = base.left() + pad_x;
+        let right = base.right() - pad_x;
         // 顶栏标题只在沉浸模式（工具栏隐藏）时画；平时标题由工具栏承载，避免与工具栏重叠。
-        let max_chars = ((base.width() - 2.0 * reader::PAD_X) / 13.0) as usize;
+        let max_chars = ((base.width() - 2.0 * pad_x) / 13.0) as usize;
         for (off, t, ta, pg, pa, mk) in lanes.iter() {
             let ka = ta.clamp(0.0, 1.0);
             let kp = pa.clamp(0.0, 1.0);
@@ -1669,8 +1750,10 @@ impl App {
         let top_h = 50.0;
         let row_prog = 56.0;
         let row_tool = 64.0;
-        let panel_content = 232.0;
-        let dots_h = 40.0;
+        // 设置面板按 iReader 的紧凑行距：一行 40px、字号 12.5 上下，
+        // 两页里最高的是排版页（预设 + 行距 / 段距 / 首行缩进 / 上下边距 / 左右边距 = 6 行）。
+        let panel_content = 248.0;
+        let dots_h = 34.0;
         let panel_h = panel_content + dots_h;
         let base_h = row_prog + row_tool;
         let pinned = self.settings.top;
@@ -1685,9 +1768,9 @@ impl App {
                 self.panel_anim = None;
                 self.panel_off = 0.0;
                 if to.abs() > 0.5 {
-                    let cur = self.panel_page.min(1);
+                    let cur = self.panel_page.min(PANEL_PAGES - 1);
                     self.panel_page = if to < 0.0 {
-                        (cur + 1).min(1)
+                        (cur + 1).min(PANEL_PAGES - 1)
                     } else {
                         cur.saturating_sub(1)
                     };
@@ -1700,7 +1783,7 @@ impl App {
         }
 
         // 切页动画推进完再取当前页，保证这一帧画的就是动画终点那一页。
-        let page = self.panel_page.min(1);
+        let page = self.panel_page.min(PANEL_PAGES - 1);
 
         // 菜单弹出时覆盖阅读区：点击收起菜单；在正文区域横向拖动仍然可以翻页。
         // 这里只铺一层透明的点击拦截区，绝不压暗正文——菜单不该改变阅读区的颜色。
@@ -1778,13 +1861,15 @@ impl App {
                     act = Some(BarAct::Back);
                 }
                 // 章节名居中；左右各让出 50px 图标区，长了就截断。
+                // 顶栏横向空间宽裕，标题给 15px：13px 在宽窗口里显得飘，撑不住居中位置。
                 let room = (rect.width() - 100.0).max(40.0);
-                let max_chars = (room / 13.0) as usize;
+                let title_px = 15.0;
+                let max_chars = (room / title_px) as usize;
                 p.text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
                     truncate_chars(&head, max_chars.max(6)),
-                    egui::FontId::proportional(13.0),
+                    egui::FontId::proportional(title_px),
                     fg,
                 );
                 let search = Rect::from_min_size(
@@ -1847,11 +1932,13 @@ impl App {
                     if dr.dragged() {
                         let dx = ui.input(|i| i.pointer.delta()).x;
                         let cur = self.panel_off;
-                        // 首页只能往左拖出次页，次页只能往右拖回首页。
+                        // 首页只能往左拖，末页只能往右拖，中间页两个方向都能拖。
                         self.panel_off = if page == 0 {
                             (cur + dx).clamp(-rect.width(), 0.0)
-                        } else {
+                        } else if page + 1 >= PANEL_PAGES {
                             (cur + dx).clamp(0.0, rect.width())
+                        } else {
+                            (cur + dx).clamp(-rect.width(), rect.width())
                         };
                         self.panel_anim = None;
                         ctx.request_repaint();
@@ -1859,9 +1946,9 @@ impl App {
                         // 松手不立刻跳页，而是补完剩下的一段位移，切页才顺。
                         let d = self.panel_off;
                         let thr = (rect.width() * 0.12).min(90.0);
-                        let to = if page == 0 && d <= -thr {
+                        let to = if d <= -thr && page + 1 < PANEL_PAGES {
                             -rect.width()
-                        } else if page == 1 && d >= thr {
+                        } else if d >= thr && page > 0 {
                             rect.width()
                         } else {
                             0.0
@@ -1881,7 +1968,7 @@ impl App {
                         // 拖动 / 补完过程中把相邻那页一起画出来，跟手感才成立。
                         // 相邻页只画不接输入，避免它的控件抢走正在拖动的那一页的点击。
                         let (np, off) = if shift < 0.0 {
-                            ((page + 1).min(1), shift + rect.width())
+                            ((page + 1).min(PANEL_PAGES - 1), shift + rect.width())
                         } else {
                             (page.saturating_sub(1), shift - rect.width())
                         };
@@ -1892,7 +1979,7 @@ impl App {
                     // 底部圆点分页指示器。
                     let dy = top + panel_content + dots_h * 0.5;
                     let cx = rect.center().x;
-                    // 圆点所在整条横带都接受点击：左半区去首页、右半区去次页。
+                    // 圆点所在整条横带都接受点击：按点在整条横带里的相对位置换页。
                     let strip = Rect::from_min_max(
                         pos2(rect.left(), dy - 16.0),
                         pos2(rect.right(), dy + 16.0),
@@ -1904,14 +1991,17 @@ impl App {
                     );
                     if sresp.clicked() {
                         if let Some(p) = sresp.interact_pointer_pos() {
-                            let want = if p.x < cx { 0 } else { 1 };
+                            let f = ((p.x - cx) / (PANEL_PAGES as f32 * 18.0) + 0.5)
+                                .clamp(0.0, 1.0);
+                            let want = (f * PANEL_PAGES as f32).floor() as usize;
+                            let want = want.min(PANEL_PAGES - 1);
                             if want != page {
                                 act = Some(BarAct::Page(want));
                             }
                         }
                     }
-                    for i in 0..2usize {
-                        let x = cx + (i as f32 - 0.5) * 18.0;
+                    for i in 0..PANEL_PAGES {
+                        let x = cx + (i as f32 - PANEL_PAGES as f32 * 0.5 + 0.5) * 18.0;
                         let on = page == i;
                         cp.circle_filled(
                             pos2(x, dy),
@@ -2135,7 +2225,7 @@ impl App {
         // 进度条拖动浮窗：画在最上层且不被菜单区域裁剪，
         // 两行布局（上章节名 / 下页码），按文字实际宽度收紧。
         // 跳转后的浮窗左侧多一个返回按钮，点它回到跳转前的位置。
-        if let Some((title, num, hx, _track, show_back)) = seek_pop {
+        if let Some((title, num, hx, track, show_back)) = seek_pop {
             let pop_p = ctx.layer_painter(egui::LayerId::new(
                 egui::Order::Tooltip,
                 egui::Id::unique("reader_seek_pop"),
@@ -2154,10 +2244,9 @@ impl App {
                 base.left() + 6.0,
                 (base.right() - size.x - 6.0).max(base.left() + 6.0),
             );
-            // 垂直方向固定在画布正中，不跟着进度条走：底部菜单弹出/收起时
-            // 进度条本身会上下位移，浮窗若挂在它上面，拖动时就会跟着一起飘。
-            // 横向仍跟着滑钮走，手指拖到哪儿浮窗就在哪儿上方。
-            let by = base.center().y - size.y * 0.5;
+            // 浮窗挂在进度条正上方（仿 iReader 的 jump 提示）：横向跟着滑钮走，
+            // 不做画布水平居中；垂直方向贴着滑条往上让一个间距，拖动时视线不用离开手指。
+            let by = (track.top() - size.y - 10.0).max(base.top() + 6.0);
             let pop = Rect::from_min_size(pos2(bx, by), size);
             let mut back_clicked = false;
             egui::Area::new(egui::Id::unique("reader_seek_pop_area"))
@@ -2181,13 +2270,12 @@ impl App {
                         if resp.hovered() {
                             p.rect_filled(br, 4.0, hover);
                         }
-                        // 圆圈返回按钮：回到跳转前的位置。
+                        // 撤销标记：左向箭头（不带圆圈），点它回到跳转前的位置。
                         let bc = br.center();
-                        let st = egui::Stroke::new(1.2, fg);
-                        p.circle_stroke(bc, 7.5, st);
-                        p.line_segment([pos2(bc.x + 3.2, bc.y), pos2(bc.x - 2.6, bc.y)], st);
-                        p.line_segment([pos2(bc.x - 0.2, bc.y - 2.8), pos2(bc.x - 3.0, bc.y)], st);
-                        p.line_segment([pos2(bc.x - 3.0, bc.y), pos2(bc.x - 0.2, bc.y + 2.8)], st);
+                        let st = egui::Stroke::new(1.3, fg);
+                        p.line_segment([pos2(bc.x + 4.6, bc.y), pos2(bc.x - 3.2, bc.y)], st);
+                        p.line_segment([pos2(bc.x - 0.4, bc.y - 3.4), pos2(bc.x - 3.9, bc.y)], st);
+                        p.line_segment([pos2(bc.x - 3.9, bc.y), pos2(bc.x - 0.4, bc.y + 3.4)], st);
                         if resp.clicked() {
                             back_clicked = true;
                         }
@@ -2267,33 +2355,22 @@ impl App {
             }
             Some(BarAct::ChPrev) | Some(BarAct::ChNext) => {
                 let next = matches!(&act, Some(BarAct::ChNext));
-                let mut target = None;
-                if let Some(r) = self.reader.as_mut() {
-                    let n = r.chapter_count();
-                    let ch = r.chapter;
-                    let t = if next {
-                        if ch + 1 < n {
-                            Some(ch + 1)
-                        } else {
-                            None
-                        }
-                    } else if ch > 0 {
-                        Some(ch - 1)
-                    } else {
-                        None
-                    };
-                    if let Some(t) = t {
-                        r.jump_to(t, 0);
-                        target = Some(t);
-                    }
-                }
-                if target.is_some() {
-                    self.canvas_key = None;
-                }
+                // 跳章也走翻页动画：动画期间新旧两章同框、章节名与页码交叉淡化，
+                // 不再硬切，翻页那一刻不会整块跳变闪一下。
+                self.turn_chapter(next, now);
             }
             Some(BarAct::Bright(v)) => {
+                // 拖动亮度滑条是明确的「我要手动调」意图，顺手关掉系统亮度按钮，
+                // 否则滑条在按钮开启期间毫无反馈，像是坏了。
                 self.settings.bright = v.clamp(0.25, 1.0);
+                self.settings.sys_bright = false;
                 self.settings.save();
+            }
+            Some(BarAct::SysBright(on)) => {
+                self.settings.sys_bright = on;
+                self.settings.save();
+                // 亮度层是每帧叠在画面上的，不缓存进画布纹理，直接要一帧即可。
+                self.ctx.request_repaint();
             }
             Some(BarAct::Font(v)) => {
                 self.settings.size = v.clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
@@ -2301,7 +2378,64 @@ impl App {
                 self.apply_read_style();
             }
             Some(BarAct::Spacing(v)) => {
-                self.settings.spacing = v.clamp(SPACING_MIN, SPACING_MAX);
+                // 行距按 0.05 一档：预设里有 1.25 / 1.4 / 1.8，量化后能精确停在预设值上，
+                // 连续浮点值则会让预设高亮的近似判定永远差一点。
+                let v = ((v * 20.0).round() / 20.0).clamp(SPACING_MIN, SPACING_MAX);
+                if (v - self.settings.spacing).abs() > 0.024 {
+                    self.settings.spacing = v;
+                    // 手动动过任一项排版参数就进「自定义」，并把当前这套值记下来。
+                    self.settings.mark_typo_custom();
+                    self.settings.save();
+                    self.apply_read_style();
+                }
+            }
+            Some(BarAct::Indent(v)) => {
+                let v = v.clamp(INDENT_MIN, INDENT_MAX).round();
+                if (v - self.settings.indent).abs() > 0.01 {
+                    self.settings.indent = v;
+                    self.settings.mark_typo_custom();
+                    self.settings.save();
+                    self.apply_read_style();
+                }
+            }
+            Some(BarAct::ParaGap(v)) => {
+                // 段距按 0.1 一档（预设值 0.5 / 0.5 / 1.0 都在这条网格上）。
+                let v = ((v * 10.0).round() / 10.0).clamp(PARA_GAP_MIN, PARA_GAP_MAX);
+                if (v - self.settings.para_gap).abs() > 0.049 {
+                    self.settings.para_gap = v;
+                    self.settings.mark_typo_custom();
+                    self.settings.save();
+                    self.apply_read_style();
+                }
+            }
+            Some(BarAct::PadX(v)) => {
+                // 边距按 1px 一档：连续浮点值既看不出差别，又会让预设高亮的近似判定误命中。
+                let v = ((v / PAD_STEP).round() * PAD_STEP).clamp(PAD_X_MIN, PAD_X_MAX);
+                if (v - self.settings.pad_x).abs() > PAD_STEP * 0.5 {
+                    self.settings.pad_x = v;
+                    self.settings.mark_typo_custom();
+                    self.settings.save();
+                    self.apply_read_style();
+                }
+            }
+            Some(BarAct::PadY(v)) => {
+                let v = ((v / PAD_STEP).round() * PAD_STEP).clamp(PAD_Y_MIN, PAD_Y_MAX);
+                if (v - self.settings.pad_y).abs() > PAD_STEP * 0.5 {
+                    self.settings.pad_y = v;
+                    self.settings.mark_typo_custom();
+                    self.settings.save();
+                    self.apply_read_style();
+                }
+            }
+            Some(BarAct::Preset(i)) => {
+                if self.settings.preset_index() != Some(i as usize) {
+                    self.settings.apply_preset(i as usize);
+                    self.settings.save();
+                    self.apply_read_style();
+                }
+            }
+            Some(BarAct::PresetCustom) => {
+                self.settings.apply_custom_typo();
                 self.settings.save();
                 self.apply_read_style();
             }
@@ -2374,7 +2508,7 @@ impl App {
                     };
                     install_fonts(ctx, &self.font_db, pref.as_deref());
                     if let Some(renderer) = &mut self.renderer {
-                        let styles = renderer.build_styles(self.settings.size, self.settings.spacing);
+                        let styles = renderer.build_styles(self.settings.size);
                         if let Some(r) = &mut self.reader {
                             r.styles = styles;
                             r.spacing = self.settings.spacing;
@@ -2405,11 +2539,19 @@ impl App {
         let w = (base.width() - 48.0).clamp(220.0, 420.0);
         let left = base.center().x - w * 0.5 + off;
         let right = left + w;
-        // 两页都是 3 行（首页：亮度 / 字号字体 / 主题；次页：翻页动画 / 行距 / 上滑返回），
-        // 整体在面板内容区里垂直居中。
-        let content_h = 232.0f32;
-        let row_h = 52.0f32;
-        let rows = 3.0;
+        // 三页按 iReader 6.8 的分页顺序排：
+        // 第一页阅读设置（亮度 / 字号字体 / 翻页动画 / 主题），
+        // 第二页排版（预设粗调 + 行距 / 段距 / 首行缩进 / 上下边距 / 左右边距），
+        // 第三页手势（上滑返回书架）。
+        // 预设与细项同页：先套档位再逐项微调，不用来回切页。
+        // 面板高度三页一致，行数少的页整体垂直居中，切页时控件不会上下跳。
+        let content_h = 248.0;
+        let row_h = 40.0f32;
+        let rows = match page {
+            0 => 4.0,
+            1 => 6.0,
+            _ => 1.0,
+        };
         let y0 = base.top() + (content_h - row_h * rows) * 0.5;
         let row = |k: f32| {
             Rect::from_min_max(
@@ -2419,10 +2561,20 @@ impl App {
         };
         let mut act: Option<BarAct> = None;
         if page == 0 {
+            // 亮度行右侧挂一个「系统亮度」按钮：开着时跟随系统（屏幕）亮度，
+            // 亮度滑条的值只做记忆；关掉才用滑条。优先级是「按钮 > 滑条」。
+            let br_row = row(0.0);
+            let sys_w = 64.0;
+            let sys_r = Rect::from_min_size(
+                pos2(br_row.right() - sys_w, br_row.center().y - 13.0),
+                vec2(sys_w, 26.0),
+            );
+            let slider_row_rect =
+                Rect::from_min_max(br_row.min, pos2(sys_r.left() - 10.0, br_row.max.y));
             if let Some(v) = bar_slider(
                 ui,
                 cp,
-                row(0.0),
+                slider_row_rect,
                 "亮度",
                 self.settings.bright,
                 0.25,
@@ -2434,6 +2586,32 @@ impl App {
             ) {
                 act = Some(BarAct::Bright(v));
             }
+            let sys_on = self.settings.sys_bright;
+            let k = ui.ctx().animate_bool_with_time(
+                egui::Id::unique("panel_sys_bright_seg"),
+                sys_on,
+                PANEL_SECS,
+            );
+            cp.rect_filled(sys_r, 6.0, mix(c.hover, c.accent.gamma_multiply(0.22), k));
+            cp.rect_stroke(
+                sys_r,
+                6.0,
+                egui::Stroke::new(1.0, mix(c.faint, c.accent, k)),
+                egui::StrokeKind::Inside,
+            );
+            cp.text(
+                sys_r.center(),
+                egui::Align2::CENTER_CENTER,
+                "系统亮度",
+                egui::FontId::proportional(12.0),
+                mix(c.fg, c.accent, k),
+            );
+            if live {
+                let resp = ui.interact(sys_r, ui.scope_id().with("p_sys_bright"), Sense::click());
+                if resp.clicked() {
+                    act = Some(BarAct::SysBright(!sys_on));
+                }
+            }
             // 字号与字体同一行：左侧字号滑条，右侧字体下拉框（不再单列「字体」标签）。
             let sr = row(1.0);
             let cy = sr.center().y;
@@ -2441,7 +2619,7 @@ impl App {
                 pos2(sr.left(), cy),
                 egui::Align2::LEFT_CENTER,
                 "字号",
-                egui::FontId::proportional(13.0),
+                egui::FontId::proportional(12.5),
                 c.fg,
             );
             let combo_w = 104.0f32;
@@ -2552,9 +2730,56 @@ impl App {
             if let Some(f) = pick {
                 act = Some(BarAct::FontPick(f));
             }
+            // 翻页动画：滑动 / 仿真 / 无动作三种样式，标签在左、分段控件在右。
+            // 动画样式属于「怎么翻」，不是「怎么排」，放阅读设置页、不进排版页。
+            let r0 = row(2.0);
+            cp.text(
+                pos2(r0.left(), r0.center().y),
+                egui::Align2::LEFT_CENTER,
+                "翻页动画",
+                egui::FontId::proportional(12.5),
+                c.fg,
+            );
+            let gap = 6.0;
+            let pw = 48.0;
+            let x0 = r0.right() - pw * 3.0 - gap * 2.0;
+            for (i, name) in ["滑动", "仿真", "无动作"].iter().enumerate() {
+                let r = Rect::from_min_size(
+                    pos2(x0 + (pw + gap) * i as f32, r0.center().y - 13.0),
+                    vec2(pw, 26.0),
+                );
+                let on = self.settings.anim as usize == i;
+                // 选中态做过渡：在「滑动 / 仿真」之间点一下不会硬跳。
+                // 用固定 id（不跟页号绑定），切页后重新画这一页时动画不会从头重放。
+                let k = ui.ctx().animate_bool_with_time(
+                    egui::Id::unique(("panel_anim_seg", i)),
+                    on,
+                    PANEL_SECS,
+                );
+                cp.rect_filled(r, 6.0, mix(c.hover, c.accent.gamma_multiply(0.22), k));
+                cp.rect_stroke(
+                    r,
+                    6.0,
+                    egui::Stroke::new(1.0, mix(c.faint, c.accent, k)),
+                    egui::StrokeKind::Inside,
+                );
+                cp.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    name,
+                    egui::FontId::proportional(12.5),
+                    mix(c.fg, c.accent, k),
+                );
+                if live {
+                    let resp = ui.interact(r, ui.scope_id().with(("p_anim", i)), Sense::click());
+                    if resp.clicked() {
+                        act = Some(BarAct::Anim(i as u8));
+                    }
+                }
+            }
             // 主题：日间 / 夜间两套独立的色卡，一排缩略图（仿 iReader）。
             // 有底图的主题直接显示底图，纯色主题显示底色，夜间模式只列夜间主题。
-            let tr = row(2.0);
+            let tr = row(3.0);
             let night = self.settings.night_mode;
             let list: &'static [theme::Theme] = if night { &theme::NIGHT } else { &theme::DAY };
             // 日间模式多一个「自定义」色卡，排在原版主题之后。
@@ -2634,29 +2859,41 @@ impl App {
                     }
                 }
             }
-        } else {
-            // 翻页动画：滑动 / 仿真 / 无动作三种样式，标签在左、分段控件在右。
-            let r0 = row(0.0);
-            cp.text(
-                pos2(r0.left(), r0.center().y),
+        } else if page == 1 {
+            // 排版页：预设（粗调）在最上，细项按「段落级 → 页边级」由内向外排 ——
+            // 行距、段距、首行缩进，再到上下、左右边距。和 iReader 6.8 的间距面板同序。
+            let pr = row(0.0);
+            let lab = cp.text(
+                pos2(pr.left(), pr.center().y),
                 egui::Align2::LEFT_CENTER,
-                "翻页动画",
-                egui::FontId::proportional(13.0),
+                "排版",
+                egui::FontId::proportional(12.5),
                 c.fg,
             );
             let gap = 6.0;
-            let pw = 54.0;
-            let x0 = r0.right() - pw * 3.0 - gap * 2.0;
-            for (i, name) in ["滑动", "仿真", "无动作"].iter().enumerate() {
+            // 三档预设 + 「自定义」四个分段：手动改过任一排版项后高亮自动落到自定义，
+            // 点自定义则恢复上次手动调好的那套值（面板里改、切页、重启都记得住）。
+            let pw = (((pr.right() - lab.right() - 12.0) - gap * 3.0) / 4.0).clamp(38.0, 58.0);
+            let x0 = pr.right() - pw * 4.0 - gap * 3.0;
+            let cur_preset = self.settings.preset_index();
+            for i in 0..4 {
+                let name = if i < 3 {
+                    TYPO_PRESETS[i].name
+                } else {
+                    "自定义"
+                };
                 let r = Rect::from_min_size(
-                    pos2(x0 + (pw + gap) * i as f32, r0.center().y - 14.0),
-                    vec2(pw, 28.0),
+                    pos2(x0 + (pw + gap) * i as f32, pr.center().y - 13.0),
+                    vec2(pw, 26.0),
                 );
-                let on = self.settings.anim as usize == i;
-                // 选中态做过渡：在「滑动 / 仿真」之间点一下不会硬跳。
-                // 用固定 id（不跟页号绑定），切页后重新画这一页时动画不会从头重放。
+                let on = if i < 3 {
+                    cur_preset == Some(i)
+                } else {
+                    self.settings.typo_custom
+                };
+                // 与翻页动画的分段控件同一套过渡：套用预设后高亮跟着参数走。
                 let k = ui.ctx().animate_bool_with_time(
-                    egui::Id::unique(("panel_anim_seg", i)),
+                    egui::Id::unique(("panel_preset_seg", i)),
                     on,
                     PANEL_SECS,
                 );
@@ -2671,13 +2908,18 @@ impl App {
                     r.center(),
                     egui::Align2::CENTER_CENTER,
                     name,
-                    egui::FontId::proportional(13.0),
+                    egui::FontId::proportional(12.5),
                     mix(c.fg, c.accent, k),
                 );
                 if live {
-                    let resp = ui.interact(r, ui.scope_id().with(("p_anim", i)), Sense::click());
+                    let resp =
+                        ui.interact(r, ui.scope_id().with(("p_preset", i)), Sense::click());
                     if resp.clicked() {
-                        act = Some(BarAct::Anim(i as u8));
+                        act = Some(if i < 3 {
+                            BarAct::Preset(i as u8)
+                        } else {
+                            BarAct::PresetCustom
+                        });
                     }
                 }
             }
@@ -2689,23 +2931,84 @@ impl App {
                 self.settings.spacing,
                 SPACING_MIN,
                 SPACING_MAX,
-                &format!("{:.1}", self.settings.spacing),
+                &spacing_label(self.settings.spacing),
                 c,
                 ui.scope_id().with(("p_space", page)),
                 live,
             ) {
                 act = Some(BarAct::Spacing(v));
             }
-            // 上滑手势返回书架开关。
-            let sr = row(2.0);
+            if let Some(v) = bar_slider(
+                ui,
+                cp,
+                row(2.0),
+                "段距",
+                self.settings.para_gap,
+                PARA_GAP_MIN,
+                PARA_GAP_MAX,
+                &format!("{:.1}", self.settings.para_gap),
+                c,
+                ui.scope_id().with(("p_paragap", page)),
+                live,
+            ) {
+                act = Some(BarAct::ParaGap(v));
+            }
+            if let Some(v) = bar_slider(
+                ui,
+                cp,
+                row(3.0),
+                "首行缩进",
+                self.settings.indent,
+                INDENT_MIN,
+                INDENT_MAX,
+                &format!("{} 字", self.settings.indent.round() as i32),
+                c,
+                ui.scope_id().with(("p_indent", page)),
+                live,
+            ) {
+                act = Some(BarAct::Indent(v));
+            }
+            if let Some(v) = bar_slider(
+                ui,
+                cp,
+                row(4.0),
+                "上下边距",
+                self.settings.pad_y,
+                PAD_Y_MIN,
+                PAD_Y_MAX,
+                &format!("{}", self.settings.pad_y.round() as i32),
+                c,
+                ui.scope_id().with(("p_pady", page)),
+                live,
+            ) {
+                act = Some(BarAct::PadY(v));
+            }
+            if let Some(v) = bar_slider(
+                ui,
+                cp,
+                row(5.0),
+                "左右边距",
+                self.settings.pad_x,
+                PAD_X_MIN,
+                PAD_X_MAX,
+                &format!("{}", self.settings.pad_x.round() as i32),
+                c,
+                ui.scope_id().with(("p_padx", page)),
+                live,
+            ) {
+                act = Some(BarAct::PadX(v));
+            }
+        } else {
+            // 手势页：上滑返回书架。开关配色不走主题强调色（橙色在深底上像块脏斑），
+            // 改成中性蓝：轨道是淡蓝底，滑块是白，开/关只靠底色深浅与滑块位置区分。
+            let sr = row(0.0);
             cp.text(
                 pos2(sr.left(), sr.center().y),
                 egui::Align2::LEFT_CENTER,
                 "上滑返回书架",
-                egui::FontId::proportional(13.0),
+                egui::FontId::proportional(12.5),
                 c.fg,
             );
-            // 开关的滑块与轨道颜色都做过渡，点一下不会硬闪；id 固定，切页回来不重放。
             let on_k = ui.ctx().animate_bool_with_time(
                 egui::Id::unique("panel_swipe_anim"),
                 self.settings.swipe_back,
@@ -2715,16 +3018,26 @@ impl App {
                 pos2(sr.right() - 22.0, sr.center().y),
                 vec2(44.0, 22.0),
             );
-            cp.rect_filled(sw, 11.0, c.faint);
-            cp.rect_filled(sw, 11.0, fade(c.accent, on_k * 0.55));
+            let track_off = mix(c.faint, Color32::WHITE, 0.35);
+            let track_on = Color32::from_rgb(0x4C, 0x8D, 0xE8);
+            cp.rect_filled(sw, 11.0, mix(track_off, track_on, on_k));
             let kx = sw.left() + 11.0 + (sw.width() - 22.0) * on_k;
-            cp.circle_filled(pos2(kx, sw.center().y), 9.0, mix(c.fg, c.accent, on_k));
+            cp.circle_filled(pos2(kx, sw.center().y), 9.0, Color32::WHITE);
             if live {
                 let resp = ui.interact(sw, ui.scope_id().with("p_swipe"), Sense::click());
                 if resp.clicked() {
                     act = Some(BarAct::SwipeBack);
                 }
             }
+        }
+        // 行间细分隔线：iReader 的排版面板每行之间压着一条极淡的分隔线，
+        // 行距收紧后靠它划出行界，比靠堆行间距省高度。
+        for k in 1..rows as usize {
+            let y = y0 + row_h * k as f32;
+            cp.line_segment(
+                [pos2(left, y), pos2(right, y)],
+                egui::Stroke::new(1.0, fade(c.faint, 0.5)),
+            );
         }
         act
     }
@@ -3311,14 +3624,22 @@ impl App {
                         if ui.button("适配窗口").clicked() {
                             do_fit = true;
                         }
-                        ui.label(
-                            RichText::new(format!(
-                                "{}%",
-                                (cur_scale / unit * 100.0).round() as i32
-                            ))
-                            .size(12.0)
-                            .color(Color32::from_rgb(0xEE, 0xEE, 0xEE)),
-                        );
+                        // 百分比垫一块浅灰底：浮窗背后是图片本身，
+                        // 纯文字直接压在图上的时候，浅色图里白字、深色图里暗字都会看不清。
+                        egui::Frame::NONE
+                            .fill(Color32::from_rgb(0xE6, 0xE6, 0xE6))
+                            .corner_radius(egui::CornerRadius::same(4))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "{}%",
+                                        (cur_scale / unit * 100.0).round() as i32
+                                    ))
+                                    .size(12.0)
+                                    .color(Color32::from_rgb(0x26, 0x26, 0x26)),
+                                );
+                            });
                         if ui.button("关闭").clicked() {
                             close = true;
                         }
@@ -3533,6 +3854,15 @@ impl App {
                 // 预渲染缓存里正好有这一页：直接拿来当画布，整页重绘省了。
                 // 缓存条目保留：翻回去时还要用，不能因为这次显示就摘掉。
                 (None, key, Some(tex), None)
+            } else if self.canvas.is_some()
+                && self.typo_at > 0.0
+                && ui.ctx().input(|i| i.time) - self.typo_at < TYPO_DEFER
+            {
+                // 排版刚改过：这一版整页绘制实测 60~90ms，在 UI 线程上做一次就掉
+                // 四五帧，拖动滑条时每帧都做会卡成幻灯片。先沿用上一张纹理，
+                // 新排版的页由后台线程画好放进缓存，下一帧从这里命中替换。
+                // `TYPO_DEFER` 之后还没成品（后台画崩 / 线程不在）才同步兜底画一次。
+                (None, key, None, self.canvas_missing)
             } else {
                 let renderer = match &mut self.renderer {
                     Some(r) => r,
@@ -3634,7 +3964,7 @@ impl App {
         }
 
         let mut closing = false;
-        let mut flip_turn: Option<(i8, usize)> = None;
+        let mut flip_turn: Option<(i8, usize, Option<usize>)> = None;
         if let Some(tex) = &self.canvas {
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             let now = ui.input(|i| i.time);
@@ -3669,7 +3999,7 @@ impl App {
                     if k >= 1.0 {
                         f.dx = target;
                         if target != 0.0 {
-                            flip_turn = Some((f.dir, f.from));
+                            flip_turn = Some((f.dir, f.from, f.target));
                         } else {
                             flip_reset = true;
                         }
@@ -3779,7 +4109,8 @@ impl App {
                 ));
             }
             // 亮度：整屏叠一层黑色，把画面压到设置里的亮度。
-            let br = self.settings.bright.clamp(0.25, 1.0);
+            // 系统亮度按钮开着时 effective_bright 返回 1.0（不叠层），跟随屏幕亮度。
+            let br = self.settings.effective_bright();
             if br < 0.999 {
                 ui.painter()
                     .with_clip_rect(rect.intersect(ui.clip_rect()))
@@ -3836,26 +4167,28 @@ impl App {
             return;
         }
         // 跟手翻页补完：这一帧已经把邻页画满整屏，直接切到新页。
-        if let Some((dir, from)) = flip_turn {
+        if let Some((dir, from, target)) = flip_turn {
             self.flip = None;
-            self.finish_flip(dir > 0, from);
+            self.finish_flip(dir > 0, from, target);
             ui.ctx().request_repaint();
         }
     }
 
     /// 跟手翻页完成后落位到新页（不再叠加滑入动画）。
-    fn finish_flip(&mut self, next: bool, from: usize) {
-        let ok = match &mut self.reader {
+    fn finish_flip(&mut self, next: bool, from: usize, target: Option<usize>) {
+        let mut ok = false;
+        if let Some(r) = self.reader.as_mut() {
             // 起手页已经被别的操作换掉了（滚轮 / 快捷键），就不再重复翻页。
-            Some(r) if r.page == from => {
-                if next {
-                    r.go_next()
+            if r.page == from {
+                if let Some(tc) = target {
+                    // 跳章：直接落到目标章首页（版面用预载版本，切章不重排）。
+                    r.jump_to(tc, 0);
+                    ok = true;
                 } else {
-                    r.go_prev()
+                    ok = if next { r.go_next() } else { r.go_prev() };
                 }
             }
-            _ => false,
-        };
+        }
         if ok {
             self.note_edit = None;
             self.note_pos = None;
@@ -3882,16 +4215,17 @@ impl App {
         if !commit {
             return;
         }
-        let ok = match &mut self.reader {
-            Some(r) if r.page == f.from => {
-                if f.dir > 0 {
-                    r.go_next()
+        let mut ok = false;
+        if let Some(r) = self.reader.as_mut() {
+            if r.page == f.from {
+                if let Some(tc) = f.target {
+                    r.jump_to(tc, 0);
+                    ok = true;
                 } else {
-                    r.go_prev()
+                    ok = if f.dir > 0 { r.go_next() } else { r.go_prev() };
                 }
             }
-            _ => false,
-        };
+        }
         if ok {
             self.note_edit = None;
             self.note_pos = None;
@@ -4119,13 +4453,12 @@ impl App {
         };
         let local = (pos - resp.rect.min) * z;
         let t = ui.input(|i| i.time);
-        let (down, press_origin, press_t) = ui.input(|i| {
-            (
-                i.pointer.any_down(),
-                i.pointer.press_origin(),
-                i.pointer.press_start_time(),
-            )
-        });
+        let (down, press_origin) = ui.input(|i| (i.pointer.any_down(), i.pointer.press_origin()));
+        // 长按 / 轻点的计时起点用「本帧时间」而不是 press_start_time：
+        // 渲染邻页或解码插图时会出现几十上百毫秒的帧，press_start_time 记的是
+        // 真实按下时刻，等这一帧回来时已经「按了 0.5 秒」，于是一次正常的点按
+        // 被直接判成长按（连点时最明显，手指刚落下就弹出了划线浮窗）。
+        // 从观察到按压的这一帧开始计时，快点的判定才稳。
 
         // 按压起点在画布上（而不是工具栏/侧栏等浮层）才建立按压记录：
         // 浮层在画布之上，按压它们时画布不是命中目标。
@@ -4150,9 +4483,9 @@ impl App {
                 if keep_anchor {
                     // 笔记浮窗开着：按下继续拖选（保留锚点与区间），
                     // 不当作新手势，也就不会翻页或把浮窗关掉。
-                    r.begin_press_select(ox, oy, press_t.unwrap_or(t));
+                    r.begin_press_select(ox, oy, t);
                 } else {
-                    r.begin_press(ox, oy, press_t.unwrap_or(t));
+                    r.begin_press(ox, oy, t);
                 }
             }
         }
@@ -4299,6 +4632,7 @@ impl App {
                                 wait: None,
                                 from: reader.page,
                                 corner: if hn >= 0.5 { 1.0 } else { 0.0 },
+                                target: None,
                             });
                             Some(dir)
                         } else {
@@ -4342,16 +4676,6 @@ impl App {
             // 一帧渲染两遍（当前页 + 邻页）会让帧时间翻倍，松手补完的卷页动画
             // 可能在两三帧里就跳完，看起来就像「没动画」。
             // 缓存键本身已覆盖滚动位置 / 选区 / 划线，键没变就自然不重渲染。
-        } else if resp.triple_clicked() {
-            reader.press = None;
-            self.v_drag = None;
-            reader.select_para_at(local.x, local.y);
-            self.canvas_key = None;
-        } else if resp.double_clicked() {
-            reader.press = None;
-            self.v_drag = None;
-            reader.select_word_at(local.x, local.y);
-            self.canvas_key = None;
         } else if resp.drag_stopped() {
             let end = self
                 .drag_last
@@ -4589,83 +4913,181 @@ impl App {
         }
     }
 
-    /// 翻页并播放动画：滑动样式新页从翻页方向平移进入，仿真样式用卷边阴影扫过。
+    /// 翻页并播放动画：点按 / 键盘 / 滚轮与拖动共用同一条翻页管线，
+    /// 滑动样式两页横向错位、仿真样式卷边扫过，翻页期间页眉页脚交叉淡化。
     fn turn_page(&mut self, next: bool, t: f64) {
         // 记下方向：插图预载窗口据此偏置，往回连翻时前面的页才会提前解码。
         self.nav_dir = if next { 1 } else { -1 };
         // 上一次翻页动画还没补完就先落位，否则两次动画叠在一起会乱跳。
         self.flush_flip();
-        // 仿真样式：本章内点按翻页也走跟手翻页那套卷边动画，
-        // 有明确的翻页方向，松手前不提前切页（跨章才退回旧的落位动画）。
-        if self.settings.anim == 1 {
-            let cur_page = self.reader.as_ref().map(|r| r.page).unwrap_or(0);
-            let can = self
-                .reader
-                .as_ref()
-                .map(|r| {
-                    if next {
-                        r.page + 1 < r.page_count()
-                    } else {
-                        r.page > 0
-                    }
-                })
-                .unwrap_or(false);
-            if can {
-                let w = self.canvas_rect.map(|r| r.width()).unwrap_or(400.0);
-                let dir: i8 = if next { 1 } else { -1 };
-                self.note_edit = None;
-                self.note_pos = None;
-                self.aside_pop = None;
-                self.flip = Some(Flip {
-                    dir,
-                    dx: 0.0,
-                    release: Some((0.0, t, -(dir as f32) * w, FLIP_SECS)),
-                    tex: None,
-                    wait: None,
-                    from: cur_page,
-                    // 点按 / 键盘 / 滚轮没有起手位置，默认从底角卷起。
-                    corner: 1.0,
-                });
-                return;
+        let (cur_page, can) = match &self.reader {
+            Some(r) => {
+                let can = if next {
+                    r.page + 1 < r.page_count() || r.chapter + 1 < r.chapter_count()
+                } else {
+                    r.page > 0 || r.chapter > 0
+                };
+                (r.page, can)
             }
-        }
-        let w = self.canvas_rect.map(|r| r.width()).unwrap_or(400.0);
-        // 上一次滑入动画还没走完就再翻页：从它当前停的位置接着滑，
-        // 别再从上一次动画的起点（整页宽度）重来一遍。否则连续点按翻页时，
-        // 每一页都要先「跳回右边」再滑进来，看起来就是一卡一卡地闪。
-        let carry = match self.anim {
-            Some((from, t0)) if self.settings.anim != 2 => {
-                let k = ((t - t0) / ANIM_SECS).clamp(0.0, 1.0) as f32;
-                let e = 1.0 - (1.0 - k).powi(3);
-                from * (1.0 - e)
-            }
-            _ => 0.0,
+            None => return,
         };
+        if !can {
+            return;
+        }
         self.note_edit = None;
         self.note_pos = None;
         self.aside_pop = None;
-        let ok = match &mut self.reader {
+        // 无动作样式直接落位：翻页即时完成，不播任何过渡。
+        if self.settings.anim == 2 {
+            let ok = match &mut self.reader {
+                Some(r) => {
+                    if next {
+                        r.go_next()
+                    } else {
+                        r.go_prev()
+                    }
+                }
+                None => false,
+            };
+            if ok {
+                // 刚翻过去的那一页纹理还在画布上，存回缓存，翻回来不用重绘。
+                self.stash_canvas();
+            }
+            self.canvas_key = None;
+            return;
+        }
+        let w = self.canvas_rect.map(|r| r.width()).unwrap_or(400.0);
+        let dir: i8 = if next { 1 } else { -1 };
+        // 点按翻页同样走跟手翻页那条管线：旧页当画布、新页当邻页，
+        // 动画期间两页同时可见，落位时新页纹理已经在缓存里，不再「闪一下 / 加载一下」。
+        self.flip = Some(Flip {
+            dir,
+            dx: 0.0,
+            release: Some((0.0, t, -(dir as f32) * w, FLIP_SECS)),
+            tex: None,
+            wait: None,
+            from: cur_page,
+            // 点按 / 键盘 / 滚轮没有起手位置，默认从底角卷起。
+            corner: 1.0,
+            target: None,
+        });
+        // 邻页纹理立刻渲染：动画第一帧就有底衬，不会先露一帧纸面。
+        self.prepare_flip_tex();
+        self.ctx.request_repaint();
+    }
+
+    /// 跳章（菜单里的上一章 / 下一章）也播翻页动画，落位时直接跳目标章首页。
+    /// 旧路径是 `jump_to` 硬切，翻页那一刻章节名与页码会整块跳变，看着像闪一下。
+    fn turn_chapter(&mut self, next: bool, t: f64) {
+        let (cur_page, target) = match &self.reader {
             Some(r) => {
-                if next {
-                    r.go_next()
+                let n = r.chapter_count();
+                let ch = r.chapter;
+                let target = if next {
+                    if ch + 1 < n {
+                        Some(ch + 1)
+                    } else {
+                        None
+                    }
+                } else if ch > 0 {
+                    Some(ch - 1)
                 } else {
-                    r.go_prev()
+                    None
+                };
+                match target {
+                    Some(_) => (r.page, target),
+                    None => return,
                 }
             }
-            None => false,
+            None => return,
         };
-        if ok && self.settings.anim != 2 {
-            // 无动作模式直接落位：不播滑入动画，翻页即时完成。
-            // 接着滑时沿用同方向的剩余位移；方向相反（回翻）才从整页宽度起手。
-            let same_dir = carry * (if next { 1.0 } else { -1.0 }) > 1.0;
-            let from = if same_dir { carry } else { if next { w } else { -w } };
-            self.anim = Some((from, t));
+        self.nav_dir = if next { 1 } else { -1 };
+        self.flush_flip();
+        // 目标章的预载版面不在手里：退回硬切，别为了动画现场解析排版。
+        if !self.chapter_preloaded(next) {
+            self.jump_chapter(next);
+            return;
         }
-        if ok {
-            // 刚翻过去的那一页纹理还在画布上，存回缓存，翻回来不用重绘。
-            self.stash_canvas();
+        self.note_edit = None;
+        self.note_pos = None;
+        self.aside_pop = None;
+        if self.settings.anim == 2 {
+            self.jump_chapter(next);
+            return;
         }
-        self.canvas_key = None;
+        let w = self.canvas_rect.map(|r| r.width()).unwrap_or(400.0);
+        let dir: i8 = if next { 1 } else { -1 };
+        self.flip = Some(Flip {
+            dir,
+            dx: 0.0,
+            release: Some((0.0, t, -(dir as f32) * w, FLIP_SECS)),
+            tex: None,
+            wait: None,
+            from: cur_page,
+            corner: 1.0,
+            target,
+        });
+        self.prepare_flip_tex();
+        self.ctx.request_repaint();
+    }
+
+    /// 目标章（下一章 / 上一章）的预载版面是否就绪。
+    fn chapter_preloaded(&self, next: bool) -> bool {
+        let r = match &self.reader {
+            Some(r) => r,
+            None => return false,
+        };
+        let target = if next {
+            r.chapter + 1
+        } else {
+            r.chapter.wrapping_sub(1)
+        };
+        let pre = if next {
+            r.pre_next.as_ref()
+        } else {
+            r.pre_prev.as_ref()
+        };
+        pre.is_some_and(|p| p.chapter == target)
+    }
+
+    /// 硬切到上一章 / 下一章首页（预载版面没就绪时的兜底）。
+    fn jump_chapter(&mut self, next: bool) {
+        let target = match &self.reader {
+            Some(r) => {
+                let n = r.chapter_count();
+                let ch = r.chapter;
+                if next {
+                    if ch + 1 < n {
+                        Some(ch + 1)
+                    } else {
+                        None
+                    }
+                } else if ch > 0 {
+                    Some(ch - 1)
+                } else {
+                    None
+                }
+            }
+            None => return,
+        };
+        if let (Some(t), Some(r)) = (target, self.reader.as_mut()) {
+            r.jump_to(t, 0);
+            self.canvas_key = None;
+        }
+    }
+
+    /// 起手翻页时把邻页纹理先渲染好（动画首帧就能两页同框）。
+    fn prepare_flip_tex(&mut self) {
+        let rect = match self.canvas_rect {
+            Some(r) => r,
+            None => return,
+        };
+        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let ppp = self.ctx.pixels_per_point() / z;
+        let w_px = (rect.width() * z).round().max(1.0);
+        let h_px = (rect.height() * z).round().max(1.0);
+        let ctx = self.ctx.clone();
+        self.ensure_flip_tex(&ctx, w_px, h_px, ppp);
     }
 
     /// 缓存里的邻页纹理（键命中就直接复用，省掉一次整页重绘）。
@@ -4765,7 +5187,11 @@ impl App {
         h_px: f32,
         scale: f32,
     ) -> bool {
-        let info = match self.chapter_page_info(delta, scale) {
+        let (target, last) = match self.reader.as_ref() {
+            Some(r) => ((r.chapter as i32 + delta).max(0) as usize, delta < 0),
+            None => return false,
+        };
+        let info = match self.chapter_page_info(target, last, scale) {
             Some(i) => i,
             None => return false,
         };
@@ -4832,7 +5258,6 @@ impl App {
             scroll: info.top,
             scale,
             size: self.settings.size,
-            spacing: self.settings.spacing,
             view,
             lines,
             pad_x,
@@ -4873,10 +5298,9 @@ impl App {
             };
             let mut srcs: Vec<(String, u32, u32, u8)> = Vec::new();
             let cur = reader.page as i32;
-            let ranges =
-                reader
-                    .layout
-                    .page_line_ranges(reader.h, crate::reader::PAD_Y + crate::reader::HEAD_H);
+            let ranges = reader
+                .layout
+                .page_line_ranges(reader.h, reader.pad_y());
             let n = reader.layout.lines.len();
             // 按「下一张要显示的先后」排队：手指正翻向的那一页图排最前，
             // 反方向那几页排在后面。距离一样时顺序取当前翻页方向，
@@ -4957,7 +5381,7 @@ impl App {
                 Some(p) if p.chapter == target => p,
                 _ => return false,
             };
-            let pad_y = crate::reader::PAD_Y + crate::reader::HEAD_H;
+            let pad_y = reader.pad_y();
             let ranges = p.layout.page_line_ranges(reader.h, pad_y);
             if ranges.is_empty() {
                 return false;
@@ -5017,17 +5441,16 @@ impl App {
 
     /// 算出邻章要落的那一页（章节号 / 缓存键 / 页顶 / 行区间 / 高亮）。
     /// 当前章还没切过去，版面只能用预载版本，因此键也必须按预载版面的行数算。
-    fn chapter_page_info(&self, delta: i32, scale: f32) -> Option<ChapterPage> {
+    /// `last` 为 true 取该章末页（章首往回翻），false 取首页（章末往前翻 / 跳章）。
+    fn chapter_page_info(&self, target: usize, last: bool, scale: f32) -> Option<ChapterPage> {
         let theme_key = self.settings.theme_key();
         let cur_key = self.cur_key.clone();
-        let pad_y = crate::reader::PAD_Y + crate::reader::HEAD_H;
         let reader = self.reader.as_ref()?;
-        let target = reader.chapter as i32 + delta;
-        if target < 0 || target as usize >= reader.book.chapters.len() {
+        let pad_y = reader.pad_y();
+        if target >= reader.book.chapters.len() {
             return None;
         }
-        let target = target as usize;
-        let pre = if delta < 0 {
+        let pre = if target < reader.chapter {
             reader.pre_prev.as_ref()
         } else {
             reader.pre_next.as_ref()
@@ -5038,7 +5461,7 @@ impl App {
         };
         let tops = p.layout.page_tops(reader.h, pad_y);
         let ranges = p.layout.page_line_ranges(reader.h, pad_y);
-        let pg = if delta < 0 {
+        let pg = if last {
             ranges.len().saturating_sub(1)
         } else {
             0
@@ -5056,10 +5479,13 @@ impl App {
             top,
             reader.w,
             reader.h,
+            p.layout.pad_x,
+            reader.spacing,
             None,
             theme_key,
             &hl,
             scale,
+            reader.typo_epoch(),
         );
         Some(ChapterPage {
             ch: target,
@@ -5131,6 +5557,11 @@ impl App {
             Some(f) => f.dir,
             None => return,
         };
+        // 跳章动画：邻页就是目标章的首页（不是邻章的末页），按目标章单独取版面。
+        if let Some(tc) = self.flip.as_ref().and_then(|f| f.target) {
+            self.ensure_chapter_flip_tex(ctx, tc, false, w_px, h_px, scale);
+            return;
+        }
         let (top, range, key, hl) = {
             let reader = match self.reader.as_ref() {
                 Some(r) => r,
@@ -5139,7 +5570,8 @@ impl App {
             let target = reader.page as i32 + dir as i32;
             if target < 0 || target as usize >= reader.page_count() {
                 // 本章到头了：邻页就是下一章首页 / 上一章末页，交给邻章预载版面。
-                self.ensure_chapter_flip_tex(ctx, dir as i32, w_px, h_px, scale);
+                let tc = (reader.chapter as i32 + dir as i32).max(0) as usize;
+                self.ensure_chapter_flip_tex(ctx, tc, dir < 0, w_px, h_px, scale);
                 return;
             }
             let (top, range) = match reader.page_frame(target as usize) {
@@ -5189,16 +5621,17 @@ impl App {
         }
     }
 
-    /// 跨章跟手翻页：露出邻章的首 / 末页纹理（和邻章预载共用同一套版面与缓存键）。
+    /// 跨章跟手翻页：露出邻章的首页 / 末页纹理（和邻章预载共用同一套版面与缓存键）。
     fn ensure_chapter_flip_tex(
         &mut self,
         ctx: &egui::Context,
-        delta: i32,
+        target: usize,
+        last: bool,
         w_px: f32,
         h_px: f32,
         scale: f32,
     ) {
-        let info = match self.chapter_page_info(delta, scale) {
+        let info = match self.chapter_page_info(target, last, scale) {
             Some(i) => i,
             None => return,
         };
@@ -5316,6 +5749,114 @@ impl App {
         got
     }
 
+    /// 下发一页的预载任务（相对当前页偏移 `delta`，`prio` 越小越先画）。
+    /// 已在缓存 / 已在后台队列 / 后台画崩过的页都不重复下发，返回是否真的入队。
+    fn submit_page_job(
+        &mut self,
+        delta: i32,
+        prio: u8,
+        w_px: f32,
+        h_px: f32,
+        ppp: f32,
+        theme_key: u16,
+    ) -> bool {
+        let (top, range, key, hl) = {
+            let r = match self.reader.as_ref() {
+                Some(r) => r,
+                None => return false,
+            };
+            if r.sel.is_some() {
+                return false;
+            }
+            let target = r.page as i32 + delta;
+            if target < 0 || target as usize >= r.page_count() {
+                return false;
+            }
+            let (top, range) = match r.page_frame(target as usize) {
+                Some(v) => v,
+                None => return false,
+            };
+            let hl = self.notes.ranges(&self.cur_key, r.chapter);
+            let key = page_key(r, top, None, theme_key, &hl, ppp);
+            (top, range, key, hl)
+        };
+        // 同一页已经在缓存里，不必再画一遍。
+        if self.cached_page(key).is_some() {
+            return false;
+        }
+        // 已经在后台队列里：不重复下发，等成品回来。
+        if self
+            .prefetcher
+            .as_ref()
+            .is_some_and(|p| p.queued.contains(&key))
+        {
+            return false;
+        }
+        // 这一页在后台画崩过：不再排队，交给 UI 线程现场绘制兜底。
+        if self.prefetch_fail.contains(&key) {
+            return false;
+        }
+        let (lines, pad_x, path, base) = {
+            let r = match self.reader.as_ref() {
+                Some(r) => r,
+                None => return false,
+            };
+            let (a, b) = match range {
+                Some(v) => v,
+                None => r.layout.visible_range(top, top + r.h),
+            };
+            let lines = crate::render::prefetch::slice_lines(&r.layout.lines, a, b);
+            let base = crate::epub::container::dir_of(
+                r.book
+                    .chapters
+                    .get(r.chapter)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or(""),
+            );
+            (lines, r.layout.pad_x, r.book.path.clone(), base)
+        };
+        let (chapter, page) = match self.reader.as_ref() {
+            Some(r) => (r.chapter, (r.page as i32 + delta) as usize),
+            None => return false,
+        };
+        let view = match self.prefetch_view.as_ref() {
+            Some((c, v)) if *c == chapter => v.clone(),
+            _ => {
+                let v = match self.reader.as_ref() {
+                    Some(r) => std::sync::Arc::new(r.view.clone()),
+                    None => return false,
+                };
+                self.prefetch_view = Some((chapter, v.clone()));
+                v
+            }
+        };
+        let job = crate::render::prefetch::PageJob {
+            key,
+            path,
+            base,
+            chapter,
+            page,
+            theme: self.settings.theme(),
+            width: w_px.max(1.0) as u32,
+            height: h_px.max(1.0) as u32,
+            scroll: top,
+            scale: ppp,
+            size: self.settings.size,
+            view,
+            lines,
+            pad_x,
+            highlights: hl,
+        };
+        let ok = match &mut self.prefetcher {
+            Some(p) => p.submit(job, prio),
+            None => false,
+        };
+        if ok {
+            self.push_slot(key);
+        }
+        ok
+    }
+
     /// 空闲帧预渲染邻页：翻页起手 / 落位直接复用缓存纹理，动画不再掉帧。
     /// 拖动翻页期间也继续补页：手指在屏上时下一帧就可能要翻，停手才补就晚了。
     /// 页面本身交给预载线程画，UI 线程每帧只下发任务 + 回收一两张成品纹理。
@@ -5378,6 +5919,39 @@ impl App {
             self.ctx.request_repaint();
         }
         let now = self.ctx.input(|i| i.time);
+        // 排版参数还在改：拖动期间一个字节都不重排（样式 2.7ms + 重排 0.5ms 逐帧
+        // 做会吃掉跟手感），停手 `TYPO_SETTLE` 之后一次性应用。
+        // 这段期间也先不下发预载任务：旧排版画出来的页一应用就全作废。
+        if self.typo_pending {
+            if now - self.typo_at < TYPO_SETTLE {
+                self.ctx
+                    .request_repaint_after(std::time::Duration::from_millis(16));
+                return;
+            }
+            self.commit_read_style(now);
+        }
+        // 排版参数正在被拖动改动：这一段只保证「当前页」用最新参数画出来。
+        // 排版代数每帧都变，邻页任务下发出去立刻作废——后台线程会被一堆废任务
+        // 占满，真正要显示的这一页反而排在最后。停手 `TYPO_SETTLE` 之后才恢复正常的多页预载。
+        if self.typo_dirty {
+            if now - self.typo_at < TYPO_SETTLE {
+                if self.submit_page_job(0, 0, w_px, h_px, ppp, theme_key) {
+                    self.prefetch_last = now;
+                }
+                // 后台画一页要 50~100ms，续帧只用来把成品收上来；滑条跟手不受影响。
+                self.ctx
+                    .request_repaint_after(std::time::Duration::from_millis(16));
+                return;
+            }
+            self.typo_dirty = false;
+            // 停手：把当前页按最新排版排到最高优先级，画好即替换画布。
+            // 邻页预载里没有 delta 0，不在这里显式排一页的话，
+            // 画布只能等 `TYPO_DEFER` 到期后同步兜底重绘。
+            if self.submit_page_job(0, 0, w_px, h_px, ppp, theme_key) {
+                self.prefetch_last = now;
+            }
+            self.ctx.request_repaint();
+        }
         // 邻页任务按「翻页方向优先」排优先级：往回翻时 -1 页就是下一张要显示的，
         // 它必须排在最前；不按方向排序的话，快速回翻会一直等着「前方」那几页
         // 画完，真正要露出的彩页反而排在后面——翻到 11 页往回滚还看到加载动作，
@@ -5396,99 +5970,7 @@ impl App {
         for (rank, delta) in deltas.into_iter().enumerate() {
             // 优先级 = 在「下一张要显示」的顺序里的名次：1 最近，10 最远。
             let prio = (rank as u8) + 1;
-            let (top, range, key, hl) = {
-                let r = match self.reader.as_ref() {
-                    Some(r) => r,
-                    None => return,
-                };
-                if r.sel.is_some() {
-                    return;
-                }
-                let target = r.page as i32 + delta;
-                if target < 0 || target as usize >= r.page_count() {
-                    continue;
-                }
-                let (top, range) = match r.page_frame(target as usize) {
-                    Some(v) => v,
-                    None => continue,
-                };
-                let hl = self.notes.ranges(&self.cur_key, r.chapter);
-                let key = page_key(r, top, None, theme_key, &hl, ppp);
-                (top, range, key, hl)
-            };
-            // 同一页已经在缓存里，不必再画一遍。
-            if self.cached_page(key).is_some() {
-                continue;
-            }
-            // 已经在后台队列里：不重复下发，等成品回来。
-            if self
-                .prefetcher
-                .as_ref()
-                .is_some_and(|p| p.queued.contains(&key))
-            {
-                continue;
-            }
-            // 这一页在后台画崩过：不再排队，交给 UI 线程现场绘制兜底。
-            if self.prefetch_fail.contains(&key) {
-                continue;
-            }
-            let (lines, pad_x, path, base) = {
-                let r = match self.reader.as_ref() {
-                    Some(r) => r,
-                    None => return,
-                };
-                let (a, b) = match range {
-                    Some(v) => v,
-                    None => r.layout.visible_range(top, top + r.h),
-                };
-                let lines = crate::render::prefetch::slice_lines(&r.layout.lines, a, b);
-                let base = crate::epub::container::dir_of(
-                    r.book
-                        .chapters
-                        .get(r.chapter)
-                        .map(|c| c.name.as_str())
-                        .unwrap_or(""),
-                );
-                (lines, r.layout.pad_x, r.book.path.clone(), base)
-            };
-            let view = match self.prefetch_view.as_ref() {
-                Some((c, v)) if *c == self.reader.as_ref().map(|r| r.chapter).unwrap_or(0) => {
-                    v.clone()
-                }
-                _ => {
-                    let ch = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
-                    let v = match self.reader.as_ref() {
-                        Some(r) => std::sync::Arc::new(r.view.clone()),
-                        None => return,
-                    };
-                    self.prefetch_view = Some((ch, v.clone()));
-                    v
-                }
-            };
-            let job = crate::render::prefetch::PageJob {
-                key,
-                path,
-                base,
-                chapter: self.reader.as_ref().map(|r| r.chapter).unwrap_or(0),
-                page: (self.reader.as_ref().map(|r| r.page as i32).unwrap_or(0) + delta) as usize,
-                theme: self.settings.theme(),
-                width: w_px.max(1.0) as u32,
-                height: h_px.max(1.0) as u32,
-                scroll: top,
-                scale: ppp,
-                size: self.settings.size,
-                spacing: self.settings.spacing,
-                view,
-                lines,
-                pad_x,
-                highlights: hl,
-            };
-            let ok = match &mut self.prefetcher {
-                Some(p) => p.submit(job, prio),
-                None => false,
-            };
-            if ok {
-                self.push_slot(key);
+            if self.submit_page_job(delta, prio, w_px, h_px, ppp, theme_key) {
                 submitted += 1;
             }
         }
@@ -5634,8 +6116,10 @@ impl App {
         );
         // 还没被卷走的当前页：折痕是斜的，逐行按折痕截断纹理。
         // 边缘多给半像素，和阴影带交叠，避免两条 mesh 接缝漏出一条虚线。
-        let mut page = egui::Mesh::default();
-        page.texture_id = cur.id();
+        let mut page = egui::Mesh {
+            texture_id: cur.id(),
+            ..Default::default()
+        };
         for i in 0..=rows {
             let (fold, y, yn) = fold_at(i);
             let xn = ((fold - rect.left()) / w).clamp(0.0, 1.0);
@@ -5668,29 +6152,85 @@ impl App {
             Color32::from_black_alpha((70.0 * shade) as u8),
             Color32::from_black_alpha(0),
         );
-        // 卷起的纸背：起手那一角更厚，翻到一半最鼓，翻完自然收窄。
+        // 卷起的纸背：掀起来的是一整张纸，不是一条纸边。纸背宽度跟着「掀了多少」
+        // 变化——起手瞬间只在角上折起一小片，翻到一半整张纸立起来最宽，快翻完再收回。
         let lift = ((prog * 3.0).min(1.0)) * (((1.0 - prog) * 3.0).min(1.0));
-        let curl = (w * 0.05).max(8.0) * lift;
         let paper = if th.dark {
             mix(blank, Color32::from_rgb(255, 255, 255), 0.07)
         } else {
             mix(blank, Color32::from_rgb(0, 0, 0), 0.04)
         };
-        if curl > 0.5 {
-            band(
-                out,
-                &|yn| curl * (0.35 + 0.65 * (1.0 - (corner - yn).abs())),
-                mix(paper, Color32::from_rgb(0, 0, 0), 0.28),
-                paper,
-            );
+        // 最宽约页面宽度的三成：比原来那条 5% 的细边真实得多，又不会盖掉大半张邻页。
+        let curl_max = w * 0.30 * lift;
+        // 沿折痕方向宽度也变：起手角那头卷得最多，另一头卷得少，纸是斜着掀起来的。
+        let cw_at = |yn: f32| curl_max * (0.45 + 0.55 * (1.0 - (corner - yn).abs()));
+        if curl_max > 0.5 {
+            // 纸背是素纸：翻过去的那一面不印字，只给纸色与明暗。之前把正文镜像过来
+            // 贴上去，看起来像同一页叠印了两遍，掀起来的那张纸反而分不清正反。
+            // 横截面给三段（贴折痕 / 中段 / 外沿），明暗从亮到暗，纸的弯曲才有体积感。
+            let mut back = egui::Mesh::default();
+            for i in 0..=rows {
+                let (fold, y, yn) = fold_at(i);
+                let cw = cw_at(yn);
+                back.colored_vertex(pos2(fold, y), mix(paper, Color32::from_rgb(0, 0, 0), 0.04));
+                back.colored_vertex(
+                    pos2(fold + out * cw * 0.55, y),
+                    mix(paper, Color32::from_rgb(0, 0, 0), 0.16),
+                );
+                back.colored_vertex(
+                    pos2(fold + out * cw, y),
+                    mix(paper, Color32::from_rgb(0, 0, 0), 0.40),
+                );
+            }
+            for i in 0..rows {
+                let a = (i * 3) as u32;
+                // 每行三个顶点，两段四边形
+                back.indices.extend_from_slice(&[
+                    a, a + 3, a + 1, a + 1, a + 3, a + 4, a + 1, a + 4, a + 2, a + 2, a + 4, a + 5,
+                ]);
+            }
+            p.add(egui::Shape::mesh(back));
             // 纸背外沿补一条抗锯齿的实线：mesh 的斜边不做抗锯齿，不描边会露出台阶。
             let edge: Vec<Pos2> = (0..=rows)
                 .map(|i| {
                     let (fold, y, yn) = fold_at(i);
-                    pos2(fold + out * curl * (0.35 + 0.65 * (1.0 - (corner - yn).abs())), y)
+                    pos2(fold + out * cw_at(yn), y)
                 })
                 .collect();
-            p.add(egui::Shape::line(edge, egui::Stroke::new(1.4, paper)));
+            p.add(egui::Shape::line(edge, egui::Stroke::new(1.2, paper)));
+            // 外沿内侧再压一道细暗线：纸有厚度，边缘不会是一根白线直接切过去。
+            let edge_in: Vec<Pos2> = (0..=rows)
+                .map(|i| {
+                    let (fold, y, yn) = fold_at(i);
+                    pos2(fold + out * (cw_at(yn) - 1.2), y)
+                })
+                .collect();
+            p.add(egui::Shape::line(
+                edge_in,
+                egui::Stroke::new(
+                    1.2,
+                    mix(paper, Color32::from_rgb(0, 0, 0), 0.55),
+                ),
+            ));
+            // 纸背投在邻页上的影子：从外沿往外淡出，让掀起来的纸和下面的页分得开。
+            let mut drop = egui::Mesh::default();
+            for i in 0..=rows {
+                let (fold, y, yn) = fold_at(i);
+                drop.colored_vertex(
+                    pos2(fold + out * cw_at(yn), y),
+                    Color32::from_black_alpha((70.0 * shade) as u8),
+                );
+                drop.colored_vertex(
+                    pos2(fold + out * (cw_at(yn) + w * 0.10), y),
+                    Color32::from_black_alpha(0),
+                );
+            }
+            for i in 0..rows {
+                let a = (i * 2) as u32;
+                drop.indices
+                    .extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
+            }
+            p.add(egui::Shape::mesh(drop));
         }
         // 折痕高光：一条斜细亮线，明确纸被折起的位置，同时抹平接缝处的锯齿。
         let crease: Vec<Pos2> = (0..=rows)
@@ -5745,17 +6285,48 @@ impl App {
 
     /// 阅读面板里改完字号/行距后统一生效：重建排版样式并触发重排。
     fn apply_read_style(&mut self) {
+        self.mark_read_style();
+    }
+
+    /// 排版参数变了：只记账，等停手后一次性应用。
+    /// 拖滑条时字号每帧都在变，样式重建 2.7ms + 重排 0.5ms 逐帧做会吃掉跟手感，
+    /// 而这段排版结果本来就来不及显示（新页由后台画），逐帧重排纯属白做。
+    fn mark_read_style(&mut self) {
+        self.typo_pending = true;
+        self.typo_at = self.ctx.input(|i| i.time);
+        // 停手之后多半不会再有人触发重绘，得自己约一帧来应用参数。
+        self.ctx
+            .request_repaint_after(std::time::Duration::from_secs_f64(TYPO_SETTLE));
+    }
+
+    /// 停手：按最新参数重建样式、重排，并让旧排版的后台任务作废。
+    fn commit_read_style(&mut self, now: f64) {
+        self.typo_pending = false;
         if let Some(renderer) = &mut self.renderer {
-            let styles = renderer.build_styles(self.settings.size, self.settings.spacing);
+            let styles = renderer.build_styles(self.settings.size);
             if let Some(r) = &mut self.reader {
-                r.styles = styles;
-                r.spacing = self.settings.spacing;
                 r.zone = self.settings.zone;
-                r.pages_sig = None;
-                r.relayout(None);
+                r.apply_typography(
+                    styles,
+                    self.settings.spacing,
+                    self.settings.para_gap,
+                    self.settings.pad_x,
+                    self.settings.pad_y,
+                    self.settings.indent.round() as usize,
+                );
             }
         }
-        self.canvas_key = None;
+        // 排版一变，后台按旧排版画的页全部作废（缓存键带排版代数，永不命中）：
+        // 在途任务与视图快照清掉，别让后台线程接着画没人要的页。
+        self.prefetch_slots.clear();
+        self.prefetch_view = None;
+        // 旧代数的纹理也不再可能被命中，清空，别白占显存。
+        self.page_cache.clear();
+        self.typo_dirty = true;
+        self.typo_at = now;
+        self.ctx.request_repaint();
+        // 画布纹理保留：新排版的页由后台线程画好放进缓存，下一帧命中即替换。
+        // 这期间 UI 线程不再现场重绘整页（实测一页 60~90ms，每帧都画必卡）。
     }
 
     fn close_book(&mut self) {
@@ -6078,12 +6649,60 @@ impl App {
                     FONT_SIZE_MIN..=FONT_SIZE_MAX,
                     1.0,
                 );
+                // 排版组：预设（粗调）在前，四项细调在后，和阅读页底部面板的分组顺序一致。
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("排版预设").size(12.0));
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let cur = self.settings.preset_index();
+                        // 右到左布局会把控件倒着排，反序迭代让按钮从左到右仍是紧凑/标准/宽松。
+                        for (i, ps) in TYPO_PRESETS.iter().enumerate().rev() {
+                            let on = cur == Some(i);
+                            if ui
+                                .selectable_label(on, RichText::new(ps.name).size(12.0))
+                                .clicked()
+                                && !on
+                            {
+                                self.settings.apply_preset(i);
+                                changed = true;
+                            }
+                        }
+                    });
+                });
                 changed |= slider_row(
                     ui,
                     "行距",
                     &mut self.settings.spacing,
                     SPACING_MIN..=SPACING_MAX,
+                    0.05,
+                );
+                changed |= slider_row(
+                    ui,
+                    "段距",
+                    &mut self.settings.para_gap,
+                    PARA_GAP_MIN..=PARA_GAP_MAX,
                     0.1,
+                );
+                changed |= slider_row(
+                    ui,
+                    "首行缩进",
+                    &mut self.settings.indent,
+                    INDENT_MIN..=INDENT_MAX,
+                    1.0,
+                );
+                changed |= slider_row_px(
+                    ui,
+                    "上下边距",
+                    &mut self.settings.pad_y,
+                    PAD_Y_MIN..=PAD_Y_MAX,
+                    PAD_STEP as f64,
+                );
+                changed |= slider_row_px(
+                    ui,
+                    "左右边距",
+                    &mut self.settings.pad_x,
+                    PAD_X_MIN..=PAD_X_MAX,
+                    PAD_STEP as f64,
                 );
                 changed |= slider_row_pct(
                     ui,
@@ -6091,6 +6710,7 @@ impl App {
                     &mut self.settings.zone,
                     ZONE_MIN..=ZONE_MAX,
                     0.01,
+                    0,
                 );
                 changed |= self.ui_scale_row(ui);
                 ui.separator();
@@ -6172,18 +6792,7 @@ impl App {
 
         if changed {
             self.settings.save();
-            if let Some(renderer) = &mut self.renderer {
-                let styles = renderer.build_styles(self.settings.size, self.settings.spacing);
-                if let Some(r) = &mut self.reader {
-                    r.styles = styles;
-                    r.spacing = self.settings.spacing;
-                    r.zone = self.settings.zone;
-                    r.pages_sig = None;
-                    // 排版参数变了：预载的邻章版面已失效，先丢掉再按新参数重排。
-                    r.clear_preload();
-                    r.relayout(None);
-                }
-            }
+            self.apply_read_style();
             self.canvas_key = None;
         }
     }
@@ -6324,6 +6933,11 @@ impl App {
             None => return,
         };
         const FONT: f32 = 14.0;
+        let pad_x = self
+            .reader
+            .as_ref()
+            .map(|r| r.pad_x_px())
+            .unwrap_or(reader::PAD_X);
         // 估算单行内容宽度（CJK 按全角，西文按半角），只用来定浮层宽度。
         let ink: f32 = text
             .chars()
@@ -6331,7 +6945,7 @@ impl App {
             .sum();
         let max_w = self
             .canvas_rect
-            .map(|b| (b.width() - 2.0 * reader::PAD_X).clamp(160.0, 420.0))
+            .map(|b| (b.width() - 2.0 * pad_x).clamp(160.0, 420.0))
             .unwrap_or(320.0);
         // 标题行 + 内边距 + 少量富余，保证短注释不换行、长注释按上限换行。
         let want = (ink + 48.0).clamp(120.0, max_w);
@@ -6854,6 +7468,16 @@ fn color_swatch(ui: &mut egui::Ui, rgb: &mut [u8; 3], salt: &str) -> bool {
     changed
 }
 
+/// 行距显示：预设里有 1.25 / 1.4 / 1.8 这种「.05 进位」的档位，
+/// 只保留一位小数会把 1.25 显示成 1.2，看起来和实际排版对不上。
+fn spacing_label(v: f32) -> String {
+    if (v * 100.0).round() % 10.0 == 0.0 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.2}")
+    }
+}
+
 /// 设置面板里的一行「标签 + 滑条 + 数值」，拖动/点击返回新值。
 fn bar_slider(
     ui: &mut egui::Ui,
@@ -6869,23 +7493,25 @@ fn bar_slider(
     live: bool,
 ) -> Option<f32> {
     let ly = row.center().y;
-    p.text(
+    let label_rect = p.text(
         pos2(row.left(), ly),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(13.0),
+        egui::FontId::proportional(12.5),
         c.fg,
     );
-    p.text(
+    let value_rect = p.text(
         pos2(row.right(), ly),
         egui::Align2::RIGHT_CENTER,
         text,
-        egui::FontId::proportional(12.0),
+        egui::FontId::proportional(11.5),
         c.dim,
     );
+    // 轨道两端按标签 / 数值的实际宽度让位：「首行缩进」「上下边距」这类四个字
+    // 比固定 46px 的偏移更宽，写死偏移会让轨道和滑块压到字上。
     let track = Rect::from_min_max(
-        pos2(row.left() + 46.0, ly - 1.5),
-        pos2(row.right() - 52.0, ly + 1.5),
+        pos2((label_rect.right() + 12.0).min(row.right()), ly - 1.5),
+        pos2((value_rect.left() - 12.0).max(row.left()), ly + 1.5),
     );
     let k = ((value - min) / (max - min)).clamp(0.0, 1.0);
     p.rect_filled(track, 1.5, c.faint);

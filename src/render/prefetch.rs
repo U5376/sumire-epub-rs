@@ -39,7 +39,6 @@ pub struct PageJob {
     pub scroll: f32,
     pub scale: f32,
     pub size: f32,
-    pub spacing: f32,
     pub view: Arc<ReaderView>,
     pub lines: Vec<Line>,
     pub pad_x: f32,
@@ -108,6 +107,20 @@ impl PagePrefetcher {
             it.job = job;
             return false;
         }
+        // 同一页（章号 + 页号）换了参数（排版 / 主题 / 高亮）：旧参数画出来的成品
+        // 已经不可能被命中，留着只会占住工作线程的时间。直接换成最新的这一份，
+        // 否则拖动排版滑条时队列里会堆满同一页的作废任务。
+        if let Some(i) = q
+            .iter()
+            .position(|it| it.job.chapter == job.chapter && it.job.page == job.page)
+        {
+            let old = q.remove(i);
+            self.queued.retain(|k| *k != old.key);
+            q.push(Queued { prio, key, job });
+            self.queued.push(key);
+            self.shared.cv.notify_one();
+            return true;
+        }
         // 已经被工作线程取走、正在画：它不在 pending 里，但仍在 queued 里。
         // 这时再排一份就会把同一页画两遍，白占一整个页的绘制时间，
         // 后面的页因此被拖慢——快速连翻时每一帧都会重发窗口内的页，
@@ -169,7 +182,7 @@ impl Drop for PagePrefetcher {
 fn run(shared: Arc<Shared>, fonts: Arc<glyph::Fonts>, store: Arc<ImgStore>) {
     let mut renderer = Renderer::with_store(fonts.clone(), store.clone());
     let mut open: Option<(PathBuf, Archive)> = None;
-    let mut styles: Option<(f32, f32, Arc<StyleMap>)> = None;
+    let mut styles: Option<(f32, Arc<StyleMap>)> = None;
     loop {
         // 按优先级取一件：等活儿的时候挂在条件变量上，不空转。
         let job = {
@@ -204,12 +217,10 @@ fn run(shared: Arc<Shared>, fonts: Arc<glyph::Fonts>, store: Arc<ImgStore>) {
             open = Archive::open(&job.path).ok().map(|a| (job.path.clone(), a));
         }
         let arc = match &styles {
-            Some((s, sp, m)) if (*s - job.size).abs() < 1e-4 && (*sp - job.spacing).abs() < 1e-4 => {
-                m.clone()
-            }
+            Some((s, m)) if (*s - job.size).abs() < 1e-4 => m.clone(),
             _ => {
-                let m = renderer.build_styles(job.size, job.spacing);
-                styles = Some((job.size, job.spacing, m.clone()));
+                let m = renderer.build_styles(job.size);
+                styles = Some((job.size, m.clone()));
                 m
             }
         };
@@ -288,6 +299,7 @@ mod tests {
     /// 诊断：整页插图「解码」与「缩放」各占多少时间。
     /// 彩页页面的绘制耗时几乎全在这两步，判断优化方向必须靠实测而不是猜。
     #[test]
+    #[ignore = "时间敏感的性能基准：cargo test -- --ignored --test-threads=1 单独跑"]
     fn diag_image_decode_cost() {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK);
         let arch = match Archive::open(&p) {
@@ -339,9 +351,9 @@ mod tests {
             None => return,
         };
         let mut ui_renderer = Renderer::new(fonts);
-        let styles = ui_renderer.build_styles(19.0, 1.0);
+        let styles = ui_renderer.build_styles(19.0);
         let mut worker = Renderer::with_fonts(ui_renderer.fonts.clone());
-        worker.build_styles(19.0, 1.0);
+        worker.build_styles(19.0);
         let mut r = Reader::new(book, styles.clone(), 900.0, 1300.0);
         let nch = r.book.chapters.len().min(4);
         let mut checked = 0;
@@ -421,6 +433,7 @@ mod tests {
     /// 诊断：连续翻页时 UI 线程在「下发任务」侧的实际开销，以及邻章预排版的开销。
     /// 单帧预算 16ms，这两项都必须远低于它（整页绘制已在工作线程里做）。
     #[test]
+    #[ignore = "时间敏感的性能基准：cargo test -- --ignored --test-threads=1 单独跑"]
     fn diag_ui_side_cost() {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK);
         let book = match Book::open(&p) {
@@ -434,7 +447,7 @@ mod tests {
             None => return,
         };
         let mut renderer = Renderer::new(fonts);
-        let styles = renderer.build_styles(19.0, 1.0);
+        let styles = renderer.build_styles(19.0);
         let mut r = Reader::new(book, styles, 900.0, 1300.0);
         let nch = r.book.chapters.len().min(8);
         let mut worst_submit = 0.0f64;
@@ -488,6 +501,7 @@ mod tests {
     /// 连续翻页的间隔约 150–300ms，单页耗时必须明显低于它，否则页面等不到成品、
     /// UI 线程只能现场重画，卡顿就回来了。
     #[test]
+    #[ignore = "时间敏感的性能基准：cargo test -- --ignored --test-threads=1 单独跑"]
     fn diag_worker_throughput() {
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK);
         let book = match Book::open(&p) {
@@ -502,7 +516,7 @@ mod tests {
         };
         let fonts = std::sync::Arc::new(fonts);
         let mut renderer = Renderer::with_fonts(fonts.clone());
-        let styles = renderer.build_styles(19.0, 1.0);
+        let styles = renderer.build_styles(19.0);
         let mut r = Reader::new(book, styles, 900.0, 1300.0);
         let mut pf = PagePrefetcher::new(fonts, Arc::new(ImgStore::new()));
         let nch = r.book.chapters.len().min(6);
@@ -544,7 +558,6 @@ mod tests {
                     scroll: top,
                     scale: 1.5,
                     size: 19.0,
-                    spacing: 1.0,
                     view: view.clone(),
                     lines: slice_lines(&r.layout.lines, a, b),
                     pad_x: r.layout.pad_x,
@@ -594,6 +607,7 @@ mod tests {
     /// 统计「翻到的那一刻成品是否已经就绪」。有页迟到就说明工作线程吞吐不够，
     /// 快速连翻时必然出现现场重画的加载动作——这是硬指标，不能靠动画掩盖。
     #[test]
+    #[ignore = "时间敏感的性能基准：cargo test -- --ignored --test-threads=1 单独跑"]
     fn diag_fast_flip_color_chapter() {
         use std::time::{Duration, Instant};
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK);
@@ -609,7 +623,7 @@ mod tests {
         };
         let fonts = std::sync::Arc::new(fonts);
         let mut renderer = Renderer::with_fonts(fonts.clone());
-        let styles = renderer.build_styles(19.0, 1.0);
+        let styles = renderer.build_styles(19.0);
         let mut r = Reader::new(book, styles, 900.0, 1300.0);
         // 彩页章（插图最多的那一章）+ 紧随其后的正文章：跨章翻页是真实场景。
         let mut pick = (0usize, 0usize);
@@ -667,7 +681,6 @@ mod tests {
                         scroll: top,
                         scale: 1.5,
                         size: 19.0,
-                        spacing: 1.0,
                         view: view.clone(),
                         lines: slice_lines(&r.layout.lines, a, b),
                         pad_x: r.layout.pad_x,
@@ -739,6 +752,7 @@ mod tests {
     /// 而且每跨一章都要重新排版，旧页任务还占着队列。任何一页迟到，
     /// 翻到彩图时就会现场重画——同样是硬指标，不接受「动画遮一下」。
     #[test]
+    #[ignore = "时间敏感的性能基准：cargo test -- --ignored --test-threads=1 单独跑"]
     fn diag_flip_back_to_color_pages() {
         use std::time::{Duration, Instant};
         let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK);
@@ -754,7 +768,7 @@ mod tests {
         };
         let fonts = std::sync::Arc::new(fonts);
         let mut renderer = Renderer::with_fonts(fonts.clone());
-        let styles = renderer.build_styles(19.0, 1.0);
+        let styles = renderer.build_styles(19.0);
         let mut r = Reader::new(book, styles, 900.0, 1300.0);
         // 计划表按「往回翻」的顺序排：从末章末页一路退到第 0 章第 0 页，
         // 开头那几张彩图正好是最后一站。
@@ -802,7 +816,6 @@ mod tests {
                         scroll: top,
                         scale: 1.5,
                         size: 19.0,
-                        spacing: 1.0,
                         view: view.clone(),
                         lines: slice_lines(&r.layout.lines, a, b),
                         pad_x: r.layout.pad_x,

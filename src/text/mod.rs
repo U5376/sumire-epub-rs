@@ -171,6 +171,15 @@ pub fn build_reader_view(source: &str) -> ReaderView {
 
 /// 同 `build_reader_view`，但使用调用方准备好的样式表（章节 `<style>` + 外链 CSS）。
 pub fn build_reader_view_with(source: &str, sheet: &css::StyleSheet) -> ReaderView {
+    build_reader_view_with_indent(source, sheet, 1)
+}
+
+/// 同上，并指定首行缩进的全角字符个数（0 表示不缩进）。
+pub fn build_reader_view_with_indent(
+    source: &str,
+    sheet: &css::StyleSheet,
+    indent: usize,
+) -> ReaderView {
     let src: Vec<char> = source.chars().collect();
     if src.is_empty() {
         return ReaderView::default();
@@ -206,7 +215,7 @@ pub fn build_reader_view_with(source: &str, sheet: &css::StyleSheet) -> ReaderVi
     }
 
     let (raw, raw_map) = tags::normalize_breaks(&raw, &raw_map);
-    let (text, map) = tags::indent_lines(&raw, &raw_map);
+    let (text, map) = tags::indent_lines(&raw, &raw_map, indent);
     let (text, map, rubies) = ruby::extract_rubies(&text, &map, &src);
     let (text, map, rubies, headings) = styles::extract_headings(&text, &map, &rubies);
     let (text, map, rubies, headings, font_ranges, deco, emph) =

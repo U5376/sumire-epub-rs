@@ -327,7 +327,7 @@ fn layout_dump(path: &str, size: f32, width: f32, avail_h: f32) {
                 .collect(),
             _ => std::collections::HashMap::new(),
         };
-        let boxes = reader::boxes_for(&view, width, avail_h, em, &dims);
+        let boxes = reader::boxes_for(&view, width, reader::PAD_X, avail_h, em, &dims);
         let style_ranges: Vec<(usize, usize, String)> = if view.styles.is_empty() {
             view.headings
                 .iter()
@@ -347,6 +347,7 @@ fn layout_dump(path: &str, size: f32, width: f32, avail_h: f32) {
             1.0,
             15.0,
             14.0,
+            1.0,
             1.0,
             &view.emph,
         );

@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use ab_glyph::{Font, FontArc, FontRef, FontVec, OutlineCurve, ScaleFont};
+use ab_glyph_rasterizer::{point, Rasterizer};
 use tiny_skia::{Path, PathBuilder};
 
 pub struct Fonts {
@@ -17,6 +18,111 @@ pub struct Fonts {
     pub latin_bold: Option<FontArc>,
     pub px: f32,
     fallback: Mutex<Fallback>,
+    /// 字形覆盖率位图缓存（键见 `mask_at`）。
+    ///
+    /// 光栅化结果与颜色无关，同一字形在不同主题、不同颜色下共用一份；
+    /// 缓存挂在共享的 `Fonts` 上，预载线程先画过的页在 UI 线程上直接命中。
+    masks: Mutex<HashMap<MaskKey, Option<Arc<GlyphMask>>>>,
+}
+
+/// 字形位图缓存键：(物理 em 字号位模式, 字符, 粗体/斜体/亚像素档位)。
+type MaskKey = (u32, char, u8);
+
+/// 一个字形光栅化后的覆盖率位图（灰度 0~255，行优先）。
+///
+/// 直接贴覆盖率位图而不是把字形轮廓交给 tiny-skia 填充：tiny-skia 的抗锯齿
+/// 填充开销按**路径包围盒**面积算（先算一整块 mask 再合成），一页上千字就是
+/// 把整页面积反复算几十遍；覆盖率位图只按字形的墨迹范围算，且能缓存复用。
+pub struct GlyphMask {
+    pub w: u32,
+    pub h: u32,
+    /// 位图左上角相对字形原点（基线左端）的物理像素偏移。
+    pub ox: i32,
+    pub oy: i32,
+    pub cov: Vec<u8>,
+}
+
+/// 光栅化一个字形到覆盖率位图。
+///
+/// `px` 是物理像素下的 em 尺寸（排版坐标 * 渲染倍率），`sub` 是横向亚像素
+/// 偏移（0 / 0.25 / 0.5 / 0.75 像素），`italic` 走合成斜体（水平错切 0.18）。
+fn rasterize_mask(face: &FontArc, px: f32, ch: char, italic: bool, sub: f32) -> Option<GlyphMask> {
+    let outline = face.outline(face.glyph_id(ch))?;
+    if outline.curves.is_empty() {
+        return None;
+    }
+    let upem = face.units_per_em().unwrap_or(1000.0);
+    let k = px / upem;
+    let shear = if italic { -0.18 } else { 0.0 };
+    // 字体单位 → 物理像素（y 翻到屏幕方向），再按合成斜体水平错切、加亚像素偏移。
+    let tf = |p: &ab_glyph::Point| {
+        let y = -p.y * k;
+        point(p.x * k + shear * y + sub, y)
+    };
+    // 控制点包围盒包含整条曲线，按它取位图范围（略保守，但不会漏画）。
+    let (mut minx, mut miny, mut maxx, mut maxy) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    let mut grow = |p: ab_glyph_rasterizer::Point| {
+        minx = minx.min(p.x);
+        miny = miny.min(p.y);
+        maxx = maxx.max(p.x);
+        maxy = maxy.max(p.y);
+    };
+    for c in outline.curves.iter() {
+        match c {
+            OutlineCurve::Line(p0, p1) => {
+                grow(tf(p0));
+                grow(tf(p1));
+            }
+            OutlineCurve::Quad(p0, p1, p2) => {
+                grow(tf(p0));
+                grow(tf(p1));
+                grow(tf(p2));
+            }
+            OutlineCurve::Cubic(p0, p1, p2, p3) => {
+                grow(tf(p0));
+                grow(tf(p1));
+                grow(tf(p2));
+                grow(tf(p3));
+            }
+        }
+    }
+    if !(minx <= maxx && miny <= maxy) {
+        return None;
+    }
+    // 各向外扩 1 像素：抗锯齿的覆盖会溢出曲线包围盒半个像素。
+    let ox = minx.floor() as i32 - 1;
+    let oy = miny.floor() as i32 - 1;
+    let w = (maxx.ceil() as i32 - ox + 1).max(1) as usize;
+    let h = (maxy.ceil() as i32 - oy + 1).max(1) as usize;
+    if w > 4096 || h > 4096 {
+        return None;
+    }
+    let mut r = Rasterizer::new(w, h);
+    let (dx, dy) = (ox as f32, oy as f32);
+    let mv = |p: &ab_glyph::Point| {
+        let q = tf(p);
+        point(q.x - dx, q.y - dy)
+    };
+    for c in outline.curves.iter() {
+        match c {
+            OutlineCurve::Line(p0, p1) => r.draw_line(mv(p0), mv(p1)),
+            OutlineCurve::Quad(p0, p1, p2) => r.draw_quad(mv(p0), mv(p1), mv(p2)),
+            OutlineCurve::Cubic(p0, p1, p2, p3) => {
+                r.draw_cubic(mv(p0), mv(p1), mv(p2), mv(p3))
+            }
+        }
+    }
+    let mut cov = vec![0u8; w * h];
+    r.for_each_pixel(|i, a| {
+        cov[i] = (a.min(1.0) * 255.0 + 0.5) as u8;
+    });
+    Some(GlyphMask {
+        w: w as u32,
+        h: h as u32,
+        ox,
+        oy,
+        cov,
+    })
 }
 
 /// 回退状态：候选字体按优先级排列，命中过的字体保留复用，缺字结果按字符缓存。
@@ -198,6 +304,7 @@ pub fn load(
             faces: Vec::new(),
             cache: HashMap::new(),
         }),
+        masks: Mutex::new(HashMap::new()),
     })
 }
 
@@ -288,14 +395,42 @@ impl Fonts {
         scaled.h_advance(face.glyph_id(ch))
     }
 
-    pub fn outline_at(&self, px: f32, ch: char) -> Option<Path> {
-        let face = self.face_for(ch);
-        glyph_path(&face, px, ch)
+    /// 取字形覆盖率位图（`px` 为物理像素下的 em 尺寸，`sub` 为 0~3 的亚像素档位）。
+    ///
+    /// 字形按 1/4 像素量化横向位置：字距仍按真实 advance 累加（不逐字取整，
+    /// 免得整行慢慢漂），贴图时只把量化后的偏移算进去。
+    pub fn mask_at(&self, px: f32, ch: char, bold: bool, italic: bool, sub: u8) -> Option<Arc<GlyphMask>> {
+        let key = (
+            px.to_bits(),
+            ch,
+            (bold as u8) | ((italic as u8) << 1) | ((sub & 3) << 2),
+        );
+        {
+            let g = self.masks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(v) = g.get(&key) {
+                return v.clone();
+            }
+        }
+        let m = rasterize_mask(
+            &self.face_pick(ch, bold),
+            px,
+            ch,
+            italic,
+            (sub & 3) as f32 * 0.25,
+        )
+        .map(Arc::new);
+        let mut g = self.masks.lock().unwrap_or_else(|e| e.into_inner());
+        // 位图按字形 × 字号 × 4 档亚像素缓存，单页工作集不过一两千条，整本也就几千条；
+        // 真超限就整表清空——清空后重算一页的字形约 20ms，比重算每个字的淘汰顺序便宜。
+        if g.len() > 16384 {
+            g.clear();
+        }
+        g.insert(key, m.clone());
+        m
     }
 
-    /// 粗体字面的 outline（无同族粗体时返回 None，由绘制端做合成加粗）。
-    pub fn outline_bold_at(&self, px: f32, ch: char) -> Option<Path> {
-        let face = self.face_pick(ch, true);
+    pub fn outline_at(&self, px: f32, ch: char) -> Option<Path> {
+        let face = self.face_for(ch);
         glyph_path(&face, px, ch)
     }
 

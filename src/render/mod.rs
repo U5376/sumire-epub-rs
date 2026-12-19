@@ -6,7 +6,6 @@ pub mod theme;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -28,6 +27,124 @@ type CharInkMap = Arc<Mutex<HashMap<CharInkKey, (f32, f32)>>>;
 
 /// 弹注锚点（iReader 风格）的蓝色：文字与下划线同色。
 pub const NOTE_BLUE: [u8; 3] = [26, 106, 194];
+
+/// 横向亚像素定位：把笔位量化到 1/4 像素，返回整像素基准 + 0~3 档位。
+///
+/// 亚像素档位只影响贴图位置，字距仍按真实 advance 累加，避免逐字取整后整行漂移。
+fn subpixel(v: f32) -> (i32, u8) {
+    let base = v.floor();
+    let mut sub = ((v - base) * 4.0).round() as i32;
+    let mut base = base as i32;
+    if sub >= 4 {
+        sub = 0;
+        base += 1;
+    }
+    (base, sub as u8)
+}
+
+/// `a * b / 255`（a、b ∈ 0..=255）的精确快速算法，省掉逐像素整数除法。
+#[inline]
+fn mul255(a: u32, b: u32) -> u32 {
+    let t = a * b + 0x80;
+    ((t >> 8) + t) >> 8
+}
+
+/// 一种文字颜色的着色表：覆盖率只有 256 种取值，把「颜色 × 覆盖率」的乘积
+/// 提前算好，逐像素只查表。
+///
+/// 页面底色是纯色（绝大多数像素都是），压在纯色底上的结果也能整像素查表，
+/// 一像素一次 4 字节存储；压在插图 / 选区上的少数像素才走精确混合。
+struct Ink {
+    /// 覆盖率 255 时的整像素值（RGBA，本机字节序）。
+    full: u32,
+    /// 压在纯色页底上、各覆盖率档位对应的整像素值。
+    on_bg: [u32; 256],
+    /// 前景色 × 覆盖率（逐通道）。
+    pre: [[u8; 256]; 3],
+}
+
+impl Ink {
+    fn new(fg: [u8; 3], bg: [u8; 3]) -> Self {
+        let mut on_bg = [0u32; 256];
+        let mut pre = [[0u8; 256]; 3];
+        for a in 0..=255u32 {
+            let keep = 255 - a;
+            let mut px = [0u8; 4];
+            for c in 0..3 {
+                let p = mul255(fg[c] as u32, a);
+                pre[c][a as usize] = p as u8;
+                px[c] = (p + mul255(bg[c] as u32, keep)) as u8;
+            }
+            px[3] = 255;
+            on_bg[a as usize] = u32::from_ne_bytes(px);
+        }
+        Ink {
+            full: on_bg[255],
+            on_bg,
+            pre,
+        }
+    }
+}
+
+/// 把字形覆盖率位图贴进页面：位图只有覆盖率，颜色在贴图时才乘上去，
+/// 所以同一字形在不同颜色（正文 / 弹注蓝 / 注音）下共用同一份缓存。
+fn blit_mask(
+    pm: &mut Pixmap,
+    mask: &glyph::GlyphMask,
+    pen: i32,
+    baseline: i32,
+    ink: &Ink,
+    bg: u32,
+) {
+    let dx = pen + mask.ox;
+    let dy = baseline + mask.oy;
+    let (dw, dh) = (pm.width() as i32, pm.height() as i32);
+    let x0 = dx.max(0);
+    let y0 = dy.max(0);
+    let x1 = (dx + mask.w as i32).min(dw);
+    let y1 = (dy + mask.h as i32).min(dh);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let mw = mask.w as usize;
+    let cov = &mask.cov;
+    let data = pm.data_mut();
+    let (ox, oy) = ((x0 - dx) as usize, (y0 - dy) as usize);
+    let (cw, ch) = ((x1 - x0) as usize, (y1 - y0) as usize);
+    let dwu = dw as usize;
+    for row in 0..ch {
+        let cov_row = &cov[(oy + row) * mw + ox..][..cw];
+        let drow = ((y0 as usize + row) * dwu + x0 as usize) * 4;
+        let dst = &mut data[drow..drow + cw * 4];
+        for (a, px) in cov_row.iter().zip(dst.chunks_exact_mut(4)) {
+            let a = *a;
+            if a == 0 {
+                continue;
+            }
+            let cur = u32::from_ne_bytes([px[0], px[1], px[2], px[3]]);
+            if cur == bg {
+                px.copy_from_slice(&ink.on_bg[a as usize].to_ne_bytes());
+                continue;
+            }
+            if a == 255 {
+                px.copy_from_slice(&ink.full.to_ne_bytes());
+                continue;
+            }
+            let keep = 255 - a as u32;
+            let ai = a as usize;
+            px[0] = (ink.pre[0][ai] as u32 + mul255(px[0] as u32, keep)) as u8;
+            px[1] = (ink.pre[1][ai] as u32 + mul255(px[1] as u32, keep)) as u8;
+            px[2] = (ink.pre[2][ai] as u32 + mul255(px[2] as u32, keep)) as u8;
+            px[3] = 255;
+        }
+    }
+}
+
+/// 页面底色对应的整像素值（用于 `blit_mask` 的纯色底快速路径）。
+#[inline]
+fn bg_u32(bg: [u8; 3]) -> u32 {
+    u32::from_ne_bytes([bg[0], bg[1], bg[2], 255])
+}
 
 /// 与 Python `round()` 同口径的取整（.5 时取偶数），标题字号按此计算才不会与参考实现差 1pt。
 pub fn py_round(v: f32) -> f32 {
@@ -202,7 +319,6 @@ impl ImgStore {
 pub struct Renderer {
     pub fonts: Arc<glyph::Fonts>,
     pub style_px: HashMap<String, f32>,
-    glyphs: HashMap<(u32, char, bool), Option<Rc<Path>>>,
     /// 解码 + 缩放后的插图：与预载工作线程共享同一份（见 `ImgStore`）。
     pub store: Arc<ImgStore>,
     /// 预载时插图解码交给后台线程：整页插图解码 + 缩放要 200ms 以上，
@@ -540,7 +656,6 @@ impl Renderer {
         Renderer {
             fonts,
             style_px: HashMap::new(),
-            glyphs: HashMap::new(),
             store,
             async_imgs: false,
             img_missed: false,
@@ -646,10 +761,9 @@ impl Renderer {
         !self.img_pending.is_empty()
     }
 
-    /// 换字体族（清字形缓存，样式需由调用方重建）。
+    /// 换字体族（字形位图缓存挂在字体库上，随新字体库一起换掉；样式需由调用方重建）。
     pub fn set_fonts(&mut self, fonts: glyph::Fonts) {
         self.fonts = Arc::new(fonts);
-        self.glyphs.clear();
         self.style_px.clear();
     }
 
@@ -657,7 +771,11 @@ impl Renderer {
     ///
     /// 字号对外以 pt 计（与参考实现 Tk 的 `tkfont.Font(size=...)` 同口径），
     /// 排版本内部统一换算成 px（96 DPI 下 1pt = 4/3 px）。
-    pub fn build_styles(&mut self, size: f32, spacing: f32) -> Arc<StyleMap> {
+    ///
+    /// 行距不在这里乘：度量里的 `linespace` 是字体自身的行高，行距由排版引擎
+    /// 按 `linespace * spacing` 乘一次（见 SPEC §5.3）。若在这里再乘一遍，
+    /// 行距会被平方放大（1.8 档会变成 3.24 倍行高）。
+    pub fn build_styles(&mut self, size: f32) -> Arc<StyleMap> {
         let pt = 96.0 / 72.0;
         let base_px = size * pt;
         let rt_px = (size - 3.0).max(7.0) * pt;
@@ -679,7 +797,7 @@ impl Renderer {
             let p = *px;
             let ascent = fonts.ascent_at(p);
             let descent = -fonts.descent_at(p);
-            let linespace = (ascent + descent + fonts.line_gap_at(p)) * spacing;
+            let linespace = ascent + descent + fonts.line_gap_at(p);
             let (ink_asc, ink_desc) = fonts.ink_extents(p);
             let mut m = StyleMetrics::new(p, ascent, descent, linespace, move |t: &str| {
                 measure(&fonts, p, t)
@@ -728,26 +846,6 @@ impl Renderer {
             .get(style)
             .copied()
             .unwrap_or_else(|| self.fonts.px)
-    }
-
-    fn glyph(&mut self, px: f32, ch: char, bold: bool) -> Option<Rc<Path>> {
-        let key = (px.to_bits(), ch, bold);
-        if let Some(v) = self.glyphs.get(&key) {
-            return v.clone();
-        }
-        let p = if bold {
-            self.fonts
-                .outline_bold_at(px, ch)
-                .or_else(|| self.fonts.outline_at(px, ch))
-        } else {
-            self.fonts.outline_at(px, ch)
-        }
-        .map(Rc::new);
-        if self.glyphs.len() > 4096 {
-            self.glyphs.clear();
-        }
-        self.glyphs.insert(key, p.clone());
-        p
     }
 
     /// 取插图（已按目标像素尺寸预缩放），返回 (图, 是否整张不透明)。
@@ -1090,18 +1188,10 @@ impl Renderer {
 
     fn draw_text(&mut self, pm: &mut Pixmap, fr: &Frame, a: usize, b: usize) {
         let s = scale_of(fr);
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
-        paint.set_color(Color::from_rgba8(
-            fr.theme.fg[0],
-            fr.theme.fg[1],
-            fr.theme.fg[2],
-            255,
-        ));
+        let bg = bg_u32(fr.theme.bg);
+        let ink = Ink::new(fr.theme.fg, fr.theme.bg);
         // 弹注锚点文字按 iReader 样式上蓝色。
-        let mut note_paint = Paint::default();
-        note_paint.anti_alias = true;
-        note_paint.set_color(Color::from_rgba8(NOTE_BLUE[0], NOTE_BLUE[1], NOTE_BLUE[2], 255));
+        let note_ink = (!fr.view.noterefs.is_empty()).then(|| Ink::new(NOTE_BLUE, fr.theme.bg));
         for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
             let line = &fr.layout.lines()[li];
             for cell in &line.cells {
@@ -1114,8 +1204,10 @@ impl Renderer {
                     "bold" | "bold_italic" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6"
                 );
                 let italic = matches!(cell.style.as_str(), "italic" | "bold_italic");
-                let y = snap((line.baseline - fr.scroll) * s);
+                let y = snap((line.baseline - fr.scroll) * s) as i32;
                 let mut x = cell.x;
+                // 字形直接贴覆盖率位图（见 `glyph::GlyphMask`）：颜色在贴图时乘上去，
+                // 正文色与弹注蓝共用同一份位图，不必按颜色拆成两条路径各填一遍。
                 for (i, ch) in cell.text.chars().enumerate() {
                     let off = cell.start + i;
                     let is_note = fr
@@ -1123,20 +1215,14 @@ impl Renderer {
                         .noterefs
                         .iter()
                         .any(|&(na, nb, _)| off >= na && off < nb);
-                    let stroke_paint = if is_note { &note_paint } else { &paint };
                     if !is_zero_w(ch) {
-                        if let Some(path) = self.glyph(px, ch, bold) {
-                            let ts = Transform::from_row(
-                                s,
-                                0.0,
-                                if italic { -0.18 * s } else { 0.0 },
-                                s,
-                                x * s,
-                                y,
-                            );
-                            if let Some(p) = path.as_ref().clone().transform(ts) {
-                                pm.fill_path(&p, stroke_paint, FillRule::Winding, Transform::identity(), None);
-                            }
+                        let (pen, sub) = subpixel(x * s);
+                        if let Some(m) = self.fonts.mask_at(px * s, ch, bold, italic, sub) {
+                            let ink = match (&note_ink, is_note) {
+                                (Some(ni), true) => ni,
+                                _ => &ink,
+                            };
+                            blit_mask(pm, &m, pen, y, ink, bg);
                         }
                     }
                     x += self.fonts.advance_at(px, ch);
@@ -1156,15 +1242,9 @@ impl Renderer {
         load: &dyn Fn(&str) -> Option<Vec<u8>>,
     ) {
         let s = scale_of(fr);
-        let ink = Some((fr.theme.fg, fr.theme.bg));
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
-        paint.set_color(Color::from_rgba8(
-            fr.theme.fg[0],
-            fr.theme.fg[1],
-            fr.theme.fg[2],
-            255,
-        ));
+        let bg = bg_u32(fr.theme.bg);
+        let ink = Ink::new(fr.theme.fg, fr.theme.bg);
+        let ink_bg = Some((fr.theme.fg, fr.theme.bg));
         for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
             let line = &fr.layout.lines()[li];
             for cell in &line.cells {
@@ -1197,31 +1277,17 @@ impl Renderer {
                 for (src, w, h) in &b.base_imgs {
                     let tw = ((*w * s).round() as u32).max(1);
                     let th = ((*h * s).round() as u32).max(1);
-                    if let Some((img, opaque)) = self.image(src, load, ink, tw, th) {
+                    if let Some((img, opaque)) = self.image(src, load, ink_bg, tw, th) {
                         self.draw_img(pm, &img, opaque, x * s, baseline - *h * s, tw, th);
                     }
                     x += *w;
                 }
+                // 底字同样是贴覆盖率位图（与正文共用缓存），不再逐字填路径。
                 for ch in b.base_text.chars() {
                     if !is_zero_w(ch) {
-                        if let Some(path) = self.glyph(px, ch, bold) {
-                            let ts = Transform::from_row(
-                                s,
-                                0.0,
-                                if italic { -0.18 * s } else { 0.0 },
-                                s,
-                                x * s,
-                                baseline,
-                            );
-                            if let Some(p) = path.as_ref().clone().transform(ts) {
-                                pm.fill_path(
-                                    &p,
-                                    &paint,
-                                    FillRule::Winding,
-                                    Transform::identity(),
-                                    None,
-                                );
-                            }
+                        let (pen, sub) = subpixel(x * s);
+                        if let Some(m) = self.fonts.mask_at(px * s, ch, bold, italic, sub) {
+                            blit_mask(pm, &m, pen, baseline as i32, &ink, bg);
                         }
                     }
                     x += self.fonts.advance_at(px, ch);
@@ -1232,14 +1298,8 @@ impl Renderer {
 
     fn draw_rt(&mut self, pm: &mut Pixmap, fr: &Frame, a: usize, b: usize) {
         let s = scale_of(fr);
-        let mut paint = Paint::default();
-        paint.anti_alias = true;
-        paint.set_color(Color::from_rgba8(
-            fr.theme.rt_fg[0],
-            fr.theme.rt_fg[1],
-            fr.theme.rt_fg[2],
-            255,
-        ));
+        let bg = bg_u32(fr.theme.bg);
+        let ink = Ink::new(fr.theme.rt_fg, fr.theme.bg);
         let rt_px = self.px_of("rt");
         for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
             let line = &fr.layout.lines()[li];
@@ -1258,17 +1318,13 @@ impl Renderer {
                     rt.chars().map(|c| self.fonts.advance_at(rt_px, c)).sum()
                 };
                 let mut x = cell.x + ((cell.width - rt_w) * 0.5).max(0.0);
-                let baseline = snap((cell.rt_baseline - fr.scroll) * s);
+                let baseline = snap((cell.rt_baseline - fr.scroll) * s) as i32;
+                // 注音行同样贴覆盖率位图，理由同上。
                 for ch in rt.chars() {
                     if !is_zero_w(ch) {
-                        if let Some(path) = self.glyph(rt_px, ch, false) {
-                            if let Some(p) = path
-                                .as_ref()
-                                .clone()
-                                .transform(Transform::from_row(s, 0.0, 0.0, s, x * s, baseline))
-                            {
-                                pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
-                            }
+                        let (pen, sub) = subpixel(x * s);
+                        if let Some(m) = self.fonts.mask_at(rt_px * s, ch, false, false, sub) {
+                            blit_mask(pm, &m, pen, baseline, &ink, bg);
                         }
                     }
                     x += self.fonts.advance_at(rt_px, ch);

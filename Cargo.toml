@@ -17,6 +17,7 @@ glutin = "0.32"
 glutin-winit = "0.5"
 tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 ab_glyph = "0.2"
+ab_glyph_rasterizer = "0.1"
 fontdb = { version = "0.24", default-features = false, features = ["fs", "memmap"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
 quick-xml = { version = "0.42", default-features = false }
@@ -35,4 +36,27 @@ strip = true
 opt-level = 3
 
 [profile.release.package.tiny-skia]
+opt-level = 3
+
+# debug 构建默认所有依赖都是 -O0：插图解码 + 光栅化 + zlib 解压会慢 5~10 倍，
+# 翻页卡到没法测观感。只把这几块重计算的依赖开到 O3。
+# 本 crate 也保留完整调试信息，但排版断行 / 分页几何在 -O0 下同样慢到达不到
+# 预载门槛（实测单页最坏迟到近 1s，`diag_*` 性能测试全线失败），所以给 O2：
+# debuginfo 照旧保留，实测观感与性能门槛都能复现。
+[profile.dev]
+opt-level = 2
+
+[profile.dev.package.image]
+opt-level = 3
+
+[profile.dev.package.tiny-skia]
+opt-level = 3
+
+[profile.dev.package.ab_glyph]
+opt-level = 3
+
+[profile.dev.package.ab_glyph_rasterizer]
+opt-level = 3
+
+[profile.dev.package.flate2]
 opt-level = 3

@@ -10,10 +10,15 @@ use crate::epub::Book;
 use crate::layout::{BoxKind, InlineBox, Layout, LayoutEngine, StyleMap};
 use crate::text::{self, ReaderView, IMG_MARK};
 
-pub const PAD_X: f32 = 15.0;
-pub const PAD_Y: f32 = 14.0;
-/// 页眉/页脚文字带高度（悬浮文字不压正文，额外计入上下内边距）。
-pub const HEAD_H: f32 = 14.0;
+/// 默认左右页边距（逻辑像素）。文本到页边的距离是排版属性，取固定值：
+/// iReader 的 `Padding` + `Margin` 是按设备屏幕宽度归一化的（phone35 0.18、
+/// pad70 0.27、pad100 0.32），照搬到桌面窗口后正文会越宽越窄。
+pub const PAD_X: f32 = 26.0;
+/// 默认上下页边距（逻辑像素，页眉页脚文字带画在画布边缘）。
+pub const PAD_Y: f32 = crate::settings::PAGE_BAND + 6.0;
+/// 页眉/页脚文字带的左右贴边距离（逻辑像素）：固定值，不随正文左右边距移动，
+/// 调排版边距时顶栏章节名与底栏页码的位置保持不动。
+pub const HEAD_PAD: f32 = 18.0;
 pub const RUBY_GAP: f32 = 2.0;
 pub const RULE_H: f32 = 10.0;
 pub const TAP_SECS: f64 = 0.35;
@@ -72,6 +77,14 @@ pub struct Reader {
     pub w: f32,
     pub h: f32,
     pub spacing: f32,
+    /// 段距倍数（段落分隔空行高度，1.0 为默认）。
+    pub para_gap: f32,
+    /// 左右页边距（占视口宽度的比例）。
+    pub pad_x: f32,
+    /// 上下页边距（占视口高度的比例，不含页眉页脚文字带）。
+    pub pad_y: f32,
+    /// 首行缩进的全角字符个数。
+    pub indent: usize,
     pub page_counts: HashMap<usize, usize>,
     pub pages_sig: Option<(u32, u32, u32)>,
     pub pages_scan: Option<((u32, u32, u32), usize)>,
@@ -87,6 +100,10 @@ pub struct Reader {
     pub pre_prev: Option<Preload>,
     /// 各章 CSS（`<style>` + 外链样式表）解析结果，按章节缓存。
     pub css_cache: HashMap<usize, Rc<text::css::StyleSheet>>,
+    /// 排版代数：每次 `apply_typography` 自增。页纹理缓存键带上它，
+    /// 排版参数一变，旧代数下画出来的页一律不再命中——不必再靠「改一次清一次缓存」
+    /// 来保证画面正确，缓存条目自然被淘汰。
+    typo_epoch: u64,
 }
 
 /// 按视口生成行内原子盒（注音 / 图片 / 分隔线）。
@@ -97,17 +114,24 @@ pub struct Reader {
 /// 按 1.3em 见方，其余按阅读窗整宽，都等比适配且不放大。
 /// 无论 CSS 怎么写，最终都会收进一页正文的可用范围（`spec_w` × `spec_h`），
 /// 否则图片放不下会被整张推到下一页、上一页留白。
+/// `avail_h` 由调用方传入，且已扣掉图片行行顶的额外行距（见 `Reader::img_avail_h`），
+/// 保证图底连同行顶留白一起仍落在正文栏内。
 pub(crate) fn boxes_for(
     view: &ReaderView,
     w: f32,
+    pad_x: f32,
     avail_h: f32,
     em: f32,
     dims: &HashMap<String, (f32, f32)>,
 ) -> Vec<InlineBox> {
-    let spec_w = quant32((w - 40.0).clamp(280.0, 1600.0), 1600.0);
-    // 图片高度上限：向下对齐到 32px 网格，宁可少几像素也不要越过一页高度
-    // （越过一页会让整张图被推到下一页，上一页只剩空白）。
-    let spec_h = ((avail_h / 32.0).floor() * 32.0).clamp(240.0, 2016.0);
+    // 图片尺寸上限就是正文栏的可用范围：宽度按左右边距收，
+    // 高度按一页可用高度收，两者都向下对齐到 32px 网格。
+    // 高度必须严格小于可用高度（不能靠 `clamp` 抬到最小值），
+    // 否则长条插图会越过页底、压到页脚页码。
+    let body_w = (w - 2.0 * pad_x).max(32.0);
+    let spec_w = ((body_w / 32.0).floor() * 32.0).clamp(32.0, 1600.0);
+    let body_h = avail_h.max(32.0);
+    let spec_h = ((body_h / 32.0).floor() * 32.0).clamp(32.0, 2016.0);
     let inline_side = quant32((em * 1.3).trunc().clamp(16.0, 128.0), 128.0);
     let mut boxes: Vec<InlineBox> = Vec::new();
     for u in &view.rubies {
@@ -246,7 +270,7 @@ fn ranges_for(view: &ReaderView) -> Vec<(usize, usize, String)> {
 impl Reader {
     pub fn new(book: Book, styles: Arc<StyleMap>, w: f32, h: f32) -> Self {
         let view = text::build_reader_view("");
-        let layout = Rc::new(Layout::new(Vec::new(), PAD_X, styles.clone()));
+        let layout = Rc::new(Layout::new(Vec::new(), w.max(1.0) * PAD_X, styles.clone()));
         Reader {
             book,
             chapter: 0,
@@ -260,6 +284,10 @@ impl Reader {
             w: w.max(1.0),
             h: h.max(1.0),
             spacing: 1.0,
+            para_gap: 1.0,
+            pad_x: PAD_X,
+            pad_y: PAD_Y,
+            indent: 1,
             page_counts: HashMap::new(),
             pages_sig: None,
             pages_scan: None,
@@ -270,6 +298,7 @@ impl Reader {
             pre_next: None,
             pre_prev: None,
             css_cache: HashMap::new(),
+            typo_epoch: 0,
         }
     }
 
@@ -353,7 +382,7 @@ impl Reader {
         };
         self.chapter = index;
         let sheet = self.chapter_css(index, &source);
-        self.view = text::build_reader_view_with(&source, &sheet);
+        self.view = text::build_reader_view_with_indent(&source, &sheet, self.indent);
         self.probe_images();
         self.relayout(None);
         self.scroll = 0.0;
@@ -371,6 +400,10 @@ impl Reader {
         self.w.to_bits().hash(&mut h);
         self.h.to_bits().hash(&mut h);
         self.spacing.to_bits().hash(&mut h);
+        self.para_gap.to_bits().hash(&mut h);
+        self.pad_x.to_bits().hash(&mut h);
+        self.pad_y.to_bits().hash(&mut h);
+        self.indent.hash(&mut h);
         let mut names: Vec<&String> = self.styles.keys().collect();
         names.sort();
         for n in names {
@@ -390,6 +423,54 @@ impl Reader {
     pub fn clear_preload(&mut self) {
         self.pre_next = None;
         self.pre_prev = None;
+    }
+
+    /// 应用整套排版参数（字号样式 / 行距 / 段距 / 页边距 / 首行缩进），只重排一次。
+    /// `pad_x` / `pad_y` 是逻辑像素：文本到页边的距离是排版属性，不随窗口缩放变化。
+    /// 首行缩进写在显示文本里，变与不变要走两条路径：变了就重解析本章正文，
+    /// 并借助旧视图的显示→原文映射把当前页位置挪到新视图的对应字符上，
+    /// 缩进空格的增删不会让当前页漂移。
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_typography(
+        &mut self,
+        styles: Arc<StyleMap>,
+        spacing: f32,
+        para_gap: f32,
+        pad_x: f32,
+        pad_y: f32,
+        indent: usize,
+    ) {
+        let off = self.top_offset();
+        let src_off = self
+            .view
+            .src_map
+            .get(off)
+            .copied()
+            .or_else(|| self.view.src_map.last().copied());
+        let reparse = indent != self.indent;
+        self.typo_epoch = self.typo_epoch.wrapping_add(1);
+        self.styles = styles;
+        self.spacing = spacing;
+        self.para_gap = para_gap;
+        self.pad_x = pad_x;
+        self.pad_y = pad_y;
+        self.indent = indent;
+        self.clear_preload();
+        self.pages_sig = None;
+        if reparse {
+            let chapter = self.chapter;
+            if let Some(source) = self.book.chapter_source(chapter) {
+                let sheet = self.chapter_css(chapter, &source);
+                self.view = text::build_reader_view_with_indent(&source, &sheet, indent);
+                self.probe_images();
+            }
+        }
+        let keep = if reparse {
+            src_off.and_then(|s| self.view.src_map.iter().position(|&m| m >= s))
+        } else {
+            Some(off)
+        };
+        self.relayout(keep);
     }
 
     /// 预载相邻章节（`delta` 为 +1 / -1）：读正文、探图片宽高并排版，
@@ -415,7 +496,7 @@ impl Reader {
             None => return false,
         };
         let sheet = self.chapter_css(target, &source);
-        let view = text::build_reader_view_with(&source, &sheet);
+        let view = text::build_reader_view_with_indent(&source, &sheet, self.indent);
         let mut srcs: Vec<String> = view.images.iter().map(|(_, s)| s.clone()).collect();
         for u in &view.rubies {
             for s in &u.base_srcs {
@@ -459,12 +540,31 @@ impl Reader {
     }
 
     fn make_boxes(&self) -> Vec<InlineBox> {
-        boxes_for(&self.view, self.w, self.avail_h(), self.em(), &self.img_dims)
+        boxes_for(
+            &self.view,
+            self.w,
+            self.pad_x_px(),
+            self.img_avail_h(),
+            self.em(),
+            &self.img_dims,
+        )
     }
 
     /// 一页正文的可用高度：视口高度去掉上下内边距与页眉页脚文字带。
     fn avail_h(&self) -> f32 {
         (self.h - 2.0 * self.pad_y()).max(1.0)
+    }
+
+    /// 插图高度上限的基准：正文可用高度再让出「行顶额外行距」的一半。
+    /// 图片行的行顶会先吃掉半个行距（`(line_height*spacing - line_height)/2`），
+    /// 图底因此会比正文栏底再向下多出这一段；不预留的话，长条插图会压到页脚页码。
+    fn img_avail_h(&self) -> f32 {
+        let ls = self
+            .styles
+            .get("base")
+            .map(|s| s.linespace)
+            .unwrap_or(20.0);
+        (self.avail_h() - (ls * (self.spacing - 1.0) * 0.5).max(0.0)).max(1.0)
     }
 
     /// 基准字号下的 em 高度（ascent + descent，与参考实现的
@@ -476,9 +576,20 @@ impl Reader {
             .unwrap_or(20.0)
     }
 
-    /// 正文上下内边距（含页眉页脚文字带）。
-    fn pad_y(&self) -> f32 {
-        PAD_Y + HEAD_H
+    /// 正文上下内边距（含页眉页脚文字带）：固定逻辑像素，与窗口高度无关。
+    /// 下限就是文字带的占位高度，保证悬浮的章节名 / 页码不压正文与插图。
+    pub fn pad_y(&self) -> f32 {
+        self.pad_y.max(crate::settings::PAGE_BAND)
+    }
+
+    /// 左右页边距的像素值（版面断行、浮层对齐都用它）。
+    pub fn pad_x_px(&self) -> f32 {
+        self.pad_x
+    }
+
+    /// 当前排版代数（页纹理缓存键用，见 `typo_epoch` 字段注释）。
+    pub fn typo_epoch(&self) -> u64 {
+        self.typo_epoch
     }
 
     fn style_ranges(&self) -> Vec<(usize, usize, String)> {
@@ -487,7 +598,14 @@ impl Reader {
 
     /// 按当前排版参数给任意章节视图排版（用于全书页码统计）。
     fn layout_view(&self, view: &ReaderView) -> Layout {
-        let boxes = boxes_for(view, self.w, self.avail_h(), self.em(), &self.img_dims);
+        let boxes = boxes_for(
+            view,
+            self.w,
+            self.pad_x_px(),
+            self.img_avail_h(),
+            self.em(),
+            &self.img_dims,
+        );
         let ranges = ranges_for(view);
         let engine = LayoutEngine::from_arc(self.styles.clone());
         engine.layout(
@@ -498,9 +616,10 @@ impl Reader {
             "base",
             "rt",
             RUBY_GAP,
-            PAD_X,
+            self.pad_x_px(),
             self.pad_y(),
             self.spacing,
+            self.para_gap,
             &view.emph,
         )
     }
@@ -575,9 +694,10 @@ impl Reader {
             "base",
             "rt",
             RUBY_GAP,
-            PAD_X,
+            self.pad_x_px(),
             self.pad_y(),
             self.spacing,
+            self.para_gap,
             &self.view.emph,
         );
         self.layout = Rc::new(lay);
@@ -1035,7 +1155,7 @@ impl Reader {
                 }
             };
             let sheet = self.chapter_css(i, &source);
-            let view = text::build_reader_view_with(&source, &sheet);
+            let view = text::build_reader_view_with_indent(&source, &sheet, self.indent);
             let srcs: Vec<String> = view.images.iter().map(|(_, s)| s.clone()).collect();
             self.probe_srcs(i, srcs);
             let lay = self.layout_view(&view);
@@ -1344,18 +1464,6 @@ impl Reader {
         self.press = None;
     }
 
-    /// 三击选段：按空行切分整段（点在空白上不选）。
-    pub fn select_para_at(&mut self, x: f32, y: f32) {
-        let off = match self.hit_at(x, y) {
-            Some(o) => o,
-            None => return,
-        };
-        let (a, b) = selection::para_at(&self.view.text, off);
-        self.anchor = Some(a);
-        self.sel = if b > a { Some((a, b)) } else { None };
-        self.press = None;
-    }
-
     /// 拖动选区手柄：`fixed` 是另一端（固定不动的偏移），`focus` 随手指移动。
     /// 由调用方记住固定端，跨过另一端后仍能保持原来的固定端。
     pub fn drag_handle(&mut self, fixed: usize, x: f32, y: f32) {
@@ -1576,7 +1684,7 @@ mod tests {
         db.load_system_fonts();
         let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)?;
         let mut r = crate::render::Renderer::new(fonts);
-        let styles = r.build_styles(19.0, 1.0);
+        let styles = r.build_styles(19.0);
         let mut reader = Reader::new(book, styles, w, h);
         reader.load_chapter(0);
         Some(reader)
@@ -1601,6 +1709,61 @@ mod tests {
         let (a, b) = r.page_range().expect("当前页应有行");
         assert!(b >= a);
         assert!(b < r.layout.lines.len());
+    }
+
+    /// 排版参数改动要「实时生效且不丢阅读位置」：
+    /// 首行缩进写在显示文本里（必须重解析），段距只撑高段落空行，
+    /// 改完之后当前页仍然盖住原来那段原文。
+    #[test]
+    fn typography_change_keeps_position() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        if r.view.text.is_empty() {
+            return;
+        }
+        r.goto_page(2.min(r.page_count().saturating_sub(1)));
+        let src = r
+            .view
+            .src_map
+            .get(r.top_offset())
+            .copied()
+            .unwrap_or(0);
+        let len0 = r.view.text.len();
+        let h0 = r.layout.total_height;
+        let styles = r.styles.clone();
+
+        r.apply_typography(styles, 1.0, 2.0, 24.0, 20.0, 2);
+
+        assert!(
+            r.view.text.len() > len0,
+            "首行缩进应写进显示文本（{} → {}）",
+            len0,
+            r.view.text.len()
+        );
+        assert!(
+            r.layout.total_height > h0,
+            "段距放大应撑高版面（{h0} → {}）",
+            r.layout.total_height
+        );
+        let (a, b) = r.page_range().expect("改排版后当前页应有行");
+        let first_src = r
+            .view
+            .src_map
+            .get(r.layout.lines[a].start)
+            .copied()
+            .unwrap_or(0);
+        let last_src = r
+            .view
+            .src_map
+            .get(r.layout.lines[b - 1].end.saturating_sub(1))
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            first_src <= src && src <= last_src,
+            "改排版后阅读位置漂了：原文 {src} 不在当前页的 {first_src}..{last_src} 里"
+        );
     }
 
     /// 折叠标签已改为「默认展开 + 摘要箭头」：正文完整参与排版，页码与行数稳定，
@@ -1656,7 +1819,7 @@ mod tests {
                 .iter()
                 .map(|c| c.x + c.width)
                 .fold(0.0f32, f32::max);
-            if right < w - PAD_X - 3.0 {
+            if right < w - r.pad_x_px() - 3.0 {
                 continue;
             }
             let b = line.end;
@@ -1678,6 +1841,62 @@ mod tests {
         assert!(checked > 0, "测试书籍应出现满行");
     }
 
+    /// 诊断：拖动排版滑条时每帧的真实成本（重排 + 整页渲染）。
+    /// 滑条每帧发一次值，`apply_typography` 与整页绘制都在 UI 线程上同步执行，
+    /// 这两个数相加就是「拖动时卡不卡」的全部来源。
+    #[test]
+    fn diag_typo_drag_cost() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK);
+        let book = match Book::open(&p) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
+            Some(f) => f,
+            None => return,
+        };
+        let mut renderer = crate::render::Renderer::new(fonts);
+        let styles = renderer.build_styles(19.0);
+        let mut r = Reader::new(book, styles.clone(), 600.0, 800.0);
+        r.load_chapter(0);
+        let n = 20;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            let _ = renderer.build_styles(19.0 + (i as f32) * 0.1);
+        }
+        let build = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let t0 = std::time::Instant::now();
+        for i in 0..n {
+            let pad_x = 20.0 + (i as f32) * 0.5;
+            r.apply_typography(styles.clone(), 1.0, 1.0, pad_x, 18.0, 1);
+        }
+        let relayout = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        let t0 = std::time::Instant::now();
+        for _ in 0..n {
+            let (top, range) = match r.page_frame(r.page) {
+                Some(v) => v,
+                None => continue,
+            };
+            let fr = crate::render::Frame {
+                layout: &r.layout,
+                view: &r.view,
+                theme: crate::render::theme::get(0),
+                width: 600,
+                height: 800,
+                scroll: top,
+                selection: None,
+                page: range,
+                scale: 1.5,
+                highlights: &[],
+            };
+            let _ = renderer.render(&fr, &|src| r.book.read_relative(r.chapter, src));
+        }
+        let render = t0.elapsed().as_secs_f64() * 1000.0 / n as f64;
+        println!("拖动一次排版：样式 {build:.2}ms + 重排 {relayout:.2}ms + 整页渲染 {render:.2}ms");
+    }
+
     /// 临时诊断：测一页的渲染耗时（跑完即删）。
     #[test]
     fn diag_render_cost() {
@@ -1693,7 +1912,7 @@ mod tests {
             None => return,
         };
         let mut renderer = crate::render::Renderer::new(fonts);
-        let styles = renderer.build_styles(19.0, 1.0);
+        let styles = renderer.build_styles(19.0);
         let mut r = Reader::new(book, styles, 900.0, 1300.0);
         r.load_chapter(0);
         // 全书扫一遍：找出渲染最慢的页（插图页 / 注音密集页最可能是卡顿源）。
@@ -1773,7 +1992,7 @@ mod tests {
             None => return,
         };
         let mut renderer = crate::render::Renderer::new(fonts);
-        let styles = renderer.build_styles(19.0, 1.0);
+        let styles = renderer.build_styles(19.0);
         let mut r = Reader::new(book, styles, 900.0, 1300.0);
         let nch = r.book.chapters.len().min(6);
         let mut settled = 0;
@@ -2131,7 +2350,7 @@ mod tests {
         let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)
             .expect("fonts");
         let mut rend = crate::render::Renderer::new(fonts);
-        let _ = rend.build_styles(19.0, 1.0);
+        let _ = rend.build_styles(19.0);
         for ch in 0..r.book.chapters.len() {
             if !r.load_chapter(ch) {
                 continue;
@@ -2268,6 +2487,151 @@ mod tests {
         let (s, e) = r.sel.expect("长按应选中所在段落");
         assert!(e > s, "选区不能为空");
         assert!(e <= r.view.text.len(), "选区越界");
+    }
+
+    /// 临时诊断：真实书往回连翻（第 12 页 → 第 1 页）时逐页的冷缓存渲染耗时，
+    /// 以及往回翻时邻章预载（解析 + 探图 + 排版）在 UI 线程上的开销。
+    #[test]
+    #[ignore = "临时诊断：真实书逐页计时"]
+    fn diag_backflip() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(BOOK_REAL);
+        let book = match Book::open(&p) {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
+            Some(f) => f,
+            None => return,
+        };
+        let mut renderer = crate::render::Renderer::new(fonts);
+        let styles = renderer.build_styles(19.0);
+        let mut r = Reader::new(book, styles, 900.0, 1300.0);
+        r.load_chapter(0);
+        println!("chapters={}", r.book.chapters.len());
+        // 各章页数 / 插图页分布：找出「12 页以上、含插图」的那一章。
+        let mut best = (0usize, 0usize);
+        for ch in 0..r.book.chapters.len() {
+            if !r.load_chapter(ch) {
+                continue;
+            }
+            let pages = r.page_count();
+            let mut img_pages = 0;
+            for pg in 0..pages {
+                let (_, range) = match r.page_frame(pg) {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let (a, b) = match range {
+                    Some(v) => v,
+                    None => continue,
+                };
+                let has = r
+                    .layout
+                    .lines
+                    .get(a..=b.min(r.layout.lines.len().saturating_sub(1)))
+                    .unwrap_or(&[])
+                    .iter()
+                    .flat_map(|l| l.cells.iter())
+                    .any(|c| {
+                        c.r#box
+                            .as_ref()
+                            .is_some_and(|bx| bx.kind == BoxKind::Image && !bx.src.is_empty())
+                    });
+                if has {
+                    img_pages += 1;
+                }
+            }
+            if pages >= 12 && img_pages > best.1 {
+                best = (ch, img_pages);
+            }
+            println!("  ch{ch}: pages={pages} img_pages={img_pages}");
+        }
+        let ch = best.0;
+        println!("== 诊断章 ch{ch}（插图页 {}）==", best.1);
+        if !r.load_chapter(ch) {
+            return;
+        }
+        let pages = r.page_count();
+        // 每页的插图数量与图源：彩页页正是解码最贵的那几页。
+        for pg in 0..pages {
+            let (_, range) = match r.page_frame(pg) {
+                Some(v) => v,
+                None => continue,
+            };
+            let (a, b) = match range {
+                Some(v) => v,
+                None => continue,
+            };
+            let mut srcs: Vec<String> = Vec::new();
+            for line in r
+                .layout
+                .lines
+                .get(a..=b.min(r.layout.lines.len().saturating_sub(1)))
+                .unwrap_or(&[])
+            {
+                for cell in &line.cells {
+                    if let Some(bx) = &cell.r#box {
+                        if bx.kind == BoxKind::Image && !bx.src.is_empty() {
+                            srcs.push(bx.src.clone());
+                        }
+                    }
+                }
+            }
+            println!("  page{pg}: lines={} imgs={:?}", b - a + 1, srcs);
+        }
+        // 倒序逐页渲染：模拟「从末页往回翻到第一页」，插图全在冷缓存里。
+        for pg in (0..pages).rev() {
+            let (top, range) = match r.page_frame(pg) {
+                Some(v) => v,
+                None => continue,
+            };
+            let fr = crate::render::Frame {
+                layout: &r.layout,
+                view: &r.view,
+                theme: crate::render::theme::get(0),
+                width: 900,
+                height: 1300,
+                scroll: top,
+                selection: None,
+                page: range,
+                scale: 1.5,
+                highlights: &[],
+            };
+            let t0 = std::time::Instant::now();
+            let _pm = renderer.render(&fr, &|src| r.book.read_relative(ch, src));
+            println!("  render page{pg}: {}ms", t0.elapsed().as_millis());
+        }
+        // 再热渲染一遍：字形路径 / 插图全在缓存里，剩下的就是 fill_path 的纯光栅化开销。
+        for pg in (0..pages.min(6)).rev() {
+            let (top, range) = match r.page_frame(pg) {
+                Some(v) => v,
+                None => continue,
+            };
+            let fr = crate::render::Frame {
+                layout: &r.layout,
+                view: &r.view,
+                theme: crate::render::theme::get(0),
+                width: 900,
+                height: 1300,
+                scroll: top,
+                selection: None,
+                page: range,
+                scale: 1.5,
+                highlights: &[],
+            };
+            let t0 = std::time::Instant::now();
+            let _pm = renderer.render(&fr, &|src| r.book.read_relative(ch, src));
+            println!("  warm page{pg}: {}ms", t0.elapsed().as_millis());
+        }
+        // 往回翻到章首时 UI 线程上的邻章预载开销。
+        let t0 = std::time::Instant::now();
+        let ok = r.preload_neighbor(-1);
+        println!("preload_neighbor(-1): {ok} {}ms", t0.elapsed().as_millis());
+        let t1 = std::time::Instant::now();
+        let ok = r.preload_neighbor(1);
+        println!("preload_neighbor(+1): {ok} {}ms", t1.elapsed().as_millis());
     }
 
     /// 长按期间手指轻微抖动（不超过容差）不能打断长按判定。

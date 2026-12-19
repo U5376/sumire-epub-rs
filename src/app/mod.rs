@@ -101,6 +101,16 @@ pub struct App {
     pub prefetch_view: Option<(usize, std::sync::Arc<crate::text::ReaderView>)>,
     /// 预载线程画失败的页：不再重复下发，交给 UI 线程现场绘制兜底。
     pub prefetch_fail: Vec<u64>,
+    /// 排版参数正在被拖动改动（还没停手）：这期间 UI 线程既不重排也不重画，
+    /// 只在停手后用后台线程画出的新页替换画布。整页同步绘制实测 60ms 以上，
+    /// 每帧都做一遍的话滑条拖动会卡成幻灯片。
+    pub typo_dirty: bool,
+    /// 排版参数已变、还没真正应用：拖滑条时每帧都会改字号，
+    /// 重建样式 2.7ms + 重排 0.5ms 全在 UI 线程上，逐帧做同样吃掉手感。
+    /// 拖动期间只记账，停手 `TYPO_SETTLE` 之后一次性应用。
+    pub typo_pending: bool,
+    /// 最近一次排版参数改动的时间戳（「停手」判定用）。
+    pub typo_at: f64,
     pub canvas_rect: Option<egui::Rect>,
     pub sidebar: bool,
     pub drag_hover: bool,
@@ -233,6 +243,9 @@ impl App {
             prefetch_slots: Vec::new(),
             prefetch_view: None,
             prefetch_fail: Vec::new(),
+            typo_dirty: false,
+            typo_pending: false,
+            typo_at: 0.0,
             canvas_rect: None,
             sidebar: false,
             drag_hover: false,
@@ -512,7 +525,7 @@ impl App {
             Some(r) => r,
             None => return,
         };
-        let styles = renderer.build_styles(self.settings.size, self.settings.spacing);
+        let styles = renderer.build_styles(self.settings.size);
         let (w, h) = match &self.gfx {
             Some(g) => {
                 let s = g.window.inner_size();
@@ -530,6 +543,10 @@ impl App {
         };
         let mut reader = Reader::new(book, styles, w, h.max(1.0));
         reader.spacing = self.settings.spacing;
+        reader.para_gap = self.settings.para_gap;
+        reader.pad_x = self.settings.pad_x;
+        reader.pad_y = self.settings.pad_y;
+        reader.indent = self.settings.indent.round() as usize;
         reader.zone = self.settings.zone;
         let resume = self.progress.get(&id).unwrap_or((0, 0));
         if !reader.load_chapter(resume.0) {

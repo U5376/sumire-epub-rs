@@ -855,6 +855,8 @@ impl LayoutEngine {
         pad_x: f32,
         pad_y: f32,
         line_spacing: f32,
+        // 段距（段落分隔空行的高度倍数，1.0 为默认）。
+        para_gap: f32,
         emph_ranges: &[(usize, usize)],
     ) -> Layout {
         let base = self.style_metrics(default_style);
@@ -909,6 +911,7 @@ impl LayoutEngine {
             descent,
             linespace,
             spacing,
+            para_gap: para_gap.max(0.0),
             limit,
             lines: Vec::new(),
             cells: Vec::new(),
@@ -945,6 +948,7 @@ struct LineBuilder<'a> {
     descent: f32,
     linespace: f32,
     spacing: f32,
+    para_gap: f32,
     limit: f32,
     lines: Vec<Line>,
     cells: Vec<Cell>,
@@ -1301,7 +1305,12 @@ impl<'a> LineBuilder<'a> {
             });
         }
         self.prev_text_bottom = if hard { None } else { ink_bottom };
-        let height = extra_top + linespace + extra_bottom;
+        // 段落分隔的空行只承载段距：高度按段距倍数缩放，正文行不受影响。
+        let height = if cells.is_empty() {
+            (extra_top + linespace + extra_bottom) * self.para_gap
+        } else {
+            extra_top + linespace + extra_bottom
+        };
         let (start, end) = if !cells.is_empty() {
             (cells[0].start, cells[cells.len() - 1].end)
         } else {
@@ -1576,6 +1585,7 @@ mod tests {
             1.0,
             15.0,
             0.0,
+            1.0,
             1.0,
             &[],
         )

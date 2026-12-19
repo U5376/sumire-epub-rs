@@ -932,8 +932,9 @@ pub fn normalize_breaks(text: &[char], mapping: &[u32]) -> (Vec<char>, Vec<u32>)
     (out[s..e].to_vec(), out_map[s..e].to_vec())
 }
 
-/// 非空行首行缩进 1 个全角空格；软换行的续行、独占一行的图片/分隔线不缩进。
-pub fn indent_lines(raw: &[char], raw_map: &[u32]) -> (Vec<char>, Vec<u32>) {
+/// 非空行首行缩进 `indent` 个全角空格（0 表示不缩进）；
+/// 软换行的续行、独占一行的图片/分隔线不缩进。
+pub fn indent_lines(raw: &[char], raw_map: &[u32], indent: usize) -> (Vec<char>, Vec<u32>) {
     let mut display: Vec<char> = Vec::with_capacity(raw.len() + 64);
     let mut mapping: Vec<u32> = Vec::with_capacity(raw.len() + 64);
     let n = raw.len();
@@ -969,8 +970,10 @@ pub fn indent_lines(raw: &[char], raw_map: &[u32]) -> (Vec<char>, Vec<u32>) {
             let is_hr = stripped.len() == 1 && stripped[0] == HR_MARK;
             let add_indent = !soft_before && !is_img && !is_hr;
             if add_indent {
-                display.push('\u{3000}');
-                mapping.push(lead);
+                for _ in 0..indent {
+                    display.push('\u{3000}');
+                    mapping.push(lead);
+                }
             }
             display.extend_from_slice(stripped);
             mapping.extend_from_slice(&line_map[k..]);
