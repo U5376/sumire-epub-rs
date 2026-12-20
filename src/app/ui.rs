@@ -12,7 +12,7 @@ use crate::render::{theme, Frame};
 use crate::settings::{
     FONT_SIZE_MAX, FONT_SIZE_MIN, INDENT_MAX, INDENT_MIN, PAD_STEP, PAD_X_MAX, PAD_X_MIN,
     PAD_Y_MAX, PAD_Y_MIN, PARA_GAP_MAX, PARA_GAP_MIN, SPACING_MAX, SPACING_MIN, TYPO_PRESETS,
-    UI_SCALE_MAX, UI_SCALE_MIN, ZONE_MAX, ZONE_MIN,
+    TYPO_SLOTS, UI_SCALE_MAX, UI_SCALE_MIN, ZONE_MAX, ZONE_MIN,
 };
 
 /// 排版滑条「停手」判定：最后一次改动之后安静这么久，才认为拖动结束，
@@ -71,27 +71,20 @@ enum BarAct {
     Toc,
     Search,
     Pin,
-    /// 打开设置面板并切到指定页（0 亮度字号字体主题 / 1 翻页排版）。
+    /// 打开设置面板并切到指定页（0 亮度主题 / 1 字号排版 / 2 翻页操作）。
     Panel(usize),
     /// 设置面板切页。
     Page(usize),
+    /// 打开「自定义排版」弹窗（面板里只放按钮，细项滑条搬进弹窗，翻页时不误触）。
+    TypoCustomOpen,
+    /// 套用第 i 套已保存的自定义排版方案。
+    TypoSlot(u8),
     ChPrev,
     ChNext,
     Bright(f32),
     Font(f32),
-    Spacing(f32),
-    /// 首行缩进（全角字符个数）。
-    Indent(f32),
-    /// 段距倍数。
-    ParaGap(f32),
-    /// 左右页边距。
-    PadX(f32),
-    /// 上下页边距。
-    PadY(f32),
     /// 套用第 i 档排版预设（紧凑 / 标准 / 宽松）。
     Preset(u8),
-    /// 切到「自定义」排版：恢复上次手动调好的那套值。
-    PresetCustom,
     /// 系统亮度按钮：开启时忽略亮度滑条，跟随系统亮度。
     SysBright(bool),
     Theme(u8),
@@ -101,6 +94,10 @@ enum BarAct {
     Night(bool),
     Anim(u8),
     SwipeBack,
+    /// 左右翻页热区占画布宽度的比例。
+    Zone(f32),
+    /// 界面整体缩放。
+    UiScale(f32),
     /// 选择字体（空串表示「自动」）。
     FontPick(String),
 }
@@ -266,6 +263,12 @@ pub struct NoteEdit {
     pub text: String,
     pub color: [u8; 3],
     pub style: u8,
+    /// 浮窗开出来时对应的那条已有划线的区间；没压着任何划线（全新划线）为 None。
+    pub seed: Option<(usize, usize)>,
+    /// 附注是否属于这条划线、跟着区间一起走：点划线开出来的编辑为 true（微调区间
+    /// 仍算同一条划线）；长按开出来的新划线为 false（区间一变就是另一段文字，
+    /// 沿用的旧附注不能跟着记进新划线）。
+    pub carried: bool,
 }
 
 /// 选区手柄：起点 / 终点。
@@ -307,40 +310,13 @@ fn slider_row(
     step: f64,
 ) -> bool {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0));
+        ui.label(RichText::new(label).size(13.5));
         let mut changed = false;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed = ui
                 .add_sized(
-                    [168.0, 18.0],
+                    [190.0, 22.0],
                     egui::Slider::new(value, range).step_by(step),
-                )
-                .changed();
-        });
-        changed
-    })
-    .inner
-}
-
-/// 设置页里「左侧标签 + 右侧数值」的一行滑条（像素显示）。
-/// 边距这类固定像素量的滑条给整数像素值，比百分比直观，也和实际生效值一致。
-fn slider_row_px(
-    ui: &mut egui::Ui,
-    label: &str,
-    value: &mut f32,
-    range: std::ops::RangeInclusive<f32>,
-    step: f64,
-) -> bool {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0));
-        let mut changed = false;
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            changed = ui
-                .add_sized(
-                    [168.0, 18.0],
-                    egui::Slider::new(value, range)
-                        .step_by(step)
-                        .custom_formatter(|n, _| format!("{} px", n.round() as i32)),
                 )
                 .changed();
         });
@@ -359,12 +335,12 @@ fn slider_row_pct(
     decimals: usize,
 ) -> bool {
     ui.horizontal(|ui| {
-        ui.label(RichText::new(label).size(12.0));
+        ui.label(RichText::new(label).size(13.5));
         let mut changed = false;
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             changed = ui
                 .add_sized(
-                    [168.0, 18.0],
+                    [190.0, 22.0],
                     egui::Slider::new(value, range)
                         .step_by(step)
                         .custom_formatter(move |n, _| format!("{:.*}%", decimals, n * 100.0)),
@@ -554,13 +530,13 @@ fn magnifier(p: &egui::Painter, tex: egui::TextureId, canvas: Rect, at: Pos2, ac
     );
 }
 
-/// 划线预设色（参照 iReader 的取色条，触屏上比调色盘好点）。
-const HL_PRESETS: [[u8; 3]; 5] = [
-    [0xE8, 0xB0, 0x4B],
-    [0x4C, 0xAF, 0x50],
-    [0x2B, 0x6C, 0xB0],
-    [0xC0, 0x50, 0x4D],
-    [0x8E, 0x5A, 0xC8],
+/// 划线预设色：iReader 7.4 `HighLighter` 里四个标记色的原值
+/// （橙 `#ff7200` / 绿 `#56bb36` / 蓝 `#42a9f1` / 紫 `#a45fdf`），顺序照原版取色条。
+const HL_PRESETS: [[u8; 3]; 4] = [
+    [0xFF, 0x72, 0x00],
+    [0x56, 0xBB, 0x36],
+    [0x42, 0xA9, 0xF1],
+    [0xA4, 0x5F, 0xDF],
 ];
 
 /// 章节标题（取不到标题时用「未命名章节」，不再按章序号臆造「第 N 章」）。
@@ -606,6 +582,45 @@ fn mark_row_label(
     }
 }
 
+/// 从 `[a, b)` 里挖掉 `taken` 占用的区间，返回剩下最长的一段（并列取靠前的）。
+/// 划线之间不能重叠，而选区可以重叠（选区还用来复制），提交前靠它把多出来的部分退掉。
+fn longest_free_span(taken: &[(usize, usize)], a: usize, b: usize) -> Option<(usize, usize)> {
+    let mut spans = vec![(a, b)];
+    for &(ts, te) in taken {
+        let mut rest = Vec::with_capacity(spans.len() + 1);
+        for (s, e) in spans {
+            if te <= s || e <= ts {
+                rest.push((s, e));
+                continue;
+            }
+            if s < ts {
+                rest.push((s, ts));
+            }
+            if te < e {
+                rest.push((te, e));
+            }
+        }
+        spans = rest;
+        if spans.is_empty() {
+            return None;
+        }
+    }
+    spans
+        .into_iter()
+        .reduce(|best, cur| if cur.1 - cur.0 > best.1 - best.0 { cur } else { best })
+        .filter(|&(s, e)| e > s)
+}
+
+/// 笔记标识的点按外扩量（排版像素）：标识本身很小，四周各外扩这么多，
+/// 命中区至少 [NOTE_HIT_MIN] 见方，手指才好点中；别扩太大，免得盖住邻近的文字。
+const NOTE_HIT_PAD_X: f32 = 10.0;
+const NOTE_HIT_PAD_Y: f32 = 10.0;
+const NOTE_HIT_MIN: f32 = 26.0;
+
+/// 上下过伸时露出的底衬：日间、夜间统一用夜间菜单同款的深灰。
+/// 纸面挪开时一眼看得出是「背景」，日间也不会闪出一片浅灰。
+const OVER_BG: Color32 = Color32::from_rgb(0x2C, 0x2C, 0x2C);
+
 /// 点击划线尾端的笔记标识（仅带笔记的划线才有）打开对应笔记浮窗。
 fn note_dots_at(
     list: &[crate::settings::Highlight],
@@ -614,24 +629,38 @@ fn note_dots_at(
     y: f32,
 ) -> Option<(usize, usize)> {
     let yy = y + r.scroll;
+    // 一段里可能挂着好几条带笔记的划线，标记位置各在各自划线末端：命中时取
+    // 离点击点最近的那枚，否则会「沿用前面那条」的笔记内容与浮窗位置。
     list.iter()
         .filter(|h| h.chapter == r.chapter && !h.note.is_empty())
-        .find_map(|h| {
-            let (bx, by, bw, bh) = crate::render::note_badge_rect(&r.layout, r.w, h.start, h.end)?;
-            // 标识在满行时会缩进页边，点按区域补足到一个最小可点尺寸，别让小方块难点中。
-            let (hx, hw) = (bx - 5.0, (bw + 10.0).max(20.0));
-            let (hy, hh) = (by - 6.0, (bh + 12.0).max(20.0));
+        .filter_map(|h| {
+            let (bx, by, bw, bh) = crate::render::note_badge_rect(&r.layout, h.start, h.end)?;
+            // 标识很小，点按区域补足到一个最小可点尺寸，别让小胶囊难点中。
+            let (hx, hw) = (bx - NOTE_HIT_PAD_X, (bw + NOTE_HIT_PAD_X * 2.0).max(NOTE_HIT_MIN));
+            let (hy, hh) = (by - NOTE_HIT_PAD_Y, (bh + NOTE_HIT_PAD_Y * 2.0).max(NOTE_HIT_MIN));
             if x >= hx && x <= hx + hw && yy >= hy && yy <= hy + hh {
-                Some((h.start, h.end))
+                let d = (x - (hx + hw * 0.5)).abs() + (yy - (hy + hh * 0.5)).abs();
+                Some((d, (h.start, h.end)))
             } else {
                 None
             }
         })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, v)| v)
 }
 
 impl App {
     fn th(&self) -> theme::Theme {
         self.settings.theme()
+    }
+
+    /// 本帧真正生效的界面缩放。
+    /// `set_zoom_factor` 要到下一帧开头才生效，改缩放的那一帧若直接用设置值，
+    /// 排版宽度会按「新缩放 / 旧缩放」被放大一次再缩回：正文与插图会重排两遍、
+    /// 肉眼就是抖一下。这里取 egui 已应用的那个缩放，保证
+    /// 「点数 × 缩放 = 物理像素 / 系统像素比」恒定，缩放改变不触发重排。
+    fn ui_zoom(&self) -> f32 {
+        self.ctx.zoom_factor().clamp(UI_SCALE_MIN, UI_SCALE_MAX)
     }
 
     pub fn build_ui(&mut self, ui: &mut egui::Ui) {
@@ -671,7 +700,9 @@ impl App {
         });
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.show_panel {
+            if self.show_typo_custom {
+                self.show_typo_custom = false;
+            } else if self.show_panel {
                 self.show_panel = false;
             } else if self.show_settings {
                 self.show_settings = false;
@@ -707,7 +738,9 @@ impl App {
         }
 
         self.settings_window(&ctx);
+        self.typo_custom_popup(&ctx);
         self.note_window(&ctx);
+        self.note_peek_popup(&ctx);
         self.aside_popup(&ctx);
         self.error_toast(&ctx);
         self.context_menu(&ctx);
@@ -1651,6 +1684,15 @@ impl App {
         let pad_x = reader::HEAD_PAD;
         let left = base.left() + pad_x;
         let right = base.right() - pad_x;
+        // 上下边距被压进文字带时，页眉页脚跟着淡出：带里已经没有它们的位置，
+        // 硬画会直接压在正文上（边距越小越淡，留 6px 过渡）。
+        // 工具栏展开时页脚落在深色菜单条上，不占正文，不做淡出。
+        let band_k = if self.bars_hidden {
+            let py = self.reader.as_ref().map(|r| r.pad_y()).unwrap_or(24.0);
+            ((py - 18.0) / 6.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         // 顶栏标题只在沉浸模式（工具栏隐藏）时画；平时标题由工具栏承载，避免与工具栏重叠。
         let max_chars = ((base.width() - 2.0 * pad_x) / 13.0) as usize;
         for (off, t, ta, pg, pa, mk) in lanes.iter() {
@@ -1690,22 +1732,22 @@ impl App {
                     )
                 }
             };
-            if self.bars_hidden && ka > 0.01 {
+            if self.bars_hidden && ka > 0.01 && band_k > 0.01 {
                 p.text(
                     pos2(left + off, base.top() + 2.0),
                     egui::Align2::LEFT_TOP,
                     truncate_chars(t, max_chars.max(6)),
                     head_font.clone(),
-                    fade(ka),
+                    fade(ka * band_k),
                 );
             }
-            if kp > 0.01 {
+            if kp > 0.01 && band_k > 0.01 {
                 p.text(
                     pos2(left + off, base.bottom() - 6.0),
                     egui::Align2::LEFT_BOTTOM,
                     pg,
                     font.clone(),
-                    fade(kp),
+                    fade(kp * band_k),
                 );
             }
         }
@@ -1716,13 +1758,13 @@ impl App {
             egui::Align2::RIGHT_BOTTOM,
             &foot,
             font.clone(),
-            color,
+            fade(color, band_k),
         );
     }
 
     /// 阅读页中央呼出面板（仿 iReader 6.8）：顶栏（返回 + 书名 + 搜索）、
-    /// 底部进度条与四图标工具栏、上滑展开的分页设置面板与圆点指示器。
-    fn reader_bars(&mut self, ctx: &egui::Context, _th: theme::Theme) {
+    /// 底部进度条与四图标工具栏、上滑展开的三页分页设置面板与底部页标签。
+    fn reader_bars(&mut self, ctx: &egui::Context, th: theme::Theme) {
         let base = match self.canvas_rect {
             Some(r) => r,
             None => return,
@@ -1767,6 +1809,7 @@ impl App {
             faint: Color32::from_rgba_unmultiplied(255, 255, 255, (a as f32 * 0.30) as u8),
             hover: Color32::from_rgba_unmultiplied(255, 255, 255, (a as f32 * 0.10) as u8),
             accent: Color32::from_rgba_unmultiplied(214, 132, 66, a),
+            sel: accent(th),
         };
         let BarCols {
             fg,
@@ -1774,15 +1817,24 @@ impl App {
             faint,
             hover,
             accent,
+            ..
         } = c;
-        let top_h = 50.0;
-        let row_prog = 56.0;
-        let row_tool = 64.0;
-        // 设置面板按 iReader 的紧凑行距：一行 40px、字号 12.5 上下，
-        // 两页里最高的是排版页（预设 + 行距 / 段距 / 首行缩进 / 上下边距 / 左右边距 = 6 行）。
-        let panel_content = 248.0;
-        let dots_h = 34.0;
-        let panel_h = panel_content + dots_h;
+        let top_h = 56.0;
+        let row_prog = 64.0;
+        let row_tool = 76.0;
+        // 设置面板拆成三页（亮度主题 / 字号排版 / 翻页操作），每页行数都压到 3~4 行，
+        // 行距放宽到 52px：控件稀了，翻页起手蹭到滑条的机会就小。
+        // 面板内容 240px、底部分页标签 52px：控件按 UI 放大到 130% 后的观感做，
+        // 默认 100% 下也撑得起整块面板，不至于像一排小字挤在屏幕底部。
+        let panel_content = 240.0;
+        let tabs_h = 52.0;
+        let panel_h = panel_content + tabs_h;
+        // 面板展开时进度条行（章节条）与工具栏行（目录/夜间/设置）一起让位收起：
+        // 两行都收成 0，面板直接落到屏幕底边，菜单只剩「面板」一层。
+        // 只收进度条行的话，面板下面还压着一整行图标，菜单仍会顶到半屏以上。
+        let prog_h = row_prog * (1.0 - panel_t);
+        let tool_h = row_tool * (1.0 - panel_t);
+        let total_h = tool_h + prog_h + panel_h * panel_t;
         let base_h = row_prog + row_tool;
         let pinned = self.settings.top;
         let night_mode = self.settings.night_mode;
@@ -1790,18 +1842,19 @@ impl App {
 
         // 面板切页的位移补完统一在绘制之前推进：动画结束的这一帧就切到目标页，
         // 否则最后一帧还会画旧页，看起来像闪一下。
-        if let Some((from, to, t0)) = self.panel_anim {
+        if let Some((from, to, t0, dest)) = self.panel_anim {
             let k = ((ctx.input(|i| i.time) - t0) / PANEL_SECS as f64) as f32;
             if k >= 1.0 {
                 self.panel_anim = None;
                 self.panel_off = 0.0;
-                if to.abs() > 0.5 {
-                    let cur = self.panel_page.min(PANEL_PAGES - 1);
-                    self.panel_page = if to < 0.0 {
-                        (cur + 1).min(PANEL_PAGES - 1)
-                    } else {
-                        cur.saturating_sub(1)
-                    };
+                let dest = dest.min(PANEL_PAGES - 1);
+                if dest != self.panel_page {
+                    self.panel_page = dest;
+                    // 切页落定记一页：下次呼出面板还落在这儿。
+                    if self.settings.panel_page != self.panel_page as u8 {
+                        self.settings.panel_page = self.panel_page as u8;
+                        self.settings.save();
+                    }
                 }
             } else {
                 let e = 1.0 - (1.0 - k).powi(3);
@@ -1822,7 +1875,7 @@ impl App {
             // 点击判定也只取两条工具栏之间的正文区域，绝不覆盖工具栏本身。
             let click_area = Rect::from_min_max(
                 pos2(base.left(), base.top() + top_h),
-                pos2(base.right(), base.bottom() - base_h - panel_h * panel_t),
+                pos2(base.right(), base.bottom() - total_h),
             );
             egui::Area::new(egui::Id::unique("panel_mask"))
                 .order(egui::Order::Middle)
@@ -1882,16 +1935,16 @@ impl App {
                     p.rect_filled(back, 0.0, hover);
                 }
                 let bc = back.center();
-                let st = egui::Stroke::new(1.7, fg);
-                p.line_segment([pos2(bc.x + 5.0, bc.y - 6.5), pos2(bc.x - 1.5, bc.y)], st);
-                p.line_segment([pos2(bc.x - 1.5, bc.y), pos2(bc.x + 5.0, bc.y + 6.5)], st);
+                let st = egui::Stroke::new(1.9, fg);
+                p.line_segment([pos2(bc.x + 5.5, bc.y - 7.5), pos2(bc.x - 2.0, bc.y)], st);
+                p.line_segment([pos2(bc.x - 2.0, bc.y), pos2(bc.x + 5.5, bc.y + 7.5)], st);
                 if br.clicked() {
                     act = Some(BarAct::Back);
                 }
                 // 章节名居中；左右各让出 50px 图标区，长了就截断。
-                // 顶栏横向空间宽裕，标题给 15px：13px 在宽窗口里显得飘，撑不住居中位置。
+                // 顶栏横向空间宽裕，标题给 17px：顶栏加高后 15px 撑不住居中位置。
                 let room = (rect.width() - 100.0).max(40.0);
-                let title_px = 15.0;
+                let title_px = 17.0;
                 let max_chars = (room / title_px) as usize;
                 p.text(
                     rect.center(),
@@ -1927,7 +1980,6 @@ impl App {
             });
 
         // 底部：设置面板（直接切页）+ 进度条行 + 工具栏图标行。
-        let total_h = base_h + panel_h * panel_t;
         let y_bot = base.bottom() - total_h + (1.0 - t) * base_h;
         egui::Area::new(egui::Id::unique("reader_bottom_bar"))
             .order(egui::Order::Foreground)
@@ -1982,7 +2034,14 @@ impl App {
                             0.0
                         };
                         if d.abs() > 0.5 {
-                            self.panel_anim = Some((d, to, ctx.input(|i| i.time)));
+                            let dest = if to < 0.0 {
+                                (page + 1).min(PANEL_PAGES - 1)
+                            } else if to > 0.0 {
+                                page.saturating_sub(1)
+                            } else {
+                                page
+                            };
+                            self.panel_anim = Some((d, to, ctx.input(|i| i.time), dest));
                             ctx.request_repaint();
                         } else {
                             self.panel_off = 0.0;
@@ -2004,43 +2063,57 @@ impl App {
                             act = Some(a);
                         }
                     }
-                    // 底部圆点分页指示器。
-                    let dy = top + panel_content + dots_h * 0.5;
-                    let cx = rect.center().x;
-                    // 圆点所在整条横带都接受点击：按点在整条横带里的相对位置换页。
-                    let strip = Rect::from_min_max(
-                        pos2(rect.left(), dy - 16.0),
-                        pos2(rect.right(), dy + 16.0),
-                    );
-                    let sresp = ui.interact(
-                        strip,
-                        ui.scope_id().with("p_dots_strip"),
-                        Sense::click(),
-                    );
-                    if sresp.clicked() {
-                        if let Some(p) = sresp.interact_pointer_pos() {
-                            let f = ((p.x - cx) / (PANEL_PAGES as f32 * 18.0) + 0.5)
-                                .clamp(0.0, 1.0);
-                            let want = (f * PANEL_PAGES as f32).floor() as usize;
-                            let want = want.min(PANEL_PAGES - 1);
-                            if want != page {
-                                act = Some(BarAct::Page(want));
+                    // 底部分页标签：图标 + 文字，点哪个切哪页；也当页指示器用。
+                    // 比一排小圆点好按得多，也顺手把「这页管什么」写在脸上。
+                    let ty = top + panel_content;
+                    let tw = ((rect.width() - 32.0) / PANEL_PAGES as f32).clamp(72.0, 150.0);
+                    let total = tw * PANEL_PAGES as f32;
+                    let tx0 = rect.center().x - total * 0.5;
+                    for i in 0..PANEL_PAGES {
+                        let r = Rect::from_min_size(
+                            pos2(tx0 + tw * i as f32, ty),
+                            vec2(tw, tabs_h),
+                        );
+                        let on = page == i;
+                        let k = ui.ctx().animate_bool_with_time(
+                            egui::Id::unique(("panel_tab", i)),
+                            on,
+                            PANEL_SECS,
+                        );
+                        let col = mix(c.dim, c.sel, k);
+                        if k > 0.01 {
+                            cp.rect_filled(
+                                r.shrink2(vec2(6.0, 4.0)),
+                                6.0,
+                                fade(c.hover, k),
+                            );
+                        }
+                        panel_tab_icon(&cp, i, pos2(r.center().x, r.top() + 16.0), col);
+                        cp.text(
+                            pos2(r.center().x, r.top() + 36.0),
+                            egui::Align2::CENTER_CENTER,
+                            ["亮度主题", "字号排版", "翻页操作"][i],
+                            egui::FontId::proportional(13.0),
+                            col,
+                        );
+                        if shift.abs() <= 0.5 {
+                            let resp = ui.interact(
+                                r,
+                                ui.scope_id().with(("p_tab", i)),
+                                Sense::click(),
+                            );
+                            if resp.clicked() && !on {
+                                act = Some(BarAct::Page(i));
                             }
                         }
                     }
-                    for i in 0..PANEL_PAGES {
-                        let x = cx + (i as f32 - PANEL_PAGES as f32 * 0.5 + 0.5) * 18.0;
-                        let on = page == i;
-                        cp.circle_filled(
-                            pos2(x, dy),
-                            if on { 4.0 } else { 3.0 },
-                            if on { accent } else { faint },
-                        );
-                    }
                 }
                 // 进度条行：章节名 + 上一章/下一章 + 全书进度。
+                // 设置面板展开时这一行整个让位：高度收成 0、内容淡出；下面那一行
+                // 目录/夜间/设置也一起收起，面板直接落到屏幕底边。三层叠着放，
+                // 菜单会高到屏幕一半，7.4 里也是面板盖住这两行。
                 if panel_t > 0.001 {
-                    // 面板与进度行之间的细分隔线，跟 iReader 一致。
+                    // 面板与下方那一行之间的细分隔线，跟 iReader 一致。
                     p.line_segment(
                         [
                             pos2(rect.left(), prog_top),
@@ -2049,65 +2122,91 @@ impl App {
                         egui::Stroke::new(1.0, faint),
                     );
                 }
+                // 面板每展开一分，进度条行就淡一分、矮一分。
+                let pa = (prog_h / row_prog).clamp(0.0, 1.0);
+                let pc = BarCols {
+                    fg: fade(fg, pa),
+                    dim: fade(dim, pa),
+                    faint: fade(faint, pa),
+                    hover: fade(hover, pa),
+                    accent,
+                    sel: c.sel,
+                };
+                // 收起 / 展开途中不接输入：缩到工具栏上方的窄条会跟按钮抢点击。
+                let prog_live = pa > 0.99;
+                // 不接输入时把命中区挪到屏幕外（零尺寸矩形），控件照画但收不到点击。
+                let dead = Rect::from_min_size(pos2(-8.0, -8.0), egui::Vec2::ZERO);
                 // 页码不再常驻在进度条上方：菜单里只看进度，具体页码在拖动时由浮窗给出。
-                let cy = prog_top + 28.0;
-                let arrow = 34.0;
+                let cy = prog_top + prog_h * 0.5;
+                // 进度条行单独裁到自己那一窄条：收起途中控件比行高，不能画到面板底边上。
+                let pp = p.with_clip_rect(Rect::from_min_max(
+                    pos2(rect.left(), prog_top),
+                    pos2(rect.right(), prog_top + prog_h),
+                ));
+                let arrow = 40.0;
                 let prev_r = Rect::from_center_size(
                     pos2(rect.left() + 10.0 + arrow * 0.5, cy),
-                    vec2(arrow, 28.0),
+                    vec2(arrow, 32.0),
                 );
                 let next_r = Rect::from_center_size(
                     pos2(rect.right() - 10.0 - arrow * 0.5, cy),
-                    vec2(arrow, 28.0),
+                    vec2(arrow, 32.0),
                 );
                 let track = Rect::from_min_max(
-                    pos2(prev_r.right() + 8.0, cy - 1.5),
-                    pos2(next_r.left() - 8.0, cy + 1.5),
+                    pos2(prev_r.right() + 8.0, cy - 2.0),
+                    pos2(next_r.left() - 8.0, cy + 2.0),
                 );
-                let pr = ui.interact(prev_r, ui.scope_id().with("bar_ch_prev"), Sense::click());
+                let prev_hit = if prog_live { prev_r } else { dead };
+                let next_hit = if prog_live { next_r } else { dead };
+                let pr = ui.interact(prev_hit, ui.scope_id().with("bar_ch_prev"), Sense::click());
                 if pr.hovered() {
-                    p.rect_filled(prev_r, 3.0, hover);
+                    pp.rect_filled(prev_r, 3.0, pc.hover);
                 }
                 let cc = prev_r.center();
-                p.add(egui::Shape::convex_polygon(
+                pp.add(egui::Shape::convex_polygon(
                     vec![
-                        pos2(cc.x + 3.5, cc.y - 6.0),
-                        pos2(cc.x + 3.5, cc.y + 6.0),
-                        pos2(cc.x - 3.5, cc.y),
+                        pos2(cc.x + 4.0, cc.y - 7.0),
+                        pos2(cc.x + 4.0, cc.y + 7.0),
+                        pos2(cc.x - 4.0, cc.y),
                     ],
-                    dim,
+                    pc.dim,
                     egui::Stroke::NONE,
                 ));
                 if pr.clicked() {
                     act = Some(BarAct::ChPrev);
                 }
-                let nr = ui.interact(next_r, ui.scope_id().with("bar_ch_next"), Sense::click());
+                let nr = ui.interact(next_hit, ui.scope_id().with("bar_ch_next"), Sense::click());
                 if nr.hovered() {
-                    p.rect_filled(next_r, 3.0, hover);
+                    pp.rect_filled(next_r, 3.0, pc.hover);
                 }
                 let cc = next_r.center();
-                p.add(egui::Shape::convex_polygon(
+                pp.add(egui::Shape::convex_polygon(
                     vec![
-                        pos2(cc.x - 3.5, cc.y - 6.0),
-                        pos2(cc.x - 3.5, cc.y + 6.0),
-                        pos2(cc.x + 3.5, cc.y),
+                        pos2(cc.x - 4.0, cc.y - 7.0),
+                        pos2(cc.x - 4.0, cc.y + 7.0),
+                        pos2(cc.x + 4.0, cc.y),
                     ],
-                    dim,
+                    pc.dim,
                     egui::Stroke::NONE,
                 ));
                 if nr.clicked() {
                     act = Some(BarAct::ChNext);
                 }
-                p.rect_filled(track, 1.5, faint);
+                pp.rect_filled(track, 2.0, pc.faint);
                 let shown = self.seek_drag.unwrap_or(percent.clamp(0.0, 1.0));
                 let fill_x = track.left() + track.width() * shown.clamp(0.0, 1.0);
-                p.rect_filled(Rect::from_min_max(track.min, pos2(fill_x, track.max.y)), 1.5, fg);
-                p.circle_filled(pos2(fill_x, cy), 6.0, fg);
-                let sr = ui.interact(
+                pp.rect_filled(Rect::from_min_max(track.min, pos2(fill_x, track.max.y)), 2.0, pc.fg);
+                pp.circle_filled(pos2(fill_x, cy), 7.0, pc.fg);
+                let seek_hit = if prog_live {
                     Rect::from_min_max(
-                        pos2(track.left() - 10.0, cy - 13.0),
-                        pos2(track.right() + 10.0, cy + 13.0),
-                    ),
+                        pos2(track.left() - 10.0, cy - 16.0),
+                        pos2(track.right() + 10.0, cy + 16.0),
+                    )
+                } else {
+                    dead
+                };
+                let sr = ui.interact(
+                    seek_hit,
                     ui.scope_id().with("bar_seek"),
                     Sense::click_and_drag(),
                 );
@@ -2197,6 +2296,8 @@ impl App {
                     seek_pop = Some((truncate_chars(&title, 24), num, hx, track, show_back));
                 }
                 // 工具栏：目录 / 日间·夜间主题切换 / 设置。
+                // 面板展开时这一行也跟进度条行一样让位：高度收成 0、内容淡出，
+                // 面板落到屏幕底边，整条菜单只占一层。
                 let is_dark_theme = night_mode;
                 let names = [
                     "目录",
@@ -2206,21 +2307,39 @@ impl App {
                 let iw = (rect.width() / names.len() as f32).min(140.0);
                 let total_w = iw * names.len() as f32;
                 let x0 = rect.center().x - total_w * 0.5;
+                // 面板每展开一分，工具栏行就淡一分、矮一分。
+                let ta = (tool_h / row_tool).clamp(0.0, 1.0);
+                let tool_live = ta > 0.99;
+                let tc = BarCols {
+                    fg: fade(fg, ta),
+                    dim: fade(dim, ta),
+                    faint: fade(faint, ta),
+                    hover: fade(hover, ta),
+                    accent,
+                    sel: c.sel,
+                };
+                // 收起途中同样裁到自己那一窄条，图标不会画到面板底边上。
+                let tp = p.with_clip_rect(Rect::from_min_max(
+                    pos2(rect.left(), prog_top + prog_h),
+                    pos2(rect.right(), rect.bottom()),
+                ));
                 for (i, name) in names.iter().enumerate() {
                     let r = Rect::from_min_size(
-                        pos2(x0 + iw * i as f32, prog_top + row_prog),
+                        pos2(x0 + iw * i as f32, prog_top + prog_h),
                         vec2(iw, row_tool),
                     );
-                    let resp = ui.interact(r, ui.scope_id().with(("bar_btn", i)), Sense::click());
+                    // 收起途中不接输入：窄条会跟面板底部的分页标签抢点击。
+                    let hit = if tool_live { r } else { dead };
+                    let resp = ui.interact(hit, ui.scope_id().with(("bar_btn", i)), Sense::click());
                     if resp.hovered() {
-                        p.rect_filled(r.shrink2(vec2(8.0, 6.0)), 6.0, hover);
+                        tp.rect_filled(r.shrink2(vec2(8.0, 6.0)), 6.0, tc.hover);
                     }
                     let on = match i {
                         1 => is_dark_theme,
                         2 => self.show_panel,
                         _ => false,
                     };
-                    let col = if on { accent } else { fg };
+                    let col = if on { tc.accent } else { tc.fg };
                     let kind = match i {
                         0 => 0,
                         1 => {
@@ -2232,13 +2351,13 @@ impl App {
                         }
                         _ => 4,
                     };
-                    bar_icon(&p, kind, pos2(r.center().x, r.top() + 22.0), col);
-                    p.text(
-                        pos2(r.center().x, r.top() + 46.0),
+                    bar_icon(&tp, kind, pos2(r.center().x, r.top() + 26.0), col);
+                    tp.text(
+                        pos2(r.center().x, r.top() + 54.0),
                         egui::Align2::CENTER_CENTER,
                         name,
-                        egui::FontId::proportional(14.0),
-                        if on { accent } else { dim },
+                        egui::FontId::proportional(15.0),
+                        if on { tc.accent } else { tc.dim },
                     );
                     if resp.clicked() {
                         act = Some(match i {
@@ -2258,13 +2377,13 @@ impl App {
                 egui::Order::Tooltip,
                 egui::Id::unique("reader_seek_pop"),
             ));
-            let tfont = egui::FontId::proportional(11.0);
-            let nfont = egui::FontId::proportional(12.5);
+            let tfont = egui::FontId::proportional(12.5);
+            let nfont = egui::FontId::proportional(14.0);
             let tgal = pop_p.layout_no_wrap(title, tfont, dim);
             let ngal = pop_p.layout_no_wrap(num, nfont, fg);
-            let pad = vec2(9.0, 5.0);
-            let gap = 2.0;
-            let btn_w = if show_back { 22.0 } else { 0.0 };
+            let pad = vec2(11.0, 7.0);
+            let gap = 3.0;
+            let btn_w = if show_back { 26.0 } else { 0.0 };
             let w_txt = tgal.size().x.max(ngal.size().x);
             let tgal_h = tgal.size().y;
             let size = vec2(w_txt + btn_w, tgal_h + gap + ngal.size().y) + pad * 2.0;
@@ -2287,8 +2406,8 @@ impl App {
                     let mut left = rect.left() + pad.x;
                     if show_back {
                         let br = Rect::from_min_size(
-                            pos2(left, rect.center().y - 8.0),
-                            vec2(btn_w - 4.0, 16.0),
+                            pos2(left, rect.center().y - 10.0),
+                            vec2(btn_w - 4.0, 20.0),
                         );
                         let resp = ui.interact(
                             br,
@@ -2344,7 +2463,16 @@ impl App {
         }
         match act {
             Some(BarAct::Back) => self.begin_close(now),
-            Some(BarAct::Toc) => self.sidebar = !self.sidebar,
+            Some(BarAct::Toc) => {
+                self.sidebar = !self.sidebar;
+                // 目录侧栏铺满整页高，压在设置面板上会把它挡掉大半：
+                // 两套弹出层互斥，开目录就把面板收回去。
+                if self.sidebar {
+                    self.show_panel = false;
+                    self.panel_off = 0.0;
+                    self.panel_anim = None;
+                }
+            }
             Some(BarAct::Search) => self.show_search = !self.show_search,
             Some(BarAct::Pin) => {
                 self.settings.top = !self.settings.top;
@@ -2359,18 +2487,28 @@ impl App {
                     self.panel_anim = None;
                 } else {
                     self.show_panel = true;
+                    // 打开设置面板时把目录侧栏缩回去：侧栏从左侧铺满整页高，
+                    // 面板从底部铺满整宽，两者叠在一起会互相遮住（7.4 里点设置就是
+                    // 直接把章节条那一层盖掉，只留面板 + 工具栏两层）。
+                    self.sidebar = false;
                     if self.panel_page != i {
                         let w = base.width();
                         self.panel_off = 0.0;
-                        if was_open {
+                        if was_open && i.abs_diff(self.panel_page) == 1 {
                             // 面板已经开着：横向平移切页，和拖动切页同一种手感。
+                            // 只有相邻页才滑——跨页直选时画不出被跨过的中间页，
+                            // 硬滑过去会露出空档，直接落位更干净。
                             self.panel_anim =
-                                Some((0.0, if i > self.panel_page { -w } else { w }, now));
+                                Some((0.0, if i > self.panel_page { -w } else { w }, now, i));
                         } else {
-                            // 刚展开就直接落在目标页，不把展开和切页两种动画叠在一起。
+                            // 刚展开、或隔页直选：直接落在目标页，
+                            // 不把展开和切页两种动画叠在一起。
                             self.panel_page = i;
                             self.panel_anim = None;
                         }
+                        // 记住这一页：下次打开面板直接落在这儿。
+                        self.settings.panel_page = i as u8;
+                        self.settings.save();
                     }
                 }
             }
@@ -2378,7 +2516,16 @@ impl App {
                 if i != self.panel_page {
                     let w = base.width();
                     self.panel_off = 0.0;
-                    self.panel_anim = Some((0.0, if i > self.panel_page { -w } else { w }, now));
+                    if i.abs_diff(self.panel_page) == 1 {
+                        self.panel_anim =
+                            Some((0.0, if i > self.panel_page { -w } else { w }, now, i));
+                    } else {
+                        // 底部标签允许 0↔2 直选：直接落位，不做一段画不出中间页的滑动。
+                        self.panel_page = i;
+                        self.panel_anim = None;
+                    }
+                    self.settings.panel_page = i as u8;
+                    self.settings.save();
                 }
             }
             Some(BarAct::ChPrev) | Some(BarAct::ChNext) => {
@@ -2405,56 +2552,6 @@ impl App {
                 self.settings.save();
                 self.apply_read_style();
             }
-            Some(BarAct::Spacing(v)) => {
-                // 行距按 0.05 一档：预设里有 1.25 / 1.4 / 1.8，量化后能精确停在预设值上，
-                // 连续浮点值则会让预设高亮的近似判定永远差一点。
-                let v = ((v * 20.0).round() / 20.0).clamp(SPACING_MIN, SPACING_MAX);
-                if (v - self.settings.spacing).abs() > 0.024 {
-                    self.settings.spacing = v;
-                    // 手动动过任一项排版参数就进「自定义」，并把当前这套值记下来。
-                    self.settings.mark_typo_custom();
-                    self.settings.save();
-                    self.apply_read_style();
-                }
-            }
-            Some(BarAct::Indent(v)) => {
-                let v = v.clamp(INDENT_MIN, INDENT_MAX).round();
-                if (v - self.settings.indent).abs() > 0.01 {
-                    self.settings.indent = v;
-                    self.settings.mark_typo_custom();
-                    self.settings.save();
-                    self.apply_read_style();
-                }
-            }
-            Some(BarAct::ParaGap(v)) => {
-                // 段距按 0.1 一档（预设值 0.5 / 0.5 / 1.0 都在这条网格上）。
-                let v = ((v * 10.0).round() / 10.0).clamp(PARA_GAP_MIN, PARA_GAP_MAX);
-                if (v - self.settings.para_gap).abs() > 0.049 {
-                    self.settings.para_gap = v;
-                    self.settings.mark_typo_custom();
-                    self.settings.save();
-                    self.apply_read_style();
-                }
-            }
-            Some(BarAct::PadX(v)) => {
-                // 边距按 1px 一档：连续浮点值既看不出差别，又会让预设高亮的近似判定误命中。
-                let v = ((v / PAD_STEP).round() * PAD_STEP).clamp(PAD_X_MIN, PAD_X_MAX);
-                if (v - self.settings.pad_x).abs() > PAD_STEP * 0.5 {
-                    self.settings.pad_x = v;
-                    self.settings.mark_typo_custom();
-                    self.settings.save();
-                    self.apply_read_style();
-                }
-            }
-            Some(BarAct::PadY(v)) => {
-                let v = ((v / PAD_STEP).round() * PAD_STEP).clamp(PAD_Y_MIN, PAD_Y_MAX);
-                if (v - self.settings.pad_y).abs() > PAD_STEP * 0.5 {
-                    self.settings.pad_y = v;
-                    self.settings.mark_typo_custom();
-                    self.settings.save();
-                    self.apply_read_style();
-                }
-            }
             Some(BarAct::Preset(i)) => {
                 if self.settings.preset_index() != Some(i as usize) {
                     self.settings.apply_preset(i as usize);
@@ -2462,10 +2559,15 @@ impl App {
                     self.apply_read_style();
                 }
             }
-            Some(BarAct::PresetCustom) => {
-                self.settings.apply_custom_typo();
-                self.settings.save();
-                self.apply_read_style();
+            Some(BarAct::TypoCustomOpen) => {
+                // 细项滑条全在弹窗里，面板上只留这一个入口：翻页起手不会蹭到滑条。
+                self.show_typo_custom = true;
+            }
+            Some(BarAct::TypoSlot(i)) => {
+                if self.settings.apply_typo_slot(i as usize) {
+                    self.settings.save();
+                    self.apply_read_style();
+                }
             }
             Some(BarAct::Theme(i)) => {
                 // 下标等于日间主题数量时代表「自定义」配色。
@@ -2506,6 +2608,25 @@ impl App {
             Some(BarAct::SwipeBack) => {
                 self.settings.swipe_back = !self.settings.swipe_back;
                 self.settings.save();
+            }
+            Some(BarAct::Zone(v)) => {
+                // 热区按 1% 一档：连续浮点值看不出差别，还会让命中边界每帧微动。
+                let v = ((v * 100.0).round() / 100.0).clamp(ZONE_MIN, ZONE_MAX);
+                if (v - self.settings.zone).abs() > 0.004 {
+                    self.settings.zone = v;
+                    self.settings.save();
+                    if let Some(r) = &mut self.reader {
+                        r.zone = v;
+                    }
+                }
+            }
+            Some(BarAct::UiScale(v)) => {
+                // 界面缩放改的是全局 zoom：拖动会带着控件一起跑，所以面板里用步进按钮。
+                let v = ((v * 20.0).round() / 20.0).clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+                if (v - self.settings.ui_scale).abs() > 1e-3 {
+                    self.settings.ui_scale = v;
+                    self.settings.save();
+                }
             }
             Some(BarAct::FontPick(f)) => {
                 if f != self.settings.font {
@@ -2567,18 +2688,19 @@ impl App {
         let w = (base.width() - 48.0).clamp(220.0, 420.0);
         let left = base.center().x - w * 0.5 + off;
         let right = left + w;
-        // 三页按 iReader 6.8 的分页顺序排：
-        // 第一页阅读设置（亮度 / 字号字体 / 翻页动画 / 主题），
-        // 第二页排版（预设粗调 + 行距 / 段距 / 首行缩进 / 上下边距 / 左右边距），
-        // 第三页手势（上滑返回书架）。
-        // 预设与细项同页：先套档位再逐项微调，不用来回切页。
+        // 三页按 iReader 7.4 的分页顺序排：
+        // 第一页亮度主题（亮度 + 系统亮度开关 + 色卡 + 显示信息占位），
+        // 第二页字号排版（字号字体 + 三档预设 + 自定义入口 + 已存方案），
+        // 第三页翻页操作（翻页动画 / 翻页热区 / 上滑返回 / 界面大小）。
+        // 排版细项滑条全部搬进「自定义排版」弹窗，面板上只留按钮：
+        // 第二页原来六行滑条挤在一起，翻页起手经常蹭到，现在是三行稀控件。
         // 面板高度三页一致，行数少的页整体垂直居中，切页时控件不会上下跳。
-        let content_h = 248.0;
-        let row_h = 40.0f32;
+        let content_h = 240.0;
+        let row_h = 52.0f32;
         let rows = match page {
-            0 => 4.0,
-            1 => 6.0,
-            _ => 1.0,
+            0 => 3.0,
+            1 => 3.0,
+            _ => 4.0,
         };
         let y0 = base.top() + (content_h - row_h * rows) * 0.5;
         let row = |k: f32| {
@@ -2588,242 +2710,139 @@ impl App {
             )
         };
         let mut act: Option<BarAct> = None;
+        // 选中态统一用蓝色描边：iReader 的色卡高亮就是蓝框，
+        // 面板强调色是暖橙，画在羊皮纸 / 护眼这类底色上会糊成一片。
+        let sel = c.sel;
         if page == 0 {
-            // 亮度行右侧挂一个「系统亮度」按钮：开着时跟随系统（屏幕）亮度，
-            // 亮度滑条的值只做记忆；关掉才用滑条。优先级是「按钮 > 滑条」。
+            // 第一行：最左侧一个模式按钮，在「系统亮度」与「滑条亮度」之间切。
+            // 系统模式跟随屏幕亮度，滑条只做记忆；一拖滑条就自动切回滑条模式
+            // （在 BarAct::Bright 里处理，否则按钮开着时滑条毫无反馈，像坏了）。
             let br_row = row(0.0);
-            let sys_w = 64.0;
-            let sys_r = Rect::from_min_size(
-                pos2(br_row.right() - sys_w, br_row.center().y - 13.0),
-                vec2(sys_w, 26.0),
+            let btn_w = 84.0;
+            let btn_r = Rect::from_min_size(
+                pos2(br_row.left(), br_row.center().y - 15.0),
+                vec2(btn_w, 30.0),
             );
-            let slider_row_rect =
-                Rect::from_min_max(br_row.min, pos2(sys_r.left() - 10.0, br_row.max.y));
+            let sys_on = self.settings.sys_bright;
+            let k = ui.ctx().animate_bool_with_time(
+                egui::Id::unique("panel_bright_mode"),
+                sys_on,
+                PANEL_SECS,
+            );
+            cp.rect_filled(btn_r, 6.0, mix(c.hover, sel.gamma_multiply(0.22), k));
+            cp.rect_stroke(
+                btn_r,
+                6.0,
+                egui::Stroke::new(1.0, mix(c.faint, sel, k)),
+                egui::StrokeKind::Inside,
+            );
+            // 系统模式画太阳（跟随屏幕），滑条模式画一根带滑块的短线。
+            let ic = pos2(btn_r.left() + 16.0, btn_r.center().y);
+            if k > 0.5 {
+                bar_icon(&cp, 5, ic, mix(c.dim, sel, k));
+            } else {
+                cp.line_segment(
+                    [pos2(ic.x - 8.0, ic.y), pos2(ic.x + 8.0, ic.y)],
+                    egui::Stroke::new(1.6, c.dim),
+                );
+                cp.circle_filled(pos2(ic.x + 2.0, ic.y), 3.4, c.dim);
+            }
+            cp.text(
+                pos2(btn_r.left() + 30.0, btn_r.center().y),
+                egui::Align2::LEFT_CENTER,
+                if sys_on { "系统" } else { "滑条" },
+                egui::FontId::proportional(13.5),
+                mix(c.fg, sel, k),
+            );
+            if live {
+                let resp = ui.interact(btn_r, ui.scope_id().with("p_sys_bright"), Sense::click());
+                if resp.clicked() {
+                    act = Some(BarAct::SysBright(!sys_on));
+                }
+            }
+            // 亮度滑条从按钮右侧铺到行尾；系统模式时滑条走灰（它只在做记忆）。
+            let slider_row = Rect::from_min_max(
+                pos2(btn_r.right() + 10.0, br_row.min.y),
+                br_row.max,
+            );
+            let sc = if sys_on {
+                BarCols {
+                    fg: c.dim,
+                    dim: c.dim,
+                    accent: fade(c.fg, 0.35),
+                    ..c
+                }
+            } else {
+                c
+            };
             if let Some(v) = bar_slider(
                 ui,
                 cp,
-                slider_row_rect,
-                "亮度",
+                slider_row,
+                "",
                 self.settings.bright,
                 0.25,
                 1.0,
                 &format!("{}%", (self.settings.bright * 100.0).round() as i32),
-                c,
+                sc,
                 ui.scope_id().with(("p_bright", page)),
                 live,
             ) {
                 act = Some(BarAct::Bright(v));
             }
-            let sys_on = self.settings.sys_bright;
-            let k = ui.ctx().animate_bool_with_time(
-                egui::Id::unique("panel_sys_bright_seg"),
-                sys_on,
-                PANEL_SECS,
+            // 第二行：主题色卡。最左边是日间 / 夜间切换，右边一排正方形色卡，
+            // 选中的那张用蓝框圈住（内外双描边，深底浅底都看得清）。
+            let tr = row(1.0);
+            let night = self.settings.night_mode;
+            let seg_w = 76.0;
+            let seg_r = Rect::from_min_size(
+                pos2(tr.left(), tr.center().y - 15.0),
+                vec2(seg_w, 30.0),
             );
-            cp.rect_filled(sys_r, 6.0, mix(c.hover, c.accent.gamma_multiply(0.22), k));
-            cp.rect_stroke(
-                sys_r,
-                6.0,
-                egui::Stroke::new(1.0, mix(c.faint, c.accent, k)),
-                egui::StrokeKind::Inside,
-            );
-            cp.text(
-                sys_r.center(),
-                egui::Align2::CENTER_CENTER,
-                "系统亮度",
-                egui::FontId::proportional(12.0),
-                mix(c.fg, c.accent, k),
-            );
-            if live {
-                let resp = ui.interact(sys_r, ui.scope_id().with("p_sys_bright"), Sense::click());
-                if resp.clicked() {
-                    act = Some(BarAct::SysBright(!sys_on));
-                }
-            }
-            // 字号与字体同一行：左侧字号滑条，右侧字体下拉框（不再单列「字体」标签）。
-            let sr = row(1.0);
-            let cy = sr.center().y;
-            cp.text(
-                pos2(sr.left(), cy),
-                egui::Align2::LEFT_CENTER,
-                "字号",
-                egui::FontId::proportional(12.5),
-                c.fg,
-            );
-            let combo_w = 104.0f32;
-            let track = Rect::from_min_max(
-                pos2(sr.left() + 44.0, cy - 1.5),
-                pos2(sr.right() - combo_w - 44.0, cy + 1.5),
-            );
-            let k = ((self.settings.size - FONT_SIZE_MIN) / (FONT_SIZE_MAX - FONT_SIZE_MIN))
-                .clamp(0.0, 1.0);
-            cp.rect_filled(track, 1.5, c.faint);
-            let hx = track.left() + track.width() * k;
-            cp.rect_filled(
-                Rect::from_min_max(track.min, pos2(hx, track.max.y)),
-                1.5,
-                c.accent,
-            );
-            cp.circle_filled(pos2(hx, cy), 5.5, c.fg);
-            cp.text(
-                pos2(track.right() + 22.0, cy),
-                egui::Align2::CENTER_CENTER,
-                &format!("{:.0}", self.settings.size),
-                egui::FontId::proportional(12.0),
-                c.dim,
-            );
-            let size_hit = Rect::from_min_max(
-                pos2(track.left() - 8.0, cy - 14.0),
-                pos2(track.right() + 8.0, cy + 14.0),
-            );
-            if live {
-                let size_resp = ui.interact(
-                    size_hit,
-                    ui.scope_id().with(("p_size", page)),
-                    Sense::click_and_drag(),
-                );
-                if size_resp.dragged() || size_resp.clicked() {
-                    if let Some(p) = size_resp.interact_pointer_pos() {
-                        let f = ((p.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
-                        act = Some(BarAct::Font(
-                            FONT_SIZE_MIN + (FONT_SIZE_MAX - FONT_SIZE_MIN) * f,
-                        ));
-                    }
-                }
-            }
-            // 字体：沿用原有的字体下拉框，靠在这同一行的右端。
-            let box_rect = Rect::from_min_max(
-                pos2(sr.right() - combo_w, cy - 13.0),
-                pos2(sr.right(), cy + 13.0),
-            );
-            let auto_on = self.settings.font.is_empty();
-            let cur = if auto_on {
-                "自动".to_string()
-            } else {
-                self.settings.font.clone()
-            };
-            let cur_font = self.settings.font.clone();
-            let list = self.fonts_list.clone();
-            let mut pick: Option<String> = None;
-            if live {
-                ui.scope_builder(
-                    egui::UiBuilder::new()
-                        .max_rect(box_rect)
-                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
-                    |ui| {
-                        egui::ComboBox::from_id_salt(("panel_font", page))
-                            .selected_text(egui::RichText::new(cur.clone()).size(12.5))
-                            .width((box_rect.width() - 6.0).max(60.0))
-                            .show_ui(ui, |ui| {
-                                ui.set_min_width(170.0);
-                                if ui.selectable_label(auto_on, "自动").clicked() {
-                                    pick = Some(String::new());
-                                }
-                                egui::ScrollArea::vertical()
-                                    .max_height(240.0)
-                                    .show(ui, |ui| {
-                                        for f in &list {
-                                            let on = cur_font == *f;
-                                            if ui.selectable_label(on, f).clicked() {
-                                                pick = Some(f.clone());
-                                            }
-                                        }
-                                    });
-                            });
-                    },
-                );
-            } else {
-                // 非活动页（拖动中露出的一页）只画静态外观，但版式与下拉框保持一致，
-                // 动画落地时不会突然变样。
-                cp.rect_filled(box_rect, 5.0, c.hover);
-                cp.text(
-                    pos2(box_rect.left() + 8.0, box_rect.center().y),
-                    egui::Align2::LEFT_CENTER,
-                    &cur,
-                    egui::FontId::proportional(12.5),
-                    c.dim,
-                );
-                let ax = box_rect.right() - 12.0;
-                let ay = box_rect.center().y;
-                cp.add(egui::Shape::convex_polygon(
-                    vec![
-                        pos2(ax - 4.0, ay - 2.0),
-                        pos2(ax + 4.0, ay - 2.0),
-                        pos2(ax, ay + 3.0),
-                    ],
-                    c.dim,
-                    egui::Stroke::NONE,
-                ));
-            }
-            if let Some(f) = pick {
-                act = Some(BarAct::FontPick(f));
-            }
-            // 翻页动画：滑动 / 仿真 / 无动作三种样式，标签在左、分段控件在右。
-            // 动画样式属于「怎么翻」，不是「怎么排」，放阅读设置页、不进排版页。
-            let r0 = row(2.0);
-            cp.text(
-                pos2(r0.left(), r0.center().y),
-                egui::Align2::LEFT_CENTER,
-                "翻页动画",
-                egui::FontId::proportional(12.5),
-                c.fg,
-            );
-            let gap = 6.0;
-            let pw = 48.0;
-            let x0 = r0.right() - pw * 3.0 - gap * 2.0;
-            for (i, name) in ["滑动", "仿真", "无动作"].iter().enumerate() {
+            for i in 0..2 {
+                let half = seg_r.width() * 0.5;
                 let r = Rect::from_min_size(
-                    pos2(x0 + (pw + gap) * i as f32, r0.center().y - 13.0),
-                    vec2(pw, 26.0),
+                    pos2(seg_r.left() + half * i as f32, seg_r.top()),
+                    vec2(half, seg_r.height()),
                 );
-                let on = self.settings.anim as usize == i;
-                // 选中态做过渡：在「滑动 / 仿真」之间点一下不会硬跳。
-                // 用固定 id（不跟页号绑定），切页后重新画这一页时动画不会从头重放。
+                let on = (i == 1) == night;
                 let k = ui.ctx().animate_bool_with_time(
-                    egui::Id::unique(("panel_anim_seg", i)),
+                    egui::Id::unique(("panel_daynight", i)),
                     on,
                     PANEL_SECS,
                 );
-                cp.rect_filled(r, 6.0, mix(c.hover, c.accent.gamma_multiply(0.22), k));
-                cp.rect_stroke(
-                    r,
-                    6.0,
-                    egui::Stroke::new(1.0, mix(c.faint, c.accent, k)),
-                    egui::StrokeKind::Inside,
-                );
+                cp.rect_filled(r, 5.0, mix(c.hover, sel.gamma_multiply(0.22), k));
                 cp.text(
                     r.center(),
                     egui::Align2::CENTER_CENTER,
-                    name,
-                    egui::FontId::proportional(12.5),
-                    mix(c.fg, c.accent, k),
+                    if i == 0 { "日间" } else { "夜间" },
+                    egui::FontId::proportional(13.0),
+                    mix(c.dim, sel, k),
                 );
                 if live {
-                    let resp = ui.interact(r, ui.scope_id().with(("p_anim", i)), Sense::click());
-                    if resp.clicked() {
-                        act = Some(BarAct::Anim(i as u8));
+                    let resp =
+                        ui.interact(r, ui.scope_id().with(("p_daynight", i)), Sense::click());
+                    if resp.clicked() && !on {
+                        act = Some(BarAct::Night(i == 1));
                     }
                 }
             }
-            // 主题：日间 / 夜间两套独立的色卡，一排缩略图（仿 iReader）。
-            // 有底图的主题直接显示底图，纯色主题显示底色，夜间模式只列夜间主题。
-            let tr = row(3.0);
-            let night = self.settings.night_mode;
+            // 色卡：日间主题多一张「自定义」卡，排在原版主题之后。
             let list: &'static [theme::Theme] = if night { &theme::NIGHT } else { &theme::DAY };
-            // 日间模式多一个「自定义」色卡，排在原版主题之后。
             let n = list.len() + if night { 0 } else { 1 };
             let cur = if night {
                 self.settings.night
             } else {
                 self.settings.theme
             } as usize;
+            let x_start = seg_r.right() + 10.0;
+            let avail = (tr.right() - x_start).max(1.0);
             let gap = 6.0f32;
-            // 色卡统一「正方形 + 圆角」：之前是竖长方形，一排看过去像书脊，很丑。
-            let side = (((tr.width() - gap * (n - 1) as f32) / n as f32).floor())
-                .clamp(12.0, 32.0)
+            let side = (((avail - gap * (n - 1) as f32) / n as f32).floor())
+                .clamp(12.0, 36.0)
                 .min(tr.height() - 8.0);
             let total = side * n as f32 + gap * (n - 1) as f32;
-            let x0 = tr.center().x - total * 0.5;
+            let x0 = x_start + ((avail - total) * 0.5).max(0.0);
             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
             for i in 0..n {
                 let r = Rect::from_min_size(
@@ -2849,7 +2868,10 @@ impl App {
                     for k in 0..3 {
                         let y = r.top() + side * 0.28 + lh * 2.0 * k as f32;
                         cp.line_segment(
-                            [pos2(r.left() + side * 0.22, y), pos2(r.right() - side * 0.22, y)],
+                            [
+                                pos2(r.left() + side * 0.22, y),
+                                pos2(r.right() - side * 0.22, y),
+                            ],
                             egui::Stroke::new(lh, Color32::from_rgb(f[0], f[1], f[2])),
                         );
                     }
@@ -2860,7 +2882,7 @@ impl App {
                     6.0,
                     egui::Stroke::new(
                         if on { 2.0 } else { 1.0 },
-                        if on { c.accent } else { c.faint },
+                        if on { sel } else { c.faint },
                     ),
                     egui::StrokeKind::Inside,
                 );
@@ -2868,7 +2890,7 @@ impl App {
                     cp.rect_stroke(
                         r.expand(2.0),
                         8.0,
-                        egui::Stroke::new(1.5, c.accent),
+                        egui::Stroke::new(1.5, sel),
                         egui::StrokeKind::Outside,
                     );
                 }
@@ -2887,21 +2909,155 @@ impl App {
                     }
                 }
             }
+            // 第三行：显示信息（预留位）。先占住这块 UI，
+            // 之后放阅读进度 / 剩余时间 / 字数之类，不影响现在的版式。
+            let ir = row(2.0);
+            cp.text(
+                pos2(ir.left(), ir.center().y),
+                egui::Align2::LEFT_CENTER,
+                "显示信息",
+                egui::FontId::proportional(14.0),
+                c.fg,
+            );
+            cp.text(
+                pos2(ir.right(), ir.center().y),
+                egui::Align2::RIGHT_CENTER,
+                "预留",
+                egui::FontId::proportional(13.0),
+                c.faint,
+            );
         } else if page == 1 {
-            // 排版页：预设（粗调）在最上，细项按「段落级 → 页边级」由内向外排 ——
-            // 行距、段距、首行缩进，再到上下、左右边距。和 iReader 6.8 的间距面板同序。
-            let pr = row(0.0);
+            // 字号与字体同一行：左侧字号滑条，右侧字体下拉框（不再单列「字体」标签）。
+            let sr = row(0.0);
+            let cy = sr.center().y;
+            cp.text(
+                pos2(sr.left(), cy),
+                egui::Align2::LEFT_CENTER,
+                "字号",
+                egui::FontId::proportional(14.0),
+                c.fg,
+            );
+            let combo_w = 112.0f32;
+            let track = Rect::from_min_max(
+                pos2(sr.left() + 46.0, cy - 2.0),
+                pos2(sr.right() - combo_w - 44.0, cy + 2.0),
+            );
+            let k = ((self.settings.size - FONT_SIZE_MIN) / (FONT_SIZE_MAX - FONT_SIZE_MIN))
+                .clamp(0.0, 1.0);
+            cp.rect_filled(track, 2.0, c.faint);
+            let hx = track.left() + track.width() * k;
+            cp.rect_filled(
+                Rect::from_min_max(track.min, pos2(hx, track.max.y)),
+                2.0,
+                c.accent,
+            );
+            cp.circle_filled(pos2(hx, cy), 6.5, c.fg);
+            cp.text(
+                pos2(track.right() + 25.0, cy),
+                egui::Align2::CENTER_CENTER,
+                &format!("{:.0}", self.settings.size),
+                egui::FontId::proportional(13.5),
+                c.dim,
+            );
+            let size_hit = Rect::from_min_max(
+                pos2(track.left() - 10.0, cy - 16.0),
+                pos2(track.right() + 10.0, cy + 16.0),
+            );
+            if live {
+                let size_resp = ui.interact(
+                    size_hit,
+                    ui.scope_id().with(("p_size", page)),
+                    Sense::click_and_drag(),
+                );
+                if size_resp.dragged() || size_resp.clicked() {
+                    if let Some(p) = size_resp.interact_pointer_pos() {
+                        let f = ((p.x - track.left()) / track.width().max(1.0)).clamp(0.0, 1.0);
+                        act = Some(BarAct::Font(
+                            FONT_SIZE_MIN + (FONT_SIZE_MAX - FONT_SIZE_MIN) * f,
+                        ));
+                    }
+                }
+            }
+            // 字体：沿用原有的字体下拉框，靠在这同一行的右端。
+            let box_rect = Rect::from_min_max(
+                pos2(sr.right() - combo_w, cy - 15.0),
+                pos2(sr.right(), cy + 15.0),
+            );
+            let auto_on = self.settings.font.is_empty();
+            let cur = if auto_on {
+                "自动".to_string()
+            } else {
+                self.settings.font.clone()
+            };
+            let cur_font = self.settings.font.clone();
+            let list = self.fonts_list.clone();
+            let mut pick: Option<String> = None;
+            if live {
+                ui.scope_builder(
+                    egui::UiBuilder::new()
+                        .max_rect(box_rect)
+                        .layout(egui::Layout::right_to_left(egui::Align::Center)),
+                    |ui| {
+                        egui::ComboBox::from_id_salt(("panel_font", page))
+                            .selected_text(egui::RichText::new(cur.clone()).size(13.5))
+                            .width((box_rect.width() - 6.0).max(60.0))
+                            .show_ui(ui, |ui| {
+                                ui.set_min_width(190.0);
+                                if ui.selectable_label(auto_on, "自动").clicked() {
+                                    pick = Some(String::new());
+                                }
+                                egui::ScrollArea::vertical()
+                                    .max_height(240.0)
+                                    .show(ui, |ui| {
+                                        for f in &list {
+                                            let on = cur_font == *f;
+                                            if ui.selectable_label(on, f).clicked() {
+                                                pick = Some(f.clone());
+                                            }
+                                        }
+                                    });
+                            });
+                    },
+                );
+            } else {
+                // 非活动页（拖动中露出的一页）只画静态外观，但版式与下拉框保持一致，
+                // 动画落地时不会突然变样。
+                cp.rect_filled(box_rect, 5.0, c.hover);
+                cp.text(
+                    pos2(box_rect.left() + 8.0, box_rect.center().y),
+                    egui::Align2::LEFT_CENTER,
+                    &cur,
+                    egui::FontId::proportional(13.5),
+                    c.dim,
+                );
+                let ax = box_rect.right() - 12.0;
+                let ay = box_rect.center().y;
+                cp.add(egui::Shape::convex_polygon(
+                    vec![
+                        pos2(ax - 4.0, ay - 2.0),
+                        pos2(ax + 4.0, ay - 2.0),
+                        pos2(ax, ay + 3.0),
+                    ],
+                    c.dim,
+                    egui::Stroke::NONE,
+                ));
+            }
+            if let Some(f) = pick {
+                act = Some(BarAct::FontPick(f));
+            }
+            // 第二行：三档预设 + 自定义入口。自定义只负责打开弹窗，
+            // 行距 / 段距 / 缩进 / 边距这些滑条全在弹窗里，面板上不再出现连续滑条，
+            // 翻页起手就不会蹭到滑条（原来第二页六行滑条挤在一起，就是误触的来源）。
+            let pr = row(1.0);
             let lab = cp.text(
                 pos2(pr.left(), pr.center().y),
                 egui::Align2::LEFT_CENTER,
                 "排版",
-                egui::FontId::proportional(12.5),
+                egui::FontId::proportional(14.0),
                 c.fg,
             );
-            let gap = 6.0;
-            // 三档预设 + 「自定义」四个分段：手动改过任一排版项后高亮自动落到自定义，
-            // 点自定义则恢复上次手动调好的那套值（面板里改、切页、重启都记得住）。
-            let pw = (((pr.right() - lab.right() - 12.0) - gap * 3.0) / 4.0).clamp(38.0, 58.0);
+            let gap = 8.0;
+            let pw = (((pr.right() - lab.right() - 12.0) - gap * 3.0) / 4.0).clamp(38.0, 64.0);
             let x0 = pr.right() - pw * 4.0 - gap * 3.0;
             let cur_preset = self.settings.preset_index();
             for i in 0..4 {
@@ -2911,8 +3067,8 @@ impl App {
                     "自定义"
                 };
                 let r = Rect::from_min_size(
-                    pos2(x0 + (pw + gap) * i as f32, pr.center().y - 13.0),
-                    vec2(pw, 26.0),
+                    pos2(x0 + (pw + gap) * i as f32, pr.center().y - 15.0),
+                    vec2(pw, 30.0),
                 );
                 let on = if i < 3 {
                     cur_preset == Some(i)
@@ -2925,19 +3081,19 @@ impl App {
                     on,
                     PANEL_SECS,
                 );
-                cp.rect_filled(r, 6.0, mix(c.hover, c.accent.gamma_multiply(0.22), k));
+                cp.rect_filled(r, 6.0, mix(c.hover, sel.gamma_multiply(0.22), k));
                 cp.rect_stroke(
                     r,
                     6.0,
-                    egui::Stroke::new(1.0, mix(c.faint, c.accent, k)),
+                    egui::Stroke::new(1.0, mix(c.faint, sel, k)),
                     egui::StrokeKind::Inside,
                 );
                 cp.text(
                     r.center(),
                     egui::Align2::CENTER_CENTER,
                     name,
-                    egui::FontId::proportional(12.5),
-                    mix(c.fg, c.accent, k),
+                    egui::FontId::proportional(13.0),
+                    mix(c.fg, sel, k),
                 );
                 if live {
                     let resp =
@@ -2946,95 +3102,146 @@ impl App {
                         act = Some(if i < 3 {
                             BarAct::Preset(i as u8)
                         } else {
-                            BarAct::PresetCustom
+                            BarAct::TypoCustomOpen
                         });
                     }
                 }
             }
+            // 第三行：已保存的自定义方案名，点哪个就套哪套；没有就提示去自定义里存。
+            let sr2 = row(2.0);
+            cp.text(
+                pos2(sr2.left(), sr2.center().y),
+                egui::Align2::LEFT_CENTER,
+                "方案",
+                egui::FontId::proportional(14.0),
+                c.fg,
+            );
+            let x_start = sr2.left() + 38.0;
+            let gap = 8.0f32;
+            let cw = (((sr2.right() - x_start) - gap * 2.0) / 3.0).clamp(44.0, 112.0);
+            let mut shown = 0usize;
+            for i in 0..TYPO_SLOTS {
+                let name = match self.settings.typo_slot_name(i) {
+                    Some(n) => n.to_string(),
+                    None => continue,
+                };
+                let r = Rect::from_min_size(
+                    pos2(x_start + (cw + gap) * shown as f32, sr2.center().y - 15.0),
+                    vec2(cw, 30.0),
+                );
+                let on = self.settings.matches_typo_slot(i);
+                let k = ui.ctx().animate_bool_with_time(
+                    egui::Id::unique(("panel_slot", i)),
+                    on,
+                    PANEL_SECS,
+                );
+                cp.rect_filled(r, 6.0, mix(c.hover, sel.gamma_multiply(0.22), k));
+                cp.rect_stroke(
+                    r,
+                    6.0,
+                    egui::Stroke::new(1.0, mix(c.faint, sel, k)),
+                    egui::StrokeKind::Inside,
+                );
+                cp.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    truncate_chars(&name, ((cw / 12.0) as usize).max(3)),
+                    egui::FontId::proportional(13.0),
+                    mix(c.dim, sel, k),
+                );
+                if live {
+                    let resp = ui.interact(
+                        r,
+                        ui.scope_id().with(("p_slot", i)),
+                        Sense::click(),
+                    );
+                    if resp.clicked() {
+                        act = Some(BarAct::TypoSlot(i as u8));
+                    }
+                }
+                shown += 1;
+            }
+            if shown == 0 {
+                cp.text(
+                    pos2(sr2.right(), sr2.center().y),
+                    egui::Align2::RIGHT_CENTER,
+                    "暂无方案（在自定义弹窗里保存）",
+                    egui::FontId::proportional(13.0),
+                    c.faint,
+                );
+            }
+        } else {
+            // 第三页：翻页动画 / 翻页热区 / 上滑返回 / 界面大小。
+            // 这些是「怎么翻、怎么点」的操作项，不沿用 7.4 的排版样式，按现在这套控件来。
+            let r0 = row(0.0);
+            cp.text(
+                pos2(r0.left(), r0.center().y),
+                egui::Align2::LEFT_CENTER,
+                "翻页动画",
+                egui::FontId::proportional(14.0),
+                c.fg,
+            );
+            let gap = 8.0;
+            let pw = 56.0;
+            let x0 = r0.right() - pw * 3.0 - gap * 2.0;
+            for (i, name) in ["滑动", "仿真", "无动作"].iter().enumerate() {
+                let r = Rect::from_min_size(
+                    pos2(x0 + (pw + gap) * i as f32, r0.center().y - 15.0),
+                    vec2(pw, 30.0),
+                );
+                let on = self.settings.anim as usize == i;
+                // 选中态做过渡：在「滑动 / 仿真」之间点一下不会硬跳。
+                // 用固定 id（不跟页号绑定），切页后重新画这一页时动画不会从头重放。
+                let k = ui.ctx().animate_bool_with_time(
+                    egui::Id::unique(("panel_anim_seg", i)),
+                    on,
+                    PANEL_SECS,
+                );
+                cp.rect_filled(r, 6.0, mix(c.hover, sel.gamma_multiply(0.22), k));
+                cp.rect_stroke(
+                    r,
+                    6.0,
+                    egui::Stroke::new(1.0, mix(c.faint, sel, k)),
+                    egui::StrokeKind::Inside,
+                );
+                cp.text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    name,
+                    egui::FontId::proportional(13.5),
+                    mix(c.fg, sel, k),
+                );
+                if live {
+                    let resp = ui.interact(r, ui.scope_id().with(("p_anim", i)), Sense::click());
+                    if resp.clicked() {
+                        act = Some(BarAct::Anim(i as u8));
+                    }
+                }
+            }
+            // 翻页热区：点屏幕左右多大一块算翻页。
             if let Some(v) = bar_slider(
                 ui,
                 cp,
                 row(1.0),
-                "行距",
-                self.settings.spacing,
-                SPACING_MIN,
-                SPACING_MAX,
-                &spacing_label(self.settings.spacing),
+                "翻页热区",
+                self.settings.zone,
+                ZONE_MIN,
+                ZONE_MAX,
+                &format!("{:.0}%", self.settings.zone * 100.0),
                 c,
-                ui.scope_id().with(("p_space", page)),
+                ui.scope_id().with(("p_zone", page)),
                 live,
             ) {
-                act = Some(BarAct::Spacing(v));
+                act = Some(BarAct::Zone(v));
             }
-            if let Some(v) = bar_slider(
-                ui,
-                cp,
-                row(2.0),
-                "段距",
-                self.settings.para_gap,
-                PARA_GAP_MIN,
-                PARA_GAP_MAX,
-                &format!("{:.1}", self.settings.para_gap),
-                c,
-                ui.scope_id().with(("p_paragap", page)),
-                live,
-            ) {
-                act = Some(BarAct::ParaGap(v));
-            }
-            if let Some(v) = bar_slider(
-                ui,
-                cp,
-                row(3.0),
-                "首行缩进",
-                self.settings.indent,
-                INDENT_MIN,
-                INDENT_MAX,
-                &format!("{} 字", self.settings.indent.round() as i32),
-                c,
-                ui.scope_id().with(("p_indent", page)),
-                live,
-            ) {
-                act = Some(BarAct::Indent(v));
-            }
-            if let Some(v) = bar_slider(
-                ui,
-                cp,
-                row(4.0),
-                "上下边距",
-                self.settings.pad_y,
-                PAD_Y_MIN,
-                PAD_Y_MAX,
-                &format!("{}", self.settings.pad_y.round() as i32),
-                c,
-                ui.scope_id().with(("p_pady", page)),
-                live,
-            ) {
-                act = Some(BarAct::PadY(v));
-            }
-            if let Some(v) = bar_slider(
-                ui,
-                cp,
-                row(5.0),
-                "左右边距",
-                self.settings.pad_x,
-                PAD_X_MIN,
-                PAD_X_MAX,
-                &format!("{}", self.settings.pad_x.round() as i32),
-                c,
-                ui.scope_id().with(("p_padx", page)),
-                live,
-            ) {
-                act = Some(BarAct::PadX(v));
-            }
-        } else {
-            // 手势页：上滑返回书架。开关配色不走主题强调色（橙色在深底上像块脏斑），
+            // 上滑返回书架。开关配色不走主题强调色（橙色在深底上像块脏斑），
             // 改成中性蓝：轨道是淡蓝底，滑块是白，开/关只靠底色深浅与滑块位置区分。
-            let sr = row(0.0);
+            let sr = row(2.0);
             cp.text(
                 pos2(sr.left(), sr.center().y),
                 egui::Align2::LEFT_CENTER,
                 "上滑返回书架",
-                egui::FontId::proportional(12.5),
+                egui::FontId::proportional(14.0),
                 c.fg,
             );
             let on_k = ui.ctx().animate_bool_with_time(
@@ -3043,18 +3250,82 @@ impl App {
                 PANEL_SECS,
             );
             let sw = Rect::from_center_size(
-                pos2(sr.right() - 22.0, sr.center().y),
-                vec2(44.0, 22.0),
+                pos2(sr.right() - 26.0, sr.center().y),
+                vec2(52.0, 26.0),
             );
             let track_off = mix(c.faint, Color32::WHITE, 0.35);
             let track_on = Color32::from_rgb(0x4C, 0x8D, 0xE8);
-            cp.rect_filled(sw, 11.0, mix(track_off, track_on, on_k));
-            let kx = sw.left() + 11.0 + (sw.width() - 22.0) * on_k;
-            cp.circle_filled(pos2(kx, sw.center().y), 9.0, Color32::WHITE);
+            cp.rect_filled(sw, 13.0, mix(track_off, track_on, on_k));
+            let kx = sw.left() + 13.0 + (sw.width() - 26.0) * on_k;
+            cp.circle_filled(pos2(kx, sw.center().y), 11.0, Color32::WHITE);
             if live {
                 let resp = ui.interact(sw, ui.scope_id().with("p_swipe"), Sense::click());
                 if resp.clicked() {
                     act = Some(BarAct::SwipeBack);
+                }
+            }
+            // 界面大小：步进按钮而不是滑条 —— 缩放会即时改变整个界面的布局，
+            // 用滑条拖的时候控件会跟着缩放跑，根本追不上；点按加一档反而稳。
+            let ur = row(3.0);
+            cp.text(
+                pos2(ur.left(), ur.center().y),
+                egui::Align2::LEFT_CENTER,
+                "界面大小",
+                egui::FontId::proportional(14.0),
+                c.fg,
+            );
+            let scale = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+            let val = cp.text(
+                pos2(ur.right(), ur.center().y),
+                egui::Align2::RIGHT_CENTER,
+                &format!("{}%", (scale * 100.0).round() as i32),
+                egui::FontId::proportional(13.5),
+                c.dim,
+            );
+            let bw = 30.0;
+            let plus = Rect::from_center_size(
+                pos2(val.left() - 24.0, ur.center().y),
+                vec2(bw, bw),
+            );
+            let minus = Rect::from_center_size(
+                pos2(plus.left() - 8.0 - bw * 0.5, ur.center().y),
+                vec2(bw, bw),
+            );
+            for (i, r) in [minus, plus].iter().enumerate() {
+                cp.rect_filled(*r, 5.0, c.hover);
+                cp.rect_stroke(
+                    *r,
+                    5.0,
+                    egui::Stroke::new(1.0, c.faint),
+                    egui::StrokeKind::Inside,
+                );
+                let m = 8.0;
+                cp.line_segment(
+                    [
+                        pos2(r.center().x - m, r.center().y),
+                        pos2(r.center().x + m, r.center().y),
+                    ],
+                    egui::Stroke::new(1.4, c.fg),
+                );
+                if i == 1 {
+                    cp.line_segment(
+                        [
+                        pos2(r.center().x, r.center().y - m),
+                        pos2(r.center().x, r.center().y + m),
+                        ],
+                        egui::Stroke::new(1.4, c.fg),
+                    );
+                }
+                if live {
+                    let resp = ui.interact(
+                        *r,
+                        ui.scope_id().with(("p_scale", i)),
+                        Sense::click(),
+                    );
+                    if resp.clicked() {
+                        let step = if i == 0 { -0.05 } else { 0.05 };
+                        act = Some(BarAct::UiScale(scale + step));
+                    }
                 }
             }
         }
@@ -3282,7 +3553,8 @@ impl App {
                                         let note = if h.note.is_empty() {
                                             "—".to_string()
                                         } else {
-                                            h.note.clone()
+                                            // 列表是一行摘要，笔记里的换行压成空格。
+                                            h.note.replace(['\n', '\r'], " ")
                                         };
                                         ui.horizontal(|ui| {
                                             ui.with_layout(
@@ -3857,7 +4129,7 @@ impl App {
         let th = self.th();
         // egui 的 zoom_factor 会把点坐标整体缩小；画布按「缩放后的点」×缩放
         // 还原排版宽度，并用真实像素比渲染，正文大小与页面宽度才不受 UI 缩放影响。
-        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let z = self.ui_zoom();
         let ppp = ui.ctx().pixels_per_point() / z;
 
         let t_block0 = std::time::Instant::now();
@@ -3865,9 +4137,17 @@ impl App {
             let ch = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
             let mut hl = self.notes.ranges(&self.cur_key, ch);
             // 笔记弹窗打开时把待保存的划线也画出来：调颜色/样式能即时看到效果。
+            // 选区压住已有划线时画的是**回退之后**的范围（与落盘口径一致），
+            // 但选区本身不收窄——用户看到的选区还是自己拉的那一段（选区还用来复制）。
             if let Some(n) = &self.note_edit {
-                hl.retain(|&(a, b, _, _, _)| !(a == n.a && b == n.b));
-                hl.push((n.a, n.b, n.color, n.style, !n.text.is_empty()));
+                // 点划线编辑时区间被拖到了别处：旧位置不再画出来，提交时它会被挪过去。
+                let seed = if n.carried { n.seed.as_ref() } else { None };
+                hl.retain(|&(a, b, _, _, _)| {
+                    !(a == n.a && b == n.b) && !seed.is_some_and(|s| s.0 == a && s.1 == b)
+                });
+                if let Some((pa, pb)) = self.preview_span(ch, n) {
+                    hl.push((pa, pb, n.color, n.style, !n.text.is_empty()));
+                }
             }
             let scale = ppp;
             // 先把视口与缓存键定下来，再放开 reader 的借用：下面的缓存命中要改
@@ -4111,19 +4391,12 @@ impl App {
             if let Some((dir, fx)) = flip_now {
                 self.paint_flip(ui, prect, dir, fx, uv, tint);
             } else {
-                // 上下过伸时露出的底衬用固定的 iReader 浅灰，不跟随主题纸色：
-                // 跟随纸色的话夜间是黑底黑字、日间是纸色叠纸色，过伸完全看不出来。
-                // 日间用比纸色明显低一档的中性灰（#D8D8D8），纸面挪开才看得出是「背景」；
-                // 夜间取菜单同款深灰，避免一拉就闪一片白。
+                // 上下过伸时露出的底衬：日间、夜间统一用同一个深灰，纸面挪开时
+                // 一眼看得出是「背景」；跟随纸色的话日间是纸色叠纸色，过伸看不出来。
                 if voff != 0.0 {
-                    let over_bg = if th.dark {
-                        Color32::from_rgb(0x2C, 0x2C, 0x2C)
-                    } else {
-                        Color32::from_rgb(0xD8, 0xD8, 0xD8)
-                    };
                     ui.painter()
                         .with_clip_rect(rect.intersect(ui.clip_rect()))
-                        .rect_filled(rect, 0.0, over_bg);
+                        .rect_filled(rect, 0.0, OVER_BG);
                 }
                 // 位移同样贴到物理像素网格：半像素的平移会让整页采样落在两个纹素中间。
                 ui.painter()
@@ -4188,12 +4461,7 @@ impl App {
             // 文字随位移淡入，让用户清楚当前在往上还是往下操作。
             if voff.abs() > 4.0 {
                 // 提示文字画在过伸底衬上，按底衬亮度取色，夜间才不会糊成一片。
-                let over_bg = if th.dark {
-                    Color32::from_rgb(0x2C, 0x2C, 0x2C)
-                } else {
-                    Color32::from_rgb(0xD8, 0xD8, 0xD8)
-                };
-                let fg = ink_on(over_bg, Color32::from_rgb(th.fg[0], th.fg[1], th.fg[2]));
+                let fg = ink_on(OVER_BG, Color32::from_rgb(th.fg[0], th.fg[1], th.fg[2]));
                 let k = ((voff.abs() - 6.0) / 50.0).clamp(0.0, 1.0);
                 let fg = fg.gamma_multiply(k);
                 let marked = self
@@ -4254,8 +4522,11 @@ impl App {
             }
         }
         if ok {
+            // 落位已经发生在翻页之后，这里不能再提交（会写到新章）；浮窗的写回
+            // 由 turn_page / jump_chapter 在翻页之前做掉。
             self.note_edit = None;
             self.note_pos = None;
+            self.note_peek = None;
             self.aside_pop = None;
             // 起手页纹理就是当前画布，存回缓存，回翻时直接复用。
             self.stash_canvas();
@@ -4291,8 +4562,11 @@ impl App {
             }
         }
         if ok {
+            // 落位已经发生在翻页之后，这里不能再提交（会写到新章）；浮窗的写回
+            // 由 turn_page / jump_chapter 在翻页之前做掉。
             self.note_edit = None;
             self.note_pos = None;
+            self.note_peek = None;
             self.aside_pop = None;
             // 落位前的这一页就是画布纹理，存回缓存，回翻直接复用。
             self.stash_canvas();
@@ -4354,7 +4628,7 @@ impl App {
             }
         }
         // 指针坐标（点）换算到排版坐标：排版宽度按 UI 缩放放大过，需同倍换算。
-        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let z = self.ui_zoom();
         // 选区手柄拖动优先于一切画布手势（触屏上靠手柄微调选区）。
         // 必须放在「刚关掉浮窗」那层判断之前：否则上一帧浮窗因为别处的一次按压
         // 关掉后，这一帧按在手柄上会被 note_closed 直接吞掉，手柄就拖不动了。
@@ -4554,6 +4828,23 @@ impl App {
             }
         }
 
+        // 长按笔记标识：标识本身很小，一两个字的极短划线又几乎整条被标识盖住，
+        // 轻点只够弹出只读浮窗、想改内容时经常点不进编辑浮窗，所以标识也认长按。
+        // 计时口径与 `tick_long_press` 完全一致，但命中范围是标识本身——标识挂在
+        // 行间空白里，不一定压着文字，`tick_long_press` 那套「必须落在实字上」的
+        // 判定在这里命中不到。
+        let badge = if down && self.zoom_press.is_none() {
+            self.reader.as_ref().and_then(|r| {
+                let p = r.press.as_ref().filter(|p| !p.long && !p.moved)?;
+                if t - p.t < reader::LONG_SECS {
+                    return None;
+                }
+                note_dots_at(self.notes.list(&self.cur_key), r, p.x, p.y).map(|(a, b)| (a, b, p.x, p.y))
+            })
+        } else {
+            None
+        };
+
         // 长按判定只看原始指针状态：按住不动时 egui 不产生输入事件，
         // 响应上的 pressed/dragged 标记也可能中途失效，不能作为依据。
         let reader = match &mut self.reader {
@@ -4561,7 +4852,48 @@ impl App {
             None => return,
         };
         if down && self.zoom_press.is_none() {
-            if let Some((x, y)) = reader.tick_long_press(t) {
+            if let Some((a, b, px, py)) = badge {
+                let pos = pos2(
+                    resp.rect.min.x + px / z,
+                    resp.rect.min.y + py / z,
+                );
+                // 记成「已进入长按」：松手那次点按不再翻页、也不再选字。
+                if let Some(p) = reader.press.as_mut() {
+                    p.long = true;
+                }
+                // 区间就是这条划线本身；继续拖动时从它的起点往两边微调。
+                reader.anchor = Some(a);
+                reader.sel = Some((a, b));
+                self.menu = None;
+                self.long_sel = true;
+                self.canvas_key = None;
+                // 进入选择模式后不再保留手势位移，避免画布停在偏移位置。
+                self.v_drag = None;
+                self.v_anim = None;
+                self.flip = None;
+                let ch = reader.chapter;
+                // 只读便签让位给编辑浮窗。
+                self.note_peek = None;
+                // 打开这条划线自己的笔记（原样带出，允许改空）。
+                let old = self
+                    .notes
+                    .list(&self.cur_key)
+                    .iter()
+                    .find(|h| h.chapter == ch && h.start == a && h.end == b)
+                    .map(|h| (h.note.clone(), h.color, h.style));
+                if let Some((note, color, style)) = old {
+                    self.note_edit = Some(NoteEdit {
+                        a,
+                        b,
+                        text: note,
+                        color,
+                        style,
+                        seed: Some((a, b)),
+                        carried: true,
+                    });
+                    self.note_pos = Some(pos);
+                }
+            } else if let Some((x, y)) = reader.tick_long_press(t) {
                 let pos = pos2(
                     resp.rect.min.x + x / z,
                     resp.rect.min.y + y / z,
@@ -4576,31 +4908,30 @@ impl App {
                 // 长按已自动选中整段：直接弹出划线笔记浮窗（可再拖手柄微调）。
                 if let Some((a, b)) = reader.sel {
                     let ch = reader.chapter;
-                    // 与已有划线有交集就沿用那一条（区间也换成它），避免同一段文字叠两条划线。
+                    // 长按是要新划一条线：自动选中的整段原样保留，附注从空白开始写。
+                    // 段里已有划线时只借它的颜色 / 样式（顺带记下区间，用于删除与重叠判断），
+                    // 绝不能把它的附注带进来——那是那一条划线的笔记，不属于这条新划线。
                     let old = self
                         .notes
                         .list(&self.cur_key)
                         .iter()
                         .find(|h| h.chapter == ch && h.start < b && a < h.end)
-                        .map(|h| (h.start, h.end, h.note.clone(), h.color, h.style));
-                    let (a, b, text, color, style) = match old {
-                        Some((sa, sb, note, c, s)) => (sa, sb, note, c, s),
-                        None => (
-                            a,
-                            b,
-                            String::new(),
-                            self.settings.hl_color,
-                            self.settings.hl_style,
-                        ),
+                        .map(|h| (h.start, h.end, h.color, h.style));
+                    let (seed, color, style) = match old {
+                        Some((sa, sb, c, s)) => (Some((sa, sb)), c, s),
+                        None => (None, self.settings.hl_color, self.settings.hl_style),
                     };
                     self.note_edit = Some(NoteEdit {
                         a,
                         b,
-                        text,
+                        text: String::new(),
                         color,
                         style,
+                        seed,
+                        carried: false,
                     });
                     self.note_pos = Some(pos);
+                    self.note_peek = None;
                 }
             }
         }
@@ -4609,11 +4940,8 @@ impl App {
             reader.drag_to(local.x, local.y);
             // 长按选中后继续拖动：同步更新笔记浮窗里待保存的划线区间。
             if reader.press.as_ref().map(|p| p.long).unwrap_or(false) {
-                if let (Some((a, b)), Some(n)) = (reader.sel, self.note_edit.as_mut()) {
-                    if (n.a, n.b) != (a, b) {
-                        n.a = a;
-                        n.b = b;
-                    }
+                if let Some((a, b)) = reader.sel {
+                    Self::sync_note_range(&mut self.note_edit, a, b);
                 }
             }
             self.drag_last = Some((local.x, local.y));
@@ -4789,6 +5117,26 @@ impl App {
                 self.canvas_key = None;
                 return;
             }
+            if self.note_peek.is_some() {
+                // 按在只读浮窗上（读内容）不算点空白处，别把浮窗关掉。
+                if self.note_rect.is_some_and(|r| r.contains(pos)) {
+                    reader.press = None;
+                    self.canvas_key = None;
+                    return;
+                }
+                // 只读笔记浮窗开着：点在同一条划线（线本身）上直接切到编辑浮窗，
+                // 点别处只把它收起来，这次点击不翻页、不选字。
+                reader.press = None;
+                reader.sel = None;
+                let hit =
+                    Self::hit_highlight(self.notes.list(&self.cur_key), reader, local.x, local.y);
+                self.note_peek = None;
+                self.canvas_key = None;
+                if let Some((a, b, note, false)) = hit {
+                    self.open_note(a, b, note, Some(pos));
+                }
+                return;
+            }
             if self.note_edit.is_some() {
                 // 浮窗还开着：这次点击只用来关浮窗（自动保存），不翻页、不选字。
                 reader.press = None;
@@ -4812,43 +5160,23 @@ impl App {
                 self.canvas_key = None;
                 return;
             }
-            // 点划线末尾的色块：直接打开对应笔记浮窗。
-            let dots = note_dots_at(self.notes.list(&self.cur_key), reader, local.x, local.y);
-            if let Some((a, b)) = dots {
-                let note = self
-                    .notes
-                    .list(&self.cur_key)
-                    .iter()
-                    .find(|h| h.chapter == reader.chapter && h.start == a && h.end == b)
-                    .map(|h| h.note.clone())
-                    .unwrap_or_default();
-                reader.press = None;
-                reader.sel = None;
-                self.open_note(a, b, note, Some(pos));
-                self.canvas_key = None;
-            } else {
+            match Self::hit_highlight(self.notes.list(&self.cur_key), reader, local.x, local.y) {
+                // 点划线尾端的胶囊标记：只弹只读浮窗，改笔记要点划线本身。
+                Some((a, b, note, true)) => {
+                    reader.press = None;
+                    reader.sel = None;
+                    self.note_peek = Some((a, b, note, pos));
+                    self.canvas_key = None;
+                }
                 // 点到划线本身（线上下 16px、左右 8px）：弹出笔记浮窗（查看 / 修改 / 删除），不翻页。
                 // 只认画出来的那条线，点正文其他位置不算，避免整段文字都能弹窗。
-                // 命中测试用的是排版坐标（文档纵坐标），点击坐标要补上当前滚动量。
-                let ch = reader.chapter;
-                let ly = local.y + reader.scroll;
-                let hit = self
-                    .notes
-                    .list(&self.cur_key)
-                    .iter()
-                    .find(|h| {
-                        h.chapter == ch
-                            && reader
-                                .layout
-                                .hit_underline(h.start, h.end, local.x, ly)
-                    })
-                    .map(|h| (h.start, h.end, h.note.clone()));
-                if let Some((a, b, note)) = hit {
+                Some((a, b, note, false)) => {
                     reader.press = None;
                     reader.sel = None;
                     self.open_note(a, b, note, Some(pos));
                     self.canvas_key = None;
-                } else {
+                }
+                None => {
                     self.note_pos = None;
                     let g = reader.end_gesture(t, local.x, local.y);
                     self.apply_gesture(g, t);
@@ -4857,10 +5185,33 @@ impl App {
         }
     }
 
+    /// 本次点击落在哪条划线上：(起点, 终点, 附注, 是否点在尾端胶囊上)。
+    /// 命中测试用排版坐标，点击坐标要先补上当前滚动量。
+    fn hit_highlight(
+        list: &[crate::settings::Highlight],
+        reader: &reader::Reader,
+        x: f32,
+        y: f32,
+    ) -> Option<(usize, usize, String, bool)> {
+        let ch = reader.chapter;
+        if let Some((a, b)) = note_dots_at(list, reader, x, y) {
+            let note = list
+                .iter()
+                .find(|h| h.chapter == ch && h.start == a && h.end == b)
+                .map(|h| h.note.clone())
+                .unwrap_or_default();
+            return Some((a, b, note, true));
+        }
+        let ly = y + reader.scroll;
+        list.iter()
+            .find(|h| h.chapter == ch && reader.layout.hit_underline(h.start, h.end, x, ly))
+            .map(|h| (h.start, h.end, h.note.clone(), false))
+    }
+
     /// 选区手柄的屏幕坐标（起点在首行左端、终点在末行右端）。
     fn sel_handle_positions(&self) -> Option<(egui::Pos2, egui::Pos2)> {
         let base = self.canvas_rect?;
-        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let z = self.ui_zoom();
         let r = self.reader.as_ref()?;
         let ((x0, y0), (x1, y1)) = r.handle_points()?;
         let conv = |x: f32, y: f32| pos2(base.left() + x / z, base.top() + (y - r.scroll) / z);
@@ -4870,7 +5221,7 @@ impl App {
     /// 选区整体的屏幕矩形（含跨行范围），浮窗靠它避让。
     fn sel_screen_rect(&self) -> Option<Rect> {
         let base = self.canvas_rect?;
-        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let z = self.ui_zoom();
         let r = self.reader.as_ref()?;
         let (x, y, w, h) = r.selection_rect()?;
         Some(Rect::from_min_size(
@@ -4931,14 +5282,8 @@ impl App {
                 r.drag_handle(fixed, local.x, local.y);
             }
             // 拖手柄微调选区时，笔记浮窗里待保存的区间跟着一起变。
-            if let (Some((a, b)), Some(n)) = (
-                self.reader.as_ref().and_then(|r| r.sel),
-                self.note_edit.as_mut(),
-            ) {
-                if (n.a, n.b) != (a, b) {
-                    n.a = a;
-                    n.b = b;
-                }
+            if let Some((a, b)) = self.reader.as_ref().and_then(|r| r.sel) {
+                Self::sync_note_range(&mut self.note_edit, a, b);
             }
             self.canvas_key = None;
         }
@@ -5007,8 +5352,8 @@ impl App {
         if !can {
             return;
         }
-        self.note_edit = None;
-        self.note_pos = None;
+        // 翻页即离开这一页：浮窗还开着就先把编辑写回（此时章 / 页还没变，写回位置是对的）。
+        self.commit_note();
         self.aside_pop = None;
         // 无动作样式直接落位：翻页即时完成，不播任何过渡。
         if self.settings.anim == 2 {
@@ -5077,14 +5422,14 @@ impl App {
         };
         self.nav_dir = if next { 1 } else { -1 };
         self.flush_flip();
+        // 换章即离开这一章：浮窗还开着就先把编辑写回（此时章还没变，写回位置是对的）。
+        self.commit_note();
+        self.aside_pop = None;
         // 目标章的预载版面不在手里：退回硬切，别为了动画现场解析排版。
         if !self.chapter_preloaded(next) {
             self.jump_chapter(next);
             return;
         }
-        self.note_edit = None;
-        self.note_pos = None;
-        self.aside_pop = None;
         if self.settings.anim == 2 {
             self.jump_chapter(next);
             return;
@@ -5146,6 +5491,8 @@ impl App {
             None => return,
         };
         if let (Some(t), Some(r)) = (target, self.reader.as_mut()) {
+            // 换章后旧章的划线区间全部失效，只读浮窗要先收掉。
+            self.note_peek = None;
             r.jump_to(t, 0);
             self.canvas_key = None;
         }
@@ -5157,7 +5504,7 @@ impl App {
             Some(r) => r,
             None => return,
         };
-        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let z = self.ui_zoom();
         let ppp = self.ctx.pixels_per_point() / z;
         let w_px = (rect.width() * z).round().max(1.0);
         let h_px = (rect.height() * z).round().max(1.0);
@@ -6108,7 +6455,7 @@ impl App {
             Some(r) => r,
             None => return,
         };
-        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let z = self.ui_zoom();
         let ppp = self.ctx.pixels_per_point() / z;
         let w_px = (rect.width() * z).round().max(1.0);
         let h_px = (rect.height() * z).round().max(1.0);
@@ -6576,6 +6923,7 @@ impl App {
         self.zoom = None;
         self.note_edit = None;
         self.note_pos = None;
+        self.note_peek = None;
         self.aside_pop = None;
         self.anim = None;
         self.show_panel = false;
@@ -6729,11 +7077,11 @@ impl App {
     fn ui_scale_row(&mut self, ui: &mut egui::Ui) -> bool {
         let mut changed = false;
         ui.horizontal(|ui| {
-            ui.label(RichText::new("界面大小").size(12.0));
+            ui.label(RichText::new("界面大小").size(13.5));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut v = self.settings.ui_scale;
                 let resp = ui.add_sized(
-                    [168.0, 18.0],
+                    [190.0, 22.0],
                     egui::Slider::new(&mut v, UI_SCALE_MIN..=UI_SCALE_MAX).step_by(0.05),
                 );
                 if resp.dragged() || resp.is_pointer_button_down_on() {
@@ -6770,13 +7118,13 @@ impl App {
             .collapsible(false)
             .resizable(false)
             .show(ctx, |ui| {
-                ui.set_min_width(330.0);
+                ui.set_min_width(380.0);
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("日间主题").size(12.0));
+                    ui.label(RichText::new("日间主题").size(13.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let mut night = cur_night_mode;
                         if ui
-                            .checkbox(&mut night, RichText::new("夜间模式").size(12.0))
+                            .checkbox(&mut night, RichText::new("夜间模式").size(13.5))
                             .changed()
                         {
                             night_mode_pick = Some(night);
@@ -6788,7 +7136,7 @@ impl App {
                         };
                         egui::ComboBox::from_id_salt("day_theme_pick")
                             .selected_text(day_name)
-                            .width(120.0)
+                            .width(140.0)
                             .show_ui(ui, |ui| {
                                 for (i, t) in theme::DAY.iter().enumerate() {
                                     let on = cur_theme as usize == i;
@@ -6805,11 +7153,11 @@ impl App {
                     });
                 });
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("夜间主题").size(12.0));
+                    ui.label(RichText::new("夜间主题").size(13.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("night_theme_pick")
                             .selected_text(theme::night(cur_night).name)
-                            .width(120.0)
+                            .width(140.0)
                             .show_ui(ui, |ui| {
                                 for (i, t) in theme::NIGHT.iter().enumerate() {
                                     let on = cur_night as usize == i;
@@ -6823,7 +7171,7 @@ impl App {
                 // 自定义配色只对日间主题生效（夜间主题不允许改颜色）。
                 if !cur_night_mode && cur_theme as usize >= theme::DAY.len() {
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("底色").size(12.0));
+                        ui.label(RichText::new("底色").size(13.5));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if color_swatch(ui, &mut self.settings.custom_bg, "custom_bg") {
                                 changed = true;
@@ -6831,7 +7179,7 @@ impl App {
                         });
                     });
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new("字色").size(12.0));
+                        ui.label(RichText::new("字色").size(13.5));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if color_swatch(ui, &mut self.settings.custom_fg, "custom_fg") {
                                 changed = true;
@@ -6841,7 +7189,7 @@ impl App {
                 }
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("字体").size(12.0));
+                    ui.label(RichText::new("字体").size(13.5));
                     let cur = if self.settings.font.is_empty() {
                         "自动".to_string()
                     } else {
@@ -6851,7 +7199,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("font_pick")
                             .selected_text(cur)
-                            .width(190.0)
+                            .width(200.0)
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(self.settings.font.is_empty(), "自动")
@@ -6887,14 +7235,14 @@ impl App {
                 // 排版组：预设（粗调）在前，四项细调在后，和阅读页底部面板的分组顺序一致。
                 ui.separator();
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("排版预设").size(12.0));
+                    ui.label(RichText::new("排版预设").size(13.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let cur = self.settings.preset_index();
                         // 右到左布局会把控件倒着排，反序迭代让按钮从左到右仍是紧凑/标准/宽松。
                         for (i, ps) in TYPO_PRESETS.iter().enumerate().rev() {
                             let on = cur == Some(i);
                             if ui
-                                .selectable_label(on, RichText::new(ps.name).size(12.0))
+                                .selectable_label(on, RichText::new(ps.name).size(13.0))
                                 .clicked()
                                 && !on
                             {
@@ -6904,41 +7252,52 @@ impl App {
                         }
                     });
                 });
-                changed |= slider_row(
+                let mut typo = false;
+                typo |= typo_slider_row(
                     ui,
                     "行距",
                     &mut self.settings.spacing,
                     SPACING_MIN..=SPACING_MAX,
                     0.05,
+                    spacing_label,
                 );
-                changed |= slider_row(
+                typo |= typo_slider_row(
                     ui,
                     "段距",
                     &mut self.settings.para_gap,
                     PARA_GAP_MIN..=PARA_GAP_MAX,
                     0.1,
+                    |v| format!("{v:.1}"),
                 );
-                changed |= slider_row(
+                typo |= typo_slider_row(
                     ui,
                     "首行缩进",
                     &mut self.settings.indent,
                     INDENT_MIN..=INDENT_MAX,
                     1.0,
+                    |v| format!("{} 字", v.round() as i32),
                 );
-                changed |= slider_row_px(
+                typo |= typo_slider_row(
                     ui,
                     "上下边距",
                     &mut self.settings.pad_y,
                     PAD_Y_MIN..=PAD_Y_MAX,
                     PAD_STEP as f64,
+                    |v| format!("{} px", v.round() as i32),
                 );
-                changed |= slider_row_px(
+                typo |= typo_slider_row(
                     ui,
                     "左右边距",
                     &mut self.settings.pad_x,
                     PAD_X_MIN..=PAD_X_MAX,
                     PAD_STEP as f64,
+                    |v| format!("{} px", v.round() as i32),
                 );
+                if typo {
+                    // 手动动过任一项就归入「自定义」，面板上的高亮才不会两头不亮。
+                    self.settings.mark_typo_custom();
+                    changed = true;
+                }
                 changed |= slider_row_pct(
                     ui,
                     "翻页热区",
@@ -6951,14 +7310,14 @@ impl App {
                 ui.separator();
                 let mut back = self.settings.swipe_back;
                 if ui
-                    .checkbox(&mut back, RichText::new("上滑手势返回书架").size(12.0))
+                    .checkbox(&mut back, RichText::new("上滑手势返回书架").size(13.5))
                     .changed()
                 {
                     self.settings.swipe_back = back;
                     changed = true;
                 }
                 ui.separator();
-                egui::CollapsingHeader::new(RichText::new("快捷键").size(12.0)).show(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new("快捷键").size(13.5)).show(ui, |ui| {
                     for (k, v) in [
                         ("← / →、PageUp / PageDown、↑ / ↓", "上一页 / 下一页"),
                         ("空格", "下一页（Shift 上一页）"),
@@ -6970,8 +7329,8 @@ impl App {
                         ("双击 / 三击", "选词 / 选段"),
                     ] {
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(k).size(11.0).strong());
-                            ui.label(RichText::new(v).size(11.0).weak());
+                            ui.label(RichText::new(k).size(12.5).strong());
+                            ui.label(RichText::new(v).size(12.5).weak());
                         });
                     }
                 });
@@ -7029,6 +7388,190 @@ impl App {
             self.settings.save();
             self.apply_read_style();
             self.canvas_key = None;
+        }
+    }
+
+    /// 「自定义排版」弹窗：行距 / 段距 / 缩进 / 边距这些细项全关在这里。
+    /// 面板第二页只留一个入口按钮，翻页起手不会再蹭到滑条；细项松手后
+    /// 才按 `TYPO_SETTLE` 统一生效（见 `mark_read_style`），拖动照样跟手。
+    fn typo_custom_popup(&mut self, ctx: &egui::Context) {
+        if !self.show_typo_custom {
+            return;
+        }
+        let mut open = true;
+        let mut done = false;
+        let mut changed = false;
+        let mut named = false;
+        let mut save: Option<usize> = None;
+        let mut apply: Option<usize> = None;
+        let mut clear: Option<usize> = None;
+        let mut reset = false;
+        egui::Window::new("自定义排版")
+            .order(egui::Order::Foreground)
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.set_min_width(380.0);
+                changed |= typo_slider_row(
+                    ui,
+                    "行距",
+                    &mut self.settings.spacing,
+                    SPACING_MIN..=SPACING_MAX,
+                    0.05,
+                    spacing_label,
+                );
+                changed |= typo_slider_row(
+                    ui,
+                    "段距",
+                    &mut self.settings.para_gap,
+                    PARA_GAP_MIN..=PARA_GAP_MAX,
+                    0.1,
+                    |v| format!("{v:.1}"),
+                );
+                changed |= typo_slider_row(
+                    ui,
+                    "首行缩进",
+                    &mut self.settings.indent,
+                    INDENT_MIN..=INDENT_MAX,
+                    1.0,
+                    |v| format!("{} 字", v.round() as i32),
+                );
+                changed |= typo_slider_row(
+                    ui,
+                    "上下边距",
+                    &mut self.settings.pad_y,
+                    PAD_Y_MIN..=PAD_Y_MAX,
+                    PAD_STEP as f64,
+                    |v| format!("{} px", v.round() as i32),
+                );
+                changed |= typo_slider_row(
+                    ui,
+                    "左右边距",
+                    &mut self.settings.pad_x,
+                    PAD_X_MIN..=PAD_X_MAX,
+                    PAD_STEP as f64,
+                    |v| format!("{} px", v.round() as i32),
+                );
+                ui.separator();
+                ui.label(
+                    RichText::new("保存方案（最多 3 套，保存后可在面板第二页底部直接套用）")
+                        .size(13.0)
+                        .weak(),
+                );
+                for i in 0..TYPO_SLOTS {
+                    let used = self
+                        .settings
+                        .typo_slots
+                        .get(i)
+                        .map(|s| s.used)
+                        .unwrap_or(false);
+                    let mut name = self
+                        .settings
+                        .typo_slots
+                        .get(i)
+                        .map(|s| s.name.clone())
+                        .unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_sized(
+                                [140.0, 30.0],
+                                egui::TextEdit::singleline(&mut name)
+                                    .hint_text(format!("方案{}", i + 1)),
+                            )
+                            .changed()
+                        {
+                            if let Some(s) = self.settings.typo_slots.get_mut(i) {
+                                s.name = name;
+                            }
+                            named = true;
+                        }
+                        if ui
+                            .add_sized(
+                                [78.0, 30.0],
+                                egui::Button::new(RichText::new("存为").size(13.5)),
+                            )
+                            .clicked()
+                        {
+                            save = Some(i);
+                        }
+                        if ui
+                            .add_enabled(
+                                used,
+                                egui::Button::new(RichText::new("套用").size(13.5))
+                                    .min_size(vec2(78.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            apply = Some(i);
+                        }
+                        if ui
+                            .add_enabled(
+                                used,
+                                egui::Button::new(RichText::new("删除").size(13.5))
+                                    .min_size(vec2(78.0, 30.0)),
+                            )
+                            .clicked()
+                        {
+                            clear = Some(i);
+                        }
+                    });
+                }
+                ui.separator();
+                ui.horizontal(|ui| {
+                    if ui
+                        .add_sized(
+                            [130.0, 30.0],
+                            egui::Button::new(RichText::new("恢复标准排版").size(13.5)),
+                        )
+                        .clicked()
+                    {
+                        reset = true;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add_sized(
+                                [80.0, 30.0],
+                                egui::Button::new(RichText::new("完成").size(13.5)),
+                            )
+                            .clicked()
+                        {
+                            done = true;
+                        }
+                    });
+                });
+            });
+        self.show_typo_custom = open && !done;
+        // 滑条改动才算「自定义」；存方案 / 删方案只是改槽位，不该把当前
+        // 排版从预设挪到自定义去，否则面板上的高亮会莫名其妙跳走。
+        let mut dirty = false;
+        if changed {
+            self.settings.mark_typo_custom();
+            dirty = true;
+        }
+        if let Some(i) = save {
+            if self.settings.save_typo_slot(i) {
+                dirty = true;
+            }
+        }
+        if let Some(i) = apply {
+            if self.settings.apply_typo_slot(i) {
+                dirty = true;
+            }
+        }
+        if let Some(i) = clear {
+            self.settings.clear_typo_slot(i);
+            dirty = true;
+        }
+        if reset {
+            self.settings.apply_preset(1);
+            dirty = true;
+        }
+        if dirty || named {
+            self.settings.save();
+        }
+        if dirty {
+            self.apply_read_style();
         }
     }
 
@@ -7143,21 +7686,125 @@ impl App {
     /// 打开划线笔记浮窗：已有划线沿用其颜色/样式，新划线用上次选过的默认值。
     fn open_note(&mut self, a: usize, b: usize, text: String, pos: Option<egui::Pos2>) {
         let ch = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
-        let (color, style) = self
+        let old = self
             .notes
             .list(&self.cur_key)
             .iter()
             .find(|h| h.chapter == ch && h.start == a && h.end == b)
-            .map(|h| (h.color, h.style))
-            .unwrap_or((self.settings.hl_color, self.settings.hl_style));
+            .map(|h| (h.color, h.style));
+        let (color, style) = old.unwrap_or((self.settings.hl_color, self.settings.hl_style));
+        // 点中已有划线时记下它的区间：微调区间时这条划线跟着走（附注也一起走），
+        // 新划线（没点中任何划线）则留空。
+        let seed = old.map(|_| (a, b));
         self.note_edit = Some(NoteEdit {
             a,
             b,
             text,
             color,
             style,
+            seed,
+            carried: old.is_some(),
         });
         self.note_pos = pos;
+        self.note_peek = None;
+    }
+
+    /// 划线笔记的只读浮窗：点划线尾端标记时弹出，只显示笔记内容，不提供编辑。
+    /// 想看 / 改笔记要点划线本身（那时才弹编辑浮窗）。
+    ///
+    /// 样式做成一张便签：暖黄底 + 深橄榄字，一眼就和正文区分开。
+    fn note_peek_popup(&mut self, ctx: &egui::Context) {
+        let (a, b, note, at) = match &self.note_peek {
+            Some(v) => (v.0, v.1, v.2.clone(), v.3),
+            None => return,
+        };
+        const FONT: f32 = 14.0;
+        // 便签配色：#FFF7C2 底 + #6B6444 字。用户给的 #8F8B6D 在这个底上
+        // 对比度只有 3.2:1，14px 的小字读起来发虚；压深一档到 #6B6444 约 5.5:1，
+        // 还是同一套橄榄棕，看着仍是浅色便签，读起来不费眼。
+        const BG: Color32 = Color32::from_rgb(0xFF, 0xF7, 0xC2);
+        const INK: Color32 = Color32::from_rgb(0x6B, 0x64, 0x44);
+        const EDGE: Color32 = Color32::from_rgb(0xE8, 0xDC, 0x93);
+        let pad_x = self
+            .reader
+            .as_ref()
+            .map(|r| r.pad_x_px())
+            .unwrap_or(reader::PAD_X);
+        // 便签只装笔记正文；笔记是空白时退回显示划线原文，免得弹出个空框。
+        let body = if note.trim().is_empty() {
+            let quote = match &self.reader {
+                Some(r) => crate::reader::selection::selection_text(&r.view, (a, b)),
+                None => String::new(),
+            };
+            quote.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            note.trim().to_string()
+        };
+        // 估算单行内容宽度（CJK 按全角，西文按半角），只用来定浮层宽度。
+        let ink: f32 = body
+            .lines()
+            .map(|l| {
+                l.chars()
+                    .map(|c| if crate::text::is_wide(c) { FONT } else { FONT * 0.55 })
+                    .sum::<f32>()
+            })
+            .fold(0.0_f32, f32::max);
+        let max_w = self
+            .canvas_rect
+            .map(|r| (r.width() - 2.0 * pad_x).clamp(160.0, 420.0))
+            .unwrap_or(320.0);
+        // 左右内边距各 10，再留一点余量给换行处的半个字宽。
+        let want = (ink + 26.0).clamp(96.0, max_w);
+        let inner_w = (want - 20.0).max(40.0);
+        // 高度按内容估：换行后的行数 × 行高 + 内边距。用固定高度去夹页底的话，
+        // 短笔记会被顶到「页底往上老远」，同一段里连点两枚标记就像浮窗没挪窝。
+        let rows: f32 = body
+            .lines()
+            .map(|l| {
+                let w: f32 = l
+                    .chars()
+                    .map(|c| if crate::text::is_wide(c) { FONT } else { FONT * 0.55 })
+                    .sum();
+                (w / inner_w).ceil().max(1.0)
+            })
+            .sum::<f32>()
+            .max(1.0);
+        let est_h = rows * FONT * 1.45 + 18.0;
+        let mut pos = at;
+        if let Some(base) = self.canvas_rect {
+            pos.x = pos
+                .x
+                .clamp(base.left() + 8.0, (base.right() - want - 12.0).max(base.left() + 8.0));
+            pos.y = (pos.y + 18.0).clamp(
+                base.top() + 8.0,
+                (base.bottom() - est_h - 8.0).max(base.top() + 8.0),
+            );
+        }
+        let resp = egui::Area::new(egui::Id::unique("note_peek"))
+            .order(egui::Order::Tooltip)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(BG)
+                    .corner_radius(6)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
+                    .stroke(egui::Stroke::new(1.0, EDGE))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 3],
+                        blur: 8,
+                        spread: 0,
+                        color: Color32::from_black_alpha(40),
+                    })
+                    .show(ui, |ui| {
+                        // 内容宽 = 浮层宽减左右内边距（各 10），`want` 与实际尺寸才对得上。
+                        ui.set_max_width((want - 20.0).max(40.0));
+                        ui.add(
+                            egui::Label::new(RichText::new(body).size(FONT).color(INK)).wrap(),
+                        );
+                    });
+            });
+        // 记下浮窗矩形：按在浮窗上不该被当成「点空白处关浮窗」，也不该抓手柄。
+        self.note_rect = Some(resp.response.rect);
     }
 
     /// 弹注浮窗：显示 aside 注释正文，点「×」或点正文任意处关闭。
@@ -7223,13 +7870,13 @@ impl App {
         if self.sel_handle.is_some() {
             return;
         }
-        let (a, b, mut text, mut color, mut style) = match &self.note_edit {
-            Some(n) => (n.a, n.b, n.text.clone(), n.color, n.style),
+        let (a, b, mut text, mut color, mut style, seed, carried) = match &self.note_edit {
+            Some(n) => (n.a, n.b, n.text.clone(), n.color, n.style, n.seed, n.carried),
             None => return,
         };
         let ch = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
         let th = self.th();
-        // 与已有划线有交集就算「已存在」，这样合并过的划线也能删除。
+        // 与已有划线有交集就算「已存在」：浮窗里才显示「删除划线」。
         let exists = self
             .notes
             .list(&self.cur_key)
@@ -7238,6 +7885,7 @@ impl App {
         let mut del = false;
         let mut close = false;
         let mut copy = false;
+        let mut clear = false;
         let mut pos = self.note_pos.unwrap_or_else(|| {
             self.canvas_rect
                 .map(|r| r.center())
@@ -7296,6 +7944,8 @@ impl App {
                             text: text.clone(),
                             color,
                             style,
+                            seed,
+                            carried,
                         });
                     }
                     ui.horizontal(|ui| {
@@ -7350,6 +8000,11 @@ impl App {
                         if exists && ui.button("删除划线").clicked() {
                             del = true;
                         }
+                        // 清空笔记：把输入框内容抹掉，收起浮窗时按空串写回，
+                        // 这条划线就不再挂笔记（标识随之消失，划线本身保留）。
+                        if !text.trim().is_empty() && ui.button("清空笔记").clicked() {
+                            clear = true;
+                        }
                     });
                 });
             });
@@ -7357,6 +8012,12 @@ impl App {
         // 记下浮窗实际占的矩形：手柄命中范围是 26 点，会和浮窗边缘重叠，
         // 按在浮窗上时不能再当成「抓手柄」。
         self.note_rect = Some(resp.response.rect);
+        if clear {
+            // 直接清掉本帧的编辑文本：输入框每帧都从 `text` 重建，
+            // 末尾把 `text` 写回 `note_edit`，下一帧就是空的；
+            // 提交时按空串落盘（见 `Highlights::insert`），这条划线就不再挂笔记。
+            text.clear();
+        }
         if copy {
             if let Some(r) = &self.reader {
                 let txt = crate::reader::selection::selection_text(&r.view, (a, b));
@@ -7375,17 +8036,28 @@ impl App {
             self.toast = Some(("已复制".to_string(), t));
             return;
         }
-        if del || (close && text.trim().is_empty()) {
-            // 删除时按「与当前区间相交」的那一条来删（合并过的划线区间可能更大）。
-            // 叉号关闭且没有任何笔记内容时同样走这里：直接取消划线，不留下空笔记。
-            let hit = self
+        if del {
+            // 删除划线：选区覆盖到的整段一起删（一段里可能挂着好几条），
+            // 只删一条会留下「回退成一个」的残条。选区没压住任何划线时
+            // 退回浮窗开出来时那条（手柄拖走了区间也认它）。
+            let hits: Vec<(usize, usize)> = self
                 .notes
                 .list(&key)
                 .iter()
-                .find(|h| h.chapter == ch && h.start < b && a < h.end)
-                .map(|h| (h.start, h.end));
-            if let Some((sa, sb)) = hit {
-                self.notes.remove(&key, ch, sa, sb);
+                .filter(|h| h.chapter == ch && h.start < b && a < h.end)
+                .map(|h| (h.start, h.end))
+                .collect();
+            match hits.first() {
+                Some(_) => {
+                    for (sa, sb) in hits {
+                        self.notes.remove(&key, ch, sa, sb);
+                    }
+                }
+                None => {
+                    if let Some((sa, sb)) = seed {
+                        self.notes.remove(&key, ch, sa, sb);
+                    }
+                }
             }
             self.note_edit = None;
             self.note_pos = None;
@@ -7397,27 +8069,40 @@ impl App {
             }
             return;
         }
-        if close
-            || (ctx.input(|i| i.pointer.any_pressed())
-                && !resp.response.contains_pointer()
-                // 按在选区手柄 / 选中的文字上是为了微调区间，不该顺手关掉浮窗。
-                && !self.press_on_handle(ctx)
-                && !self.press_on_selection(ctx)
-                && !egui::Popup::is_any_open(ctx))
+        if close {
+            // 点 × 是「取消」：不写任何东西，回到浮窗打开时的状态。
+            // 已有划线（含无笔记的）原样留着——想删它得点「删除划线」；
+            // 长按新划的线本来就没落盘，取消即作废。
+            self.note_edit = None;
+            self.note_pos = None;
+            self.canvas_key = None;
+            if let Some(r) = &mut self.reader {
+                r.sel = None;
+                r.anchor = None;
+                r.press = None;
+            }
+            return;
+        }
+        if ctx.input(|i| i.pointer.any_pressed())
+            && !resp.response.contains_pointer()
+            // 按在选区手柄 / 选中的文字上是为了微调区间，不该顺手关掉浮窗。
+            && !self.press_on_handle(ctx)
+            && !self.press_on_selection(ctx)
+            && !egui::Popup::is_any_open(ctx)
         {
-            // 浮窗消失即自动保存（没有「保存」按钮）：先把本帧的编辑内容写回，再提交。
+            // 点浮窗以外的地方即自动保存（没有「保存」按钮）：先把本帧的编辑内容写回，再提交。
             self.note_edit = Some(NoteEdit {
                 a,
                 b,
                 text,
                 color,
                 style,
+                seed,
+                carried,
             });
             self.commit_note();
-            if !close {
-                // 这一下按压只是用来关浮窗：本帧的点击 / 拖动一律吞掉，不翻页。
-                self.note_closed = true;
-            }
+            // 这一下按压只是用来关浮窗：本帧的点击 / 拖动一律吞掉，不翻页。
+            self.note_closed = true;
             return;
         }
         self.note_edit = Some(NoteEdit {
@@ -7426,6 +8111,8 @@ impl App {
             text,
             color,
             style,
+            seed,
+            carried,
         });
     }
 
@@ -7443,17 +8130,67 @@ impl App {
         };
         if n.b > n.a {
             let key = self.cur_key.clone();
-            self.notes.add(&key, ch, n.a, n.b, n.text.clone(), n.color, n.style);
-            // 记住本次选的颜色 / 样式，下次新建划线时默认沿用。
-            self.settings.hl_color = n.color;
-            self.settings.hl_style = n.style;
-            self.settings.save();
+            // 点划线开出来的编辑：区间被微调过仍算同一条划线，附注跟着一起挪。
+            // 长按开出来的新划线不算——那只是借用它当前的颜色/样式，旧区间原样留着。
+            if n.carried {
+                if let Some((sa, sb)) = n.seed {
+                    if (sa, sb) != (n.a, n.b) {
+                        // 区间变了就是把这条划线挪到新位置：旧区间撤掉再按新区间写回，
+                        // 否则新旧两段并存会变成两条一样的划线。
+                        self.notes.remove(&key, ch, sa, sb);
+                    }
+                }
+            }
+            // 选区可以压住已有划线（选区还用来复制），落盘前退到没被占的部分：
+            // 与预览同一套几何（`preview_span`），用户看到的回退范围就是最终存下的范围。
+            if let Some((a, b)) = self.preview_span(ch, &n) {
+                if self.notes.add(&key, ch, a, b, n.text.clone(), n.color, n.style) {
+                    // 记住本次选的颜色 / 样式，下次新建划线时默认沿用。
+                    self.settings.hl_color = n.color;
+                    self.settings.hl_style = n.style;
+                    self.settings.save();
+                }
+            }
         }
         if let Some(r) = &mut self.reader {
             r.sel = None;
             r.anchor = None;
             r.press = None;
         }
+    }
+
+    /// 这条待保存划线最终会落在哪一段：从选区里挖掉已有划线占的段，取剩下最长的
+    /// 一段（并列取靠前的）。划线之间不允许重叠（重叠后删一条会连带删掉另一条），
+    /// 但选区本身可以重叠（选区还用来复制），所以在这里把压住的部分退掉，
+    /// 行首、行尾各留一截碎片的情况不会出现（只留最长的一段）。
+    /// 整段都被已有划线占满时返回 None——没有可退的位置，这条划线不落盘。
+    ///
+    /// 点已有划线编辑（`carried`）时，它自己那条不算「被占」：区间没变就是同一条，
+    /// 区间变了则是这条划线要挪过去，提交时旧区间会先撤掉。
+    fn preview_span(&self, ch: usize, n: &NoteEdit) -> Option<(usize, usize)> {
+        let taken: Vec<(usize, usize)> = self
+            .notes
+            .list(&self.cur_key)
+            .iter()
+            .filter(|h| h.chapter == ch)
+            .filter(|h| !(n.carried && n.seed == Some((h.start, h.end))))
+            .map(|h| (h.start, h.end))
+            .collect();
+        longest_free_span(&taken, n.a, n.b)
+    }
+
+    /// 拖选区时同步浮窗里待保存的区间（提交时按这里的区间写回）。
+    /// 浮窗里的附注始终是用户自己写的，不随区间变化清空：长按新划线从空白开始，
+    /// 点已有划线编辑时附注本来就属于那条线、跟着一起挪。
+    fn sync_note_range(edit: &mut Option<NoteEdit>, a: usize, b: usize) {
+        let Some(n) = edit.as_mut() else {
+            return;
+        };
+        if (n.a, n.b) == (a, b) {
+            return;
+        }
+        n.a = a;
+        n.b = b;
     }
 
     /// 本次按下是否落在选区手柄的命中范围内（用于区分「微调选区」与「点空白处」）。
@@ -7480,7 +8217,7 @@ impl App {
         let Some((a, b)) = r.sel else {
             return false;
         };
-        let z = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let z = self.ui_zoom();
         let x = (p.x - base.left()) / z;
         let y = (p.y - base.top()) / z + r.scroll;
         r.layout
@@ -7658,12 +8395,15 @@ struct BarCols {
     faint: Color32,
     hover: Color32,
     accent: Color32,
+    /// 选中态用的蓝色：主题色卡、分页标签高亮统一走这一色，
+    /// 不跟面板的暖橙强调色混用（橙框画在羊皮纸 / 护眼底色上分不清）。
+    sel: Color32,
 }
 
 /// 正方圆角的取色块。egui 自带的取色按钮是 40×18 的长方块，塞在设置行里很难看，
-/// 这里自己画一个 26×26 的圆角色块，点开还是原来的取色面板。
+/// 这里自己画一个 30×30 的圆角色块，点开还是原来的取色面板。
 fn color_swatch(ui: &mut egui::Ui, rgb: &mut [u8; 3], salt: &str) -> bool {
-    let side = 26.0f32;
+    let side = 30.0f32;
     let (rect, resp) = ui.allocate_exact_size(vec2(side, side), Sense::click());
     let popup_id = ui.make_persistent_id(salt);
     let open = egui::Popup::is_id_open(ui.ctx(), popup_id);
@@ -7713,6 +8453,84 @@ fn spacing_label(v: f32) -> String {
     }
 }
 
+/// 「自定义排版」弹窗里的一行滑条：左侧标签、右侧实时数值，拖完松手才生效。
+fn typo_slider_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    value: &mut f32,
+    range: std::ops::RangeInclusive<f32>,
+    step: f64,
+    fmt: fn(f32) -> String,
+) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(label).size(14.0));
+        let mut changed = false;
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            // 数值槽宽度固定：数字位数变化（1.4 → 1.45、96 px → 8 px）时滑条
+            // 不会跟着左右跳。原生 Slider 自带的数值框关掉，只留这一处读数——
+            // 两处数字挨在一起、拖动时还各刷各的，看起来就是重影糊成一片。
+            let shown = fmt(*value);
+            ui.allocate_ui_with_layout(
+                vec2(64.0, 22.0),
+                Layout::right_to_left(Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(RichText::new(shown).size(13.0).weak())
+                            .wrap_mode(egui::TextWrapMode::Extend),
+                    );
+                },
+            );
+            changed = ui
+                .add_sized(
+                    [200.0, 22.0],
+                    egui::Slider::new(value, range)
+                        .step_by(step)
+                        .show_value(false),
+                )
+                .changed();
+        });
+        changed
+    })
+    .inner
+}
+
+/// 底部分页标签的小图标：手画矢量，和顶栏返回箭头同一套画法。
+/// 0 亮度=太阳；1 排版=字母 A；2 翻页=左右两个箭头。
+fn panel_tab_icon(p: &egui::Painter, i: usize, c: egui::Pos2, col: Color32) {
+    let st = egui::Stroke::new(1.7, col);
+    match i {
+        0 => {
+            p.circle_stroke(c, 5.0, st);
+            for k in 0..8 {
+                let a = std::f32::consts::FRAC_PI_4 * k as f32;
+                let (s, co) = a.sin_cos();
+                p.line_segment(
+                    [
+                        pos2(c.x + co * 7.4, c.y + s * 7.4),
+                        pos2(c.x + co * 9.6, c.y + s * 9.6),
+                    ],
+                    st,
+                );
+            }
+        }
+        1 => {
+            // 大写 A：两条斜线加一条中横，和正文字体无关，字库换了也不会变样。
+            p.line_segment([pos2(c.x - 5.6, c.y + 6.8), pos2(c.x, c.y - 7.2)], st);
+            p.line_segment([pos2(c.x, c.y - 7.2), pos2(c.x + 5.6, c.y + 6.8)], st);
+            p.line_segment([pos2(c.x - 2.9, c.y + 1.6), pos2(c.x + 2.9, c.y + 1.6)], st);
+        }
+        _ => {
+            // 左右箭头：一页翻过去。
+            p.line_segment([pos2(c.x - 8.0, c.y), pos2(c.x - 1.2, c.y)], st);
+            p.line_segment([pos2(c.x - 1.2, c.y), pos2(c.x - 4.4, c.y - 3.8)], st);
+            p.line_segment([pos2(c.x - 1.2, c.y), pos2(c.x - 4.4, c.y + 3.8)], st);
+            p.line_segment([pos2(c.x + 1.2, c.y), pos2(c.x + 8.0, c.y)], st);
+            p.line_segment([pos2(c.x + 8.0, c.y), pos2(c.x + 4.4, c.y - 3.8)], st);
+            p.line_segment([pos2(c.x + 8.0, c.y), pos2(c.x + 4.4, c.y + 3.8)], st);
+        }
+    }
+}
+
 /// 设置面板里的一行「标签 + 滑条 + 数值」，拖动/点击返回新值。
 fn bar_slider(
     ui: &mut egui::Ui,
@@ -7732,30 +8550,30 @@ fn bar_slider(
         pos2(row.left(), ly),
         egui::Align2::LEFT_CENTER,
         label,
-        egui::FontId::proportional(12.5),
+        egui::FontId::proportional(14.0),
         c.fg,
     );
     let value_rect = p.text(
         pos2(row.right(), ly),
         egui::Align2::RIGHT_CENTER,
         text,
-        egui::FontId::proportional(11.5),
+        egui::FontId::proportional(13.0),
         c.dim,
     );
     // 轨道两端按标签 / 数值的实际宽度让位：「首行缩进」「上下边距」这类四个字
     // 比固定 46px 的偏移更宽，写死偏移会让轨道和滑块压到字上。
     let track = Rect::from_min_max(
-        pos2((label_rect.right() + 12.0).min(row.right()), ly - 1.5),
-        pos2((value_rect.left() - 12.0).max(row.left()), ly + 1.5),
+        pos2((label_rect.right() + 12.0).min(row.right()), ly - 2.0),
+        pos2((value_rect.left() - 12.0).max(row.left()), ly + 2.0),
     );
     let k = ((value - min) / (max - min)).clamp(0.0, 1.0);
-    p.rect_filled(track, 1.5, c.faint);
+    p.rect_filled(track, 2.0, c.faint);
     let hx = track.left() + track.width() * k;
-    p.rect_filled(Rect::from_min_max(track.min, pos2(hx, track.max.y)), 1.5, c.accent);
-    p.circle_filled(pos2(hx, ly), 5.0, c.fg);
+    p.rect_filled(Rect::from_min_max(track.min, pos2(hx, track.max.y)), 2.0, c.accent);
+    p.circle_filled(pos2(hx, ly), 6.0, c.fg);
     let hit = Rect::from_min_max(
-        pos2(track.left() - 10.0, ly - 14.0),
-        pos2(track.right() + 10.0, ly + 14.0),
+        pos2(track.left() - 10.0, ly - 16.0),
+        pos2(track.right() + 10.0, ly + 16.0),
     );
     if !live {
         return None;
@@ -7784,7 +8602,7 @@ fn mix(a: Color32, b: Color32, k: f32) -> Color32 {
 }
 
 fn bar_icon(p: &egui::Painter, kind: usize, c: Pos2, color: Color32) {
-    let st = egui::Stroke::new(1.5, color);
+    let st = egui::Stroke::new(1.7, color);
     match kind {
         0 => {
             for i in 0..3 {
@@ -8012,5 +8830,38 @@ mod tests {
         assert!(!over(pages, bytes), "页数与字节都没超");
         assert!(over(pages + 1, 0), "超页数必淘汰");
         assert!(over(2, bytes + 1), "超字节且不止一页要淘汰");
+    }
+
+    /// 选区压住已有划线时，提交前把多出来的部分退掉：只留最长的一段空闲区间，
+    /// 不能拆成行首、行尾各一截碎片；全被占满时没有可退的位置。
+    #[test]
+    fn free_span_retreats_to_longest_gap() {
+        // 没压住任何划线：原样返回。
+        assert_eq!(longest_free_span(&[], 10, 20), Some((10, 20)));
+        // 首尾相接不算重叠：保持完整区间。
+        assert_eq!(
+            longest_free_span(&[(0, 10), (20, 30)], 10, 20),
+            Some((10, 20))
+        );
+        // 中间被占：两边剩下一样长，取靠前那段。
+        assert_eq!(longest_free_span(&[(13, 17)], 10, 20), Some((10, 13)));
+        // 中间被占且两侧不等长：取较长的一侧。
+        assert_eq!(longest_free_span(&[(15, 17)], 10, 20), Some((10, 15)));
+        assert_eq!(longest_free_span(&[(13, 16)], 10, 20), Some((16, 20)));
+        // 起点被占：退到划线末尾之后。
+        assert_eq!(longest_free_span(&[(5, 12)], 10, 20), Some((12, 20)));
+        // 终点被占：退到划线起点之前。
+        assert_eq!(longest_free_span(&[(18, 25)], 10, 20), Some((10, 18)));
+        // 整段被占满（含被多条拼起来占满）：没有可退的位置。
+        assert_eq!(longest_free_span(&[(8, 22)], 10, 20), None);
+        assert_eq!(
+            longest_free_span(&[(8, 14), (14, 22)], 10, 20),
+            None
+        );
+        // 多条划线各占一头：只留最长的那段空隙，不会拆成两截。
+        assert_eq!(
+            longest_free_span(&[(8, 11), (17, 22)], 10, 20),
+            Some((11, 17))
+        );
     }
 }

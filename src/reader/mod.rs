@@ -114,8 +114,9 @@ pub struct Reader {
 /// 按 1.3em 见方，其余按阅读窗整宽，都等比适配且不放大。
 /// 无论 CSS 怎么写，最终都会收进一页正文的可用范围（`spec_w` × `spec_h`），
 /// 否则图片放不下会被整张推到下一页、上一页留白。
-/// `avail_h` 由调用方传入，且已扣掉图片行行顶的额外行距（见 `Reader::img_avail_h`），
-/// 保证图底连同行顶留白一起仍落在正文栏内。
+/// `avail_h` 就是一页正文的可用高度（视口高去掉上下边距，见 `Reader::avail_h`）：
+/// 分页按墨迹计量（图片行墨迹上下缘就是图框上下缘），所以图高用满 `avail_h`
+/// 时图顶到页顶、图底到页底都正好是一个页边距，不需要再预留行距。
 pub(crate) fn boxes_for(
     view: &ReaderView,
     w: f32,
@@ -124,14 +125,15 @@ pub(crate) fn boxes_for(
     em: f32,
     dims: &HashMap<String, (f32, f32)>,
 ) -> Vec<InlineBox> {
-    // 图片尺寸上限就是正文栏的可用范围：宽度按左右边距收，
-    // 高度按一页可用高度收，两者都向下对齐到 32px 网格。
-    // 高度必须严格小于可用高度（不能靠 `clamp` 抬到最小值），
-    // 否则长条插图会越过页底、压到页脚页码。
+    // 图片尺寸上限就是正文栏本身：宽度按左右边距收，高度按一页可用高度收。
+    // 这里不做 32px 网格量化——量化只会让整宽插图比正文栏窄一截（最多 31px），
+    // 左对齐时右边空出一条，竖向则白丢一截页底；解码缓存按实际像素尺寸建键，
+    // 不靠排版尺寸对齐网格来省内存。
+    // 高度留 0.5px 余量：等比缩放来回换算有浮点误差，图高正好等于可用高度时
+    // 别因为末位误差被判成「放不下」而整张推到下一页。
     let body_w = (w - 2.0 * pad_x).max(32.0);
-    let spec_w = ((body_w / 32.0).floor() * 32.0).clamp(32.0, 1600.0);
-    let body_h = avail_h.max(32.0);
-    let spec_h = ((body_h / 32.0).floor() * 32.0).clamp(32.0, 2016.0);
+    let spec_w = body_w.min(1600.0);
+    let spec_h = (avail_h - 0.5).max(32.0).min(2016.0);
     let inline_side = quant32((em * 1.3).trunc().clamp(16.0, 128.0), 128.0);
     let mut boxes: Vec<InlineBox> = Vec::new();
     for u in &view.rubies {
@@ -366,14 +368,15 @@ impl Reader {
             self.chapter = index;
             self.view = p.view;
             self.layout = p.layout;
-            self.scroll = 0.0;
-            self.page = 0;
             self.sel = None;
             self.anchor = None;
-            self.page_counts.insert(
-                index,
-                self.layout.page_tops(self.h, self.pad_y()).len().max(1),
-            );
+            // 页首滚动量取分页后的页顶（= 首行墨迹上缘 - 页边距），不能直接归零：
+            // 跨章翻页时邻章首页的纹理是按页顶画的，落位后若把滚动拉回 0，
+            // 整页会比动画里低半个行距（插图尤其明显，看着向下抖一下）。
+            let tops = self.layout.page_tops(self.h, self.pad_y());
+            self.scroll = tops.first().copied().unwrap_or(0.0);
+            self.page = 0;
+            self.page_counts.insert(index, tops.len().max(1));
             return true;
         }
         let source = match self.book.chapter_source(index) {
@@ -389,7 +392,8 @@ impl Reader {
         crate::mem_stage("probe_images");
         self.relayout(None);
         crate::mem_stage("load_chapter 内 relayout");
-        self.scroll = 0.0;
+        // 与预载接管路径同口径：落在分页后的页顶，而不是滚动 0。
+        self.scroll = self.page_tops().first().copied().unwrap_or(0.0);
         self.page = 0;
         self.sel = None;
         self.anchor = None;
@@ -548,7 +552,7 @@ impl Reader {
             &self.view,
             self.w,
             self.pad_x_px(),
-            self.img_avail_h(),
+            self.avail_h(),
             self.em(),
             &self.img_dims,
         )
@@ -557,18 +561,6 @@ impl Reader {
     /// 一页正文的可用高度：视口高度去掉上下内边距与页眉页脚文字带。
     fn avail_h(&self) -> f32 {
         (self.h - 2.0 * self.pad_y()).max(1.0)
-    }
-
-    /// 插图高度上限的基准：正文可用高度再让出「行顶额外行距」的一半。
-    /// 图片行的行顶会先吃掉半个行距（`(line_height*spacing - line_height)/2`），
-    /// 图底因此会比正文栏底再向下多出这一段；不预留的话，长条插图会压到页脚页码。
-    fn img_avail_h(&self) -> f32 {
-        let ls = self
-            .styles
-            .get("base")
-            .map(|s| s.linespace)
-            .unwrap_or(20.0);
-        (self.avail_h() - (ls * (self.spacing - 1.0) * 0.5).max(0.0)).max(1.0)
     }
 
     /// 基准字号下的 em 高度（ascent + descent，与参考实现的
@@ -580,10 +572,11 @@ impl Reader {
             .unwrap_or(20.0)
     }
 
-    /// 正文上下内边距（含页眉页脚文字带）：固定逻辑像素，与窗口高度无关。
-    /// 下限就是文字带的占位高度，保证悬浮的章节名 / 页码不压正文与插图。
+    /// 正文上下内边距：固定逻辑像素，与窗口高度无关。
+    /// 设置里允许压到页眉页脚文字带以内（下限见 `PAD_Y_MIN`）；带里放不下时
+    /// 由 `page_overlay` 按余量把页眉页脚淡出，不在排版层截断边距。
     pub fn pad_y(&self) -> f32 {
-        self.pad_y.max(crate::settings::PAGE_BAND)
+        self.pad_y
     }
 
     /// 左右页边距的像素值（版面断行、浮层对齐都用它）。
@@ -606,7 +599,7 @@ impl Reader {
             view,
             self.w,
             self.pad_x_px(),
-            self.img_avail_h(),
+            self.avail_h(),
             self.em(),
             &self.img_dims,
         );
@@ -1699,6 +1692,38 @@ mod tests {
         Some(reader)
     }
 
+    /// 插图尺寸上限就是正文栏本身：整宽插图必须正好铺满左右边距之间的宽度，
+    /// 竖向长图必须正好用满一页可用高度。之前按 32px 网格向下取整，
+    /// 整宽图会比正文栏窄一截（左对齐时右边空一条），竖向也白丢一截页底。
+    #[test]
+    fn image_caps_match_text_column() {
+        let (w, pad, avail) = (900.0f32, 26.0f32, 1248.0f32);
+        let view = crate::text::build_reader_view(
+            r#"<html><body><p><img src="wide.png"/></p><p><img src="tall.png"/></p></body></html>"#,
+        );
+        let mut dims = HashMap::new();
+        dims.insert("wide.png".to_string(), (1000.0f32, 1400.0f32));
+        dims.insert("tall.png".to_string(), (900.0f32, 1400.0f32));
+        let boxes = boxes_for(&view, w, pad, avail, 25.0, &dims);
+        assert_eq!(boxes.len(), 2, "两张图应各出一个原子盒");
+        let body_w = w - 2.0 * pad;
+        let wide = &boxes[0];
+        assert!(
+            (wide.width - body_w).abs() < 0.01,
+            "整宽插图应铺满正文栏 {body_w}，实测 {}",
+            wide.width
+        );
+        assert!((wide.height - body_w * 1.4).abs() < 0.01, "等比高度不对");
+        let tall = &boxes[1];
+        assert!(
+            (tall.height - (avail - 0.5)).abs() < 0.01,
+            "竖向长图应用满一页可用高度 {}，实测 {}",
+            avail - 0.5,
+            tall.height
+        );
+        assert!(tall.width <= body_w + 0.01, "长图宽度不得越过正文栏");
+    }
+
     /// 分页区间必须完整覆盖本章所有行，且当前页首尾都落在该区间内。
     #[test]
     fn page_range_matches_pagination() {
@@ -1812,9 +1837,10 @@ mod tests {
         }
     }
 
-    /// 有笔记的划线标识必须贴在行尾右侧：满行时整体收进页边，绝不压住行末的字。
+    /// 有笔记的划线标识算划线自己的一部分：整体落在划线区间内部，
+    /// 右缘与划线右缘对齐，不越过划线末端往外伸，也不越过画布。
     #[test]
-    fn note_badge_stays_out_of_text() {
+    fn note_badge_stays_inside_highlight() {
         let mut r = match reader_of(BOOK, 600.0, 800.0) {
             Some(r) => r,
             None => return,
@@ -1833,21 +1859,146 @@ mod tests {
             }
             let b = line.end;
             let a = b.saturating_sub(2);
-            let rect = crate::render::note_badge_rect(&r.layout, w, a, b);
-            let (x, bw) = match rect {
-                Some((x, _, bw, _)) => (x, bw),
-                None => continue,
+            let rects = r.layout.underline_rects_for_range(a, b);
+            let Some(&(ux, _, uw, _)) = rects.last() else {
+                continue;
             };
-            // 标识起点必须紧贴划线末端（划线矩形右缘与行末字可能有 <1px 的字距差），
-            // 既不能压到字，也不能空开。
+            let Some((x, _, bw, _)) = crate::render::note_badge_rect(&r.layout, a, b) else {
+                continue;
+            };
+            // 标识右缘与划线右缘对齐：标记是划线收尾的一部分，不能探到划线之外。
             assert!(
-                x >= right - 0.01 && x <= right + 1.5,
-                "标识应紧接行末（不留缝隙）：x={x} right={right}"
+                (x + bw - (ux + uw)).abs() <= 0.01,
+                "标识右缘应与划线右缘对齐：x={x} bw={bw} 划线右缘={}",
+                ux + uw
+            );
+            assert!(x >= ux - 0.01, "标识不应越过划线起点：x={x} 划线左缘={ux}");
+            assert!(
+                bw <= crate::render::NOTE_BADGE_W.min(uw) + 0.01,
+                "标识宽度不应超过划线宽度与固定宽度的较小者：bw={bw} 划线宽={uw}"
             );
             assert!(x + bw <= w + 0.01, "标识超出画布：x={x} bw={bw} w={w}");
             checked += 1;
         }
         assert!(checked > 0, "测试书籍应出现满行");
+    }
+
+    /// 极窄划线（不到固定宽度 25）上标识跟着收窄：宽度铺满划线本身，
+    /// 右缘仍与划线右缘对齐，不会缩成看不见的一点，也不会被压成负宽度。
+    #[test]
+    fn note_badge_shrinks_on_short_highlight() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        r.load_chapter(0);
+        let mut checked = 0usize;
+        for line in &r.layout.lines {
+            for n in [1usize, 2] {
+                let b = line.end;
+                let a = b.saturating_sub(n);
+                if b <= a {
+                    continue;
+                }
+                let rects = r.layout.underline_rects_for_range(a, b);
+                let Some(&(ux, _, uw, _)) = rects.last() else {
+                    continue;
+                };
+                if uw >= crate::render::NOTE_BADGE_W {
+                    continue;
+                }
+                let Some((x, _, bw, bh)) = crate::render::note_badge_rect(&r.layout, a, b) else {
+                    continue;
+                };
+                assert!(bw > 0.0, "标识宽度不应缩没：bw={bw} 划线宽={uw}");
+                assert!(bw <= uw + 0.01, "标识不应比划线还宽：bw={bw} 划线宽={uw}");
+                // 行距够、标识取满高度时，宽度应铺满整条划线（不再留 25 的固定宽）。
+                if bh >= crate::render::NOTE_BADGE_H - 0.01 {
+                    assert!(
+                        (bw - uw).abs() <= 0.01,
+                        "窄划线上的标识应铺满划线：bw={bw} 划线宽={uw}"
+                    );
+                }
+                assert!((x + bw - (ux + uw)).abs() <= 0.01, "标识右缘应与划线右缘对齐");
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "测试书籍里应存在不到 25 宽的划线");
+    }
+
+    /// 笔记标识尺寸固定（不因行距 / 下行注音而缩小），以划线中心线为轴上下居中：
+    /// 上方空档够时线从标记正中间穿过去；空档不够时整体下移，上缘不压本行字脚；
+    /// 下行墨迹在划线下方且放得下时，下缘不进下一行墨迹。行距 1.0 ~ 1.8 都成立。
+    #[test]
+    fn note_badge_fits_between_lines() {
+        for sp in [1.0f32, 1.25, 1.4, 1.8] {
+            let mut r = match reader_of(BOOK, 600.0, 800.0) {
+                Some(r) => r,
+                None => return,
+            };
+            let styles = r.styles.clone();
+            r.apply_typography(styles, sp, 2.0, 24.0, 20.0, 2);
+            r.load_chapter(0);
+            let mut checked = 0usize;
+            for li in 0..r.layout.lines.len().saturating_sub(1) {
+                // 段间空行没有正文，划线不会真的停在那儿，跳过这种退化样本。
+                if r.layout.lines[li].cells.is_empty() {
+                    continue;
+                }
+                let b = r.layout.lines[li].end;
+                let a = b.saturating_sub(3);
+                if b <= a {
+                    continue;
+                }
+                let Some(&(_, y, _, h)) = r.layout.underline_rects_for_range(a, b).last() else {
+                    continue;
+                };
+                let uy = y + h;
+                let Some((_, by, _, bh)) = crate::render::note_badge_rect(&r.layout, a, b) else {
+                    continue;
+                };
+                // 标记能往上探的空档，就是划线到本行实测墨迹下缘的距离。
+                let ink_bottom = uy - r.layout.lines[li].under_gap;
+                let next = r.layout.lines[li + 1..].iter().find(|l| l.ink_top.is_some());
+                assert!(
+                    by >= ink_bottom - 0.01,
+                    "行距 {sp}：标识上缘 {by} 高过本行字脚 {ink_bottom}，会压住本行字形"
+                );
+                // 尺寸固定：任何行距、任何下行内容（含注音）下都一样大。
+                assert!(
+                    (bh - crate::render::NOTE_BADGE_H).abs() < 0.01,
+                    "行距 {sp}：标识高度应固定为 {}，实测 {bh}",
+                    crate::render::NOTE_BADGE_H
+                );
+                // 上下都没被顶住时，划线必须从标记正中间穿过。
+                let up_free = by > ink_bottom + 0.01;
+                let down_free = match next.and_then(|l| l.ink_top) {
+                    Some(top) => by + bh < top - 0.01,
+                    None => true,
+                };
+                if up_free && down_free {
+                    assert!(
+                        (by + bh * 0.5 - uy).abs() <= 0.01,
+                        "行距 {sp}：标识中心 {} 与划线中心线 {uy} 没对齐",
+                        by + bh * 0.5
+                    );
+                }
+                // 下行墨迹在划线下方、且空档放得下整枚标识时，下缘不许进下一行墨迹。
+                // 行距压到极限时下一行墨迹已经贴到 / 越过本行划线（排版本身在叠字），
+                // 怎么摆都会碰到，此时不做穿透断言。
+                if let Some(top) = next.and_then(|l| l.ink_top) {
+                    if top - ink_bottom >= bh {
+                        assert!(
+                            by + bh <= top + 0.01,
+                            "行距 {sp}：标识下缘 {} 越过下一行墨迹上缘 {top}（划线在 {uy}）",
+                            by + bh
+                        );
+                    }
+                }
+                checked += 1;
+            }
+            assert!(checked > 0, "行距 {sp} 下应至少有一行带标记");
+        }
     }
 
     /// 诊断：拖动排版滑条时每帧的真实成本（重排 + 整页渲染）。
@@ -2211,6 +2362,37 @@ mod tests {
         r.goto_page(0);
         assert_eq!(r.page, 0);
         assert!((r.scroll - tops[0]).abs() < 1e-2);
+    }
+
+    /// 跨章落位后，章首滚动位置必须等于分页页顶（和邻章首页纹理同一口径）。
+    /// 早先 `load_chapter` 把滚动直接归零，而跨章翻页露出的邻章首页纹理是按
+    /// 页顶（= 首行墨迹上缘 - 页边距）画的，落位那一帧整页会比动画里低半个行距，
+    /// 插图看着就是「向下抖一下」。
+    #[test]
+    fn chapter_landing_scroll_matches_page_top() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        if r.book.chapters.len() < 2 {
+            return;
+        }
+        // 默认行距 1.0 时页顶恰好是 0，这个用例就退化成恒等式；
+        // 拉到 1.7 让「行顶额外行距」真正存在，才能验证落位口径。
+        r.spacing = 1.7;
+        r.relayout(None);
+        for ch in 1..r.book.chapters.len().min(4) {
+            assert!(r.load_chapter(ch), "应能装载第 {ch} 章");
+            let tops = r.page_tops();
+            assert!(tops[0] > 1.0, "行距 1.7 下页顶应离滚动 0 有半行行距");
+            assert!(
+                (r.scroll - tops[0]).abs() < 1e-2,
+                "第 {ch} 章落位滚动 {} 应等于页顶 {}",
+                r.scroll,
+                tops[0]
+            );
+            assert_eq!(r.page, 0);
+        }
     }
 
     /// 书签跳转：按偏移定位，重绘（换字号 / 窗口尺寸）后仍应精准落在包含该偏移的页。
@@ -3086,6 +3268,313 @@ mod tests {
         }
     }
 
+
+    /// 临时探针：直接量 iReader 7.4 截图里每一行正文的墨迹左右缘，
+    /// 看行尾放不下的标点是否整字落到下一行、各行右缘是否齐平。
+    #[test]
+    #[ignore]
+    fn probe_screenshot_lines() {
+        for name in [
+            "MuMu12-20261220-050218.png",
+            "MuMu12-20261220-050224.png",
+            "MuMu12-20261220-050232.png",
+        ] {
+            let path = format!("ireader7.4 截图参考/{name}");
+            let img = match image::open(&path) {
+                Ok(v) => v.to_rgba8(),
+                Err(e) => {
+                    println!("{name}: open failed {e}");
+                    continue;
+                }
+            };
+            let (iw, ih) = img.dimensions();
+            let dark = |x: u32, y: u32| {
+                let p = img.get_pixel(x, y);
+                let l = (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000;
+                l < 150
+            };
+            let mut rows = Vec::new();
+            let mut y = 0u32;
+            while y < ih {
+                let mut n = 0u32;
+                for x in 0..iw {
+                    if dark(x, y) {
+                        n += 1;
+                    }
+                }
+                rows.push(n);
+                y += 1;
+            }
+            let mut i = 0usize;
+            let mut bands = Vec::new();
+            while i < rows.len() {
+                if rows[i] > 0 {
+                    let s = i;
+                    let mut e = i;
+                    while e + 1 < rows.len() && (rows[e + 1] > 0 || (e + 6 < rows.len() && rows[e + 1..(e + 7).min(rows.len())].iter().any(|&v| v > 0))) {
+                        e += 1;
+                    }
+                    bands.push((s, e));
+                    i = e + 1;
+                } else {
+                    i += 1;
+                }
+            }
+            println!("== {name} {iw}x{ih} bands={}", bands.len());
+            let mut shown = 0;
+            for (s, e) in bands {
+                if e - s < 8 {
+                    continue;
+                }
+                let mut l = None::<u32>;
+                let mut r = None::<u32>;
+                for y in s..=e {
+                    for x in 0..iw {
+                        if dark(x, y as u32) {
+                            l = Some(l.map_or(x, |v| v.min(x)));
+                            r = Some(r.map_or(x, |v| v.max(x)));
+                        }
+                    }
+                }
+                let (l, r) = (l.unwrap_or(0), r.unwrap_or(0));
+                let col = |x: u32| (s..=e).filter(|&y| dark(x, y as u32)).count();
+                let mut cl = Vec::new();
+                let mut x = l;
+                while x <= r {
+                    if col(x) > 0 {
+                        let cs = x;
+                        while x <= r && col(x) > 0 {
+                            x += 1;
+                        }
+                        cl.push((cs, x - 1));
+                    } else {
+                        x += 1;
+                    }
+                }
+                let mut desc = Vec::new();
+                for k in 0..3 {
+                    let item = if k == 2 { cl.first().copied() } else { cl.iter().rev().nth(k).copied() };
+                    if let Some((cs, ce)) = item {
+                        let mut top = e;
+                        let mut bot = s;
+                        for y in s..=e {
+                            for x in cs..=ce {
+                                if dark(x, y as u32) {
+                                    top = top.min(y);
+                                    bot = bot.max(y);
+                                }
+                            }
+                        }
+                        let gap = if k == 0 {
+                            cl.iter()
+                                .rev()
+                                .nth(1)
+                                .map(|p| cs.saturating_sub(p.1 + 1))
+                                .unwrap_or(cs.saturating_sub(l))
+                        } else {
+                            0
+                        };
+                        desc.push(format!(
+                            "{}={:3}..{:3} w={:2} rows={:2}..{:2} gap={:2}",
+                            ["last", "prev", "first"][k],
+                            cs,
+                            ce,
+                            ce - cs + 1,
+                            top,
+                            bot,
+                            gap
+                        ));
+                    }
+                }
+                println!(
+                    "  y={:4}..{:4} ink={:3}..{:3} n={:2} | {}",
+                    s,
+                    e,
+                    l,
+                    r,
+                    cl.len(),
+                    desc.join("  ")
+                );
+                let _ = &mut shown;
+            }
+        }
+    }
+
+    /// 段内自动换行的行，渲染出来的墨迹右缘必须都压在右边距上。
+    /// 有《》的行与没有的行不许差半格（两端对齐 + 行尾标点右挂的实际效果）。
+    #[test]
+    fn justified_lines_align_right_in_pixels() {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)
+            .expect("fonts");
+        let mut rend = crate::render::Renderer::new(fonts);
+        let styles = rend.build_styles(19.0);
+        let em = styles.get("base").map(|m| m.px).unwrap_or(25.0);
+        let (w, pad_x) = (600.0f32, 26.0f32);
+        let src = format!(
+            "<p>{}</p>",
+            "天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏《千字文》闰余成岁律吕调阳云腾致雨露结为霜金生丽水玉出昆冈剑号巨阙珠称夜光果珍李柰菜重芥姜海咸河淡鳞潜羽翔".repeat(2)
+        );
+        let view = text::build_reader_view(&src);
+        let boxes = boxes_for(&view, w, pad_x, 800.0, em, &HashMap::new());
+        let ranges = ranges_for(&view);
+        let engine = LayoutEngine::from_arc(styles.clone());
+        let layout = engine.layout(
+            &view.text,
+            &boxes,
+            &ranges,
+            w,
+            "base",
+            "rt",
+            RUBY_GAP,
+            pad_x,
+            0.0,
+            1.0,
+            1.0,
+            &view.emph,
+        );
+        let theme = crate::render::theme::get(0);
+        let bg = theme.bg;
+        let right = w - pad_x;
+        let mut checked = 0usize;
+        let mut worst = 0.0f32;
+        for (li, line) in layout.lines.iter().enumerate() {
+            // 只核对段内自动换行的行：段落末行本来就不齐右。
+            if line.cells.is_empty() || line.end >= view.text.len() {
+                continue;
+            }
+            if view.text.get(line.end) == Some(&'\n') {
+                continue;
+            }
+            let scroll = line.y_top - 10.0;
+            let fr = crate::render::Frame {
+                layout: &layout,
+                view: &view,
+                theme,
+                width: 600,
+                height: 200,
+                scroll,
+                selection: None,
+                page: Some((li, li)),
+                scale: 1.0,
+                highlights: &[],
+            };
+            let pm = rend.render(&fr, &|_| None);
+            // 本行墨迹最右一列：与底色明显不同的像素才算墨迹，躲开抗锯齿尾巴。
+            let mut ink_right: Option<f32> = None;
+            for y in 0..pm.height() {
+                for x in 0..pm.width() {
+                    if let Some(p) = pm.pixel(x, y) {
+                        let d = (p.red() as i32 - bg[0] as i32)
+                            .abs()
+                            .max((p.green() as i32 - bg[1] as i32).abs())
+                            .max((p.blue() as i32 - bg[2] as i32).abs());
+                        if d > 32 {
+                            ink_right = Some(ink_right.map_or(x as f32, |v| v.max(x as f32)));
+                        }
+                    }
+                }
+            }
+            let ink_right = match ink_right {
+                Some(v) => v,
+                None => continue,
+            };
+            checked += 1;
+            let dev = ink_right - right;
+            worst = worst.max(dev.abs());
+            assert!(
+                dev.abs() <= 3.0,
+                "第 {li} 行墨迹右缘 {ink_right} 偏离右边距 {right} 达 {dev:.2}（{:?}）",
+                line.cells.last().map(|c| (&c.text, c.stretch))
+            );
+        }
+        assert!(checked >= 2, "样本里应有至少两行段内换行的正文");
+        println!("核对 {checked} 行，右缘最大偏差 {worst:.2}px");
+    }
+
+    /// 临时探针：把含句号的正文按行排版渲染，逐行量墨迹右缘，看行尾标点是否越界。
+    #[test]
+    #[ignore]
+    fn probe_line_end_ink() {
+        let mut db = fontdb::Database::new();
+        db.load_system_fonts();
+        let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)
+            .expect("fonts");
+        let mut rend = crate::render::Renderer::new(fonts);
+        let styles = rend.build_styles(19.0);
+        let em = styles.get("base").map(|m| m.px).unwrap_or(25.0);
+        let (w, pad_x) = (600.0f32, 26.0f32);
+        let mut src = String::new();
+        for i in 15..26 {
+            src.push_str(&format!("<p>{}</p>", format!("{}。{}", "天".repeat(i), "地".repeat(40))));
+        }
+        let view = text::build_reader_view(&src);
+        let boxes = boxes_for(&view, w, pad_x, 800.0, em, &HashMap::new());
+        let ranges = ranges_for(&view);
+        let engine = LayoutEngine::from_arc(styles.clone());
+        let layout = engine.layout(
+            &view.text,
+            &boxes,
+            &ranges,
+            w,
+            "base",
+            "rt",
+            RUBY_GAP,
+            pad_x,
+            0.0,
+            1.0,
+            1.0,
+            &view.emph,
+        );
+        let theme = crate::render::theme::get(0);
+        let bg = theme.bg;
+        let right = w - pad_x;
+        println!("em={em:.2} limit={right}");
+        for (li, line) in layout.lines.iter().enumerate() {
+            if line.cells.is_empty() {
+                continue;
+            }
+            let scroll = line.y_top - 10.0;
+            let fr = crate::render::Frame {
+                layout: &layout,
+                view: &view,
+                theme,
+                width: 600,
+                height: 200,
+                scroll,
+                selection: None,
+                page: Some((li, li)),
+                scale: 1.0,
+                highlights: &[],
+            };
+            let pm = rend.render(&fr, &|_| None);
+            let mut ink_right: Option<f32> = None;
+            for y in 0..pm.height() {
+                for x in 0..pm.width() {
+                    if let Some(p) = pm.pixel(x, y) {
+                        let d = (p.red() as i32 - bg[0] as i32)
+                            .abs()
+                            .max((p.green() as i32 - bg[1] as i32).abs())
+                            .max((p.blue() as i32 - bg[2] as i32).abs());
+                        if d > 32 {
+                            ink_right = Some(ink_right.map_or(x as f32, |v| v.max(x as f32)));
+                        }
+                    }
+                }
+            }
+            let last = line.cells.last().unwrap();
+            println!(
+                "L{li:2} end={:6.2} limit={:6.2} stretch={:5.2} ink={:?} dev={:?} last={:?}",
+                last.x + last.width,
+                right,
+                last.stretch,
+                ink_right,
+                ink_right.map(|v| v - right),
+                last.text.chars().last()
+            );
+        }
+    }
     /// 长按期间手指轻微抖动（不超过容差）不能打断长按判定。
     #[test]
     fn long_press_survives_jitter() {

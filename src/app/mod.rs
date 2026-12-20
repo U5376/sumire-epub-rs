@@ -49,6 +49,9 @@ pub struct App {
     pub notes: Highlights,
     pub note_edit: Option<ui::NoteEdit>,
     pub note_pos: Option<egui::Pos2>,
+    /// 划线笔记的只读浮窗：(起点, 终点, 附注正文, 屏幕位置)。
+    /// 点划线尾端的胶囊打开它，只看不编辑；点划线本身才打开编辑浮窗。
+    pub note_peek: Option<(usize, usize, String, egui::Pos2)>,
     /// 笔记浮窗实际占的屏幕矩形：手柄命中范围放大到 26 点后会和浮窗边缘重叠，
     /// 按在浮窗上不该误判成「抓手柄」。
     pub note_rect: Option<egui::Rect>,
@@ -127,8 +130,11 @@ pub struct App {
     pub show_settings: bool,
     /// 阅读设置面板（底部横向分页：亮度/字号/主题/字体 + 翻页动画）。
     pub show_panel: bool,
-    /// 设置面板当前页（0 / 1）。
+    /// 设置面板当前页（0 / 1 / 2）。
     pub panel_page: usize,
+    /// 「自定义排版」弹窗是否打开：细项滑条都关在这个弹窗里，
+    /// 面板上只留预设按钮，翻页起手不会蹭到滑条。
+    pub show_typo_custom: bool,
     pub show_search: bool,
     pub search_q: String,
     pub search_hits: Vec<(usize, usize)>,
@@ -151,8 +157,10 @@ pub struct App {
     pub flip: Option<ui::Flip>,
     /// 设置面板当前的水平位移（逻辑像素，向左为负）：拖动时跟手，松手后补完。
     pub panel_off: f32,
-    /// 设置面板切页补完动画：(起始位移, 目标位移, 起始时间)。
-    pub panel_anim: Option<(f32, f32, f64)>,
+    /// 设置面板切页补完动画：(起始位移, 目标位移, 起始时间, 落定页下标)。
+    /// 落定页单独带着走，而不是「按位移方向加减一页」：底部标签允许隔页直选，
+    /// 位移只能表示方向，表示不了跨了几页。
+    pub panel_anim: Option<(f32, f32, f64, usize)>,
     /// 进度条正在拖动时的预览进度（0..1）：拖动中只画滑钮与浮窗，松手才真正跳页，
     /// 否则每帧都要重新排版目标章，拖动会卡成一跳一跳。
     pub seek_drag: Option<f32>,
@@ -212,6 +220,8 @@ impl App {
         ui::install_fonts(&ctx, &db, ui_pref.as_deref());
         crate::mem_stage("UI 字体");
         let fonts_list = ui::font_families(&db);
+        // 设置面板落在上次关掉时那一页：面板页序号是持久化字段。
+        let settings_page = settings.panel_page.min(2) as usize;
         App {
             gfx: None,
             ctx,
@@ -225,6 +235,7 @@ impl App {
             notes: Highlights::load(),
             note_edit: None,
             note_pos: None,
+            note_peek: None,
             note_rect: None,
             aside_pop: None,
             sel_handle: None,
@@ -265,7 +276,8 @@ impl App {
             bars_hidden: false,
             show_settings: false,
             show_panel: false,
-            panel_page: 0,
+            panel_page: settings_page,
+            show_typo_custom: false,
             show_search: false,
             search_q: String::new(),
             search_hits: Vec::new(),

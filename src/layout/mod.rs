@@ -160,6 +160,9 @@ pub struct Cell {
     pub top: f32,
     pub bottom: f32,
     pub rt_baseline: f32,
+    /// 两端对齐（均等割り）给每个字加宽的空隙：绘制时字距按「字宽 + stretch」推进，
+    /// `width` 里已包含 `(字数 - 1) * stretch`，两处必须同源，否则字形与命中框错位。
+    pub stretch: f32,
     /// 字符边界 x 坐标（首次命中测试时按需计算并缓存）。
     /// 用 `Mutex` 而不是 `RefCell`：预载工作线程持有的是页面行的副本，
     /// 行数据必须能跨线程搬运（`Send`），只读副本上仍可各自算各自的缓存。
@@ -180,6 +183,7 @@ impl Clone for Cell {
             top: self.top,
             bottom: self.bottom,
             rt_baseline: self.rt_baseline,
+            stretch: self.stretch,
             xs: Mutex::new(self.xs.lock().unwrap_or_else(|e| e.into_inner()).clone()),
         }
     }
@@ -199,6 +203,7 @@ impl Cell {
             top: 0.0,
             bottom: 0.0,
             rt_baseline: 0.0,
+            stretch: 0.0,
             xs: Mutex::new(None),
         }
     }
@@ -216,6 +221,7 @@ impl Cell {
             top: 0.0,
             bottom: 0.0,
             rt_baseline: 0.0,
+            stretch: 0.0,
             xs: Mutex::new(None),
         }
     }
@@ -241,6 +247,18 @@ pub struct Line {
     pub ink_top: Option<f32>,
     /// 本行墨迹下缘（正文按基线，图片按盒底）。空行（纯段距）没有墨迹，为 None。
     pub ink_bottom: Option<f32>,
+    /// 本行划线中心线的绝对 y（落在本行字形墨迹下缘之下，见 [`underline_y`]）。
+    ///
+    /// 由 [`Layout::new`] 统一算好，随行表一起切进页面快照：
+    /// 绘制端若自己去查下一行，页面快照（只有一页的行）就查不到，同一页在
+    /// UI 线程直绘与后台预绘之间会差出几个像素。
+    pub under_y: f32,
+    /// 划线中心线到本行**实测**字形墨迹下缘的距离（行距压紧时会被收回到 0）。
+    ///
+    /// 存下来是因为划线用的墨迹是按逐字 outline 量的，比 [`Line::ink_bottom`]
+    /// （按样式 descent，含 hhea 行距余量）更贴字脚，两个值并不相等。笔记标记
+    /// 竖直居中挂在划线上，上缘能往上探多远就得看这个实测空档。
+    pub under_gap: f32,
 }
 
 impl Default for Line {
@@ -257,6 +275,8 @@ impl Default for Line {
             emph_r: 0.0,
             ink_top: None,
             ink_bottom: None,
+            under_y: 0.0,
+            under_gap: 0.0,
         }
     }
 }
@@ -313,12 +333,18 @@ fn xs_of_cell(styles: &StyleMap, cell: &Cell) -> Arc<Vec<f32>> {
         .collect();
     let total: f32 = widths.iter().sum();
     let xs = if total > 0.0 {
-        let k = cell.width / total;
+        // 两端对齐时 `width` 里含 `(字数 - 1) * stretch` 的空隙，先把这部分扣掉再
+        // 按字宽比例缩放，最后逐字补回 stretch：与绘制端「字宽 + stretch」逐字推进同源。
+        // 末字之后不再补 stretch：它属于「与下一个 cell 之间的空隙」，
+        // 补上去会让本 cell 的右缘越过自身宽度（行尾多出一截、行末划线伸到边距外）。
+        let n = widths.len() as f32;
+        let k = ((cell.width - cell.stretch * (n - 1.0).max(0.0)) / total).max(0.0);
         let mut v = Vec::with_capacity(widths.len() + 1);
         v.push(cell.x);
-        for w in &widths {
+        for (i, w) in widths.iter().enumerate() {
             let last = *v.last().unwrap();
-            v.push(last + w * k);
+            let st = if i + 1 < widths.len() { cell.stretch } else { 0.0 };
+            v.push(last + w * k + st);
         }
         v
     } else {
@@ -363,6 +389,54 @@ fn line_of_offset_in(lines: &[Line], offset: usize) -> Option<usize> {
     Some(ans)
 }
 
+/// 划线中心线落在字形墨迹下缘之下多远。
+///
+/// 这个距离不是拍出来的，是从笔记标记的几何反推的下限：标记 11px 高、
+/// 以划线中心线为轴上下各露一半，上缘要探出线中心 5.5px，再留 0.5px 视觉空隙，
+/// 线中心就必须离字脚 6px 以上，标记上缘才不会顶进本行字形。
+/// 划线本身是 2.5px 粗的带子（中心线上下各一半），所以字脚到线之间
+/// 视觉上是「5.5px 空隙 + 标记上半截」。
+pub const UNDERLINE_GAP: f32 = 6.0;
+/// 划线离下一行墨迹至少留出的空隙，压不进去就贴紧本行字脚。
+const UNDERLINE_CLEAR: f32 = 2.0;
+
+/// 第 `li` 行划线中心线的绝对 y，以及它离本行实测墨迹下缘的距离。
+///
+/// 按墨迹（而不是字身 descent）算：descent 含 hhea 的行距余量，多数 CJK 字形
+/// 只探到它的一半，按 descent 画线就会在字脚下方空出一条明显的白缝。
+/// 行距压紧时自动收回，保证不压到下一行墨迹。结果存在 [`Line::under_y`] /
+/// [`Line::under_gap`] 里，页面快照（只带一页的行）因此和整章行表算出一致的值。
+fn underline_y(lines: &[Line], li: usize, styles: &StyleMap) -> (f32, f32) {
+    let ln = &lines[li];
+    // 本行墨迹下缘：逐格量实际字形（注音行里底字是盒，量不到就退回样式采样值）。
+    let mut desc = 0.0f32;
+    for c in &ln.cells {
+        if c.kind != CellKind::Text || c.text.is_empty() {
+            continue;
+        }
+        if let Some(m) = style_metrics_in(styles, &c.style) {
+            desc = desc.max(m.string_ink(&c.text).1);
+        }
+    }
+    if desc <= 0.0 {
+        let style = ln
+            .cells
+            .iter()
+            .map(|c| c.style.as_str())
+            .find(|s| !s.is_empty())
+            .unwrap_or("base");
+        desc = style_metrics_in(styles, style)
+            .map(|m| m.ink_descent)
+            .unwrap_or(0.0);
+    }
+    let ink_bottom = ln.baseline + desc;
+    let gap = match lines[li + 1..].iter().find_map(|l| l.ink_top) {
+        Some(top) => (top - ink_bottom - UNDERLINE_CLEAR).clamp(0.0, UNDERLINE_GAP),
+        None => UNDERLINE_GAP,
+    };
+    (ink_bottom + gap, gap)
+}
+
 /// 显示偏移区间 -> 矩形列表 (x, y, w, h)。`lines` 可以是整章行表，也可以是一页的行快照：
 /// 行坐标与显示偏移都是绝对值，两条路径算出来的矩形完全一致。
 fn rects_in_lines(
@@ -383,10 +457,12 @@ fn rects_in_lines(
     };
     for li in begin..lines.len() {
         let ln = &lines[li];
-        if ln.start > end {
+        // 区间是半开的 `[start, end)`：`end` 恰好落在换行处时，
+        // 下一行（`ln.start == end`）一个字都不该被画进去。
+        if ln.start >= end {
             break;
         }
-        if ln.end < start {
+        if ln.end <= start {
             continue;
         }
         if ln.cells.is_empty() {
@@ -396,7 +472,14 @@ fn rects_in_lines(
             }
             continue;
         }
-        for cell in &ln.cells {
+        // 划线整体贴着本行字脚：逐行算一条中心线，同一行的各字共用它，
+        // 线才不会一行高一行的低，也不会在注音盒处断开。
+        //
+        // 相邻 cell 之间还留着两端对齐的 stretch（`x += 字宽 + stretch` 逐字推进，
+        // 每个 cell 都吞下了尾随那一份）。矩形一律画到「下一个 cell 的左缘」，
+        // 把这份空隙并进来：注音盒本身不参与拉伸，不并的话它左右各露一条白缝。
+        for (ci, cell) in ln.cells.iter().enumerate() {
+            let next_x = ln.cells.get(ci + 1).map(|c| c.x);
             if cell.kind == CellKind::Text {
                 let mut s = start.max(cell.start);
                 if to_descent && li == begin {
@@ -415,7 +498,11 @@ fn rects_in_lines(
                     continue;
                 }
                 let x0 = x_of_offset_in_cell(styles, cell, s);
-                let mut x1 = x_of_offset_in_cell(styles, cell, e);
+                let mut x1 = match next_x {
+                    // 覆盖到本 cell 末尾时把到下一格的空隙也画上（见上面的说明）。
+                    Some(nx) if e >= cell.end => nx.max(x_of_offset_in_cell(styles, cell, e)),
+                    _ => x_of_offset_in_cell(styles, cell, e),
+                };
                 if x1 - x0 < 0.5 {
                     x1 = x0 + 1.0;
                 }
@@ -426,13 +513,16 @@ fn rects_in_lines(
                         let baseline = cell.bottom - m.descent;
                         let t = baseline - m.px * 0.88;
                         let b = if to_descent {
-                            cell.bottom
+                            ln.under_y
                         } else {
                             baseline + m.px * 0.16
                         };
                         (t, (b - t).max(1.0))
                     }
-                    _ => (cell.top, (cell.bottom - cell.top).max(1.0)),
+                    _ => {
+                        let b = if to_descent { ln.under_y } else { cell.bottom };
+                        (cell.top, (b - cell.top).max(1.0))
+                    }
                 };
                 push_rect(&mut out, (x0, top, x1 - x0, h));
             } else {
@@ -441,10 +531,14 @@ fn rects_in_lines(
                     None => continue,
                 };
                 if b.kind == BoxKind::Ruby {
-                    if start <= cell.start && cell.start <= end {
+                    if start <= cell.start && cell.start < end {
+                        // 注音盒的矩形从注音上缘到本行划线中心线：底边与同行正文同一条，
+                        // 线才不会在注音处断成两截、也不会在注音两侧空出一截。
+                        let bot = if to_descent { ln.under_y } else { cell.bottom };
+                        let right = next_x.map_or(cell.x + cell.width, |nx| nx);
                         push_rect(
                             &mut out,
-                            (cell.x, cell.top, cell.width, cell.bottom - cell.top),
+                            (cell.x, cell.top, (right - cell.x).max(1.0), bot - cell.top),
                         );
                     }
                 } else if cell.start < end && cell.start + 1 > start {
@@ -471,10 +565,17 @@ pub struct Layout {
 
 impl Layout {
     pub fn new(
-        lines: Vec<Line>,
+        mut lines: Vec<Line>,
         pad_x: f32,
         styles: Arc<StyleMap>,
     ) -> Self {
+        let ys: Vec<(f32, f32)> = (0..lines.len())
+            .map(|i| underline_y(&lines, i, &styles))
+            .collect();
+        for (l, (y, gap)) in lines.iter_mut().zip(ys) {
+            l.under_y = y;
+            l.under_gap = gap;
+        }
         let total_height = lines
             .last()
             .map(|l| l.y_top + l.height)
@@ -641,12 +742,13 @@ impl Layout {
     }
 
     /// 划线命中：以画出来的那条线为中心，上下 16px、左右 8px。
-    /// 线在字形下缘再往下 0.6px 处落笔，命中范围以线为中心上下对称：
+    /// 线落在字形下缘再往下的行间空白里（见 [`UNDERLINE_GAP`]），命中范围以线为中心对称：
     /// 上 16px 盖住整行字形（小字号也只有 20px 高，手指才按得中），
     /// 下 16px 容忍手指落在行间距里。
     pub fn hit_underline(&self, start: usize, end: usize, x: f32, y: f32) -> bool {
         for (rx, ry, rw, rh) in self.underline_rects_for_range(start, end) {
-            let line_y = ry + rh + 0.6;
+            // 矩形下缘就是划线的中心线（下移量已在排版里算进矩形高度）。
+            let line_y = ry + rh;
             if x >= rx - 8.0 && x <= rx + rw + 8.0 && (y - line_y).abs() <= 16.0 {
                 return true;
             }
@@ -873,7 +975,7 @@ impl LayoutEngine {
         let linespace = base.map(|m| m.linespace).unwrap_or(0.0);
 
         let spacing = if line_spacing <= 0.0 { 1.0 } else { line_spacing };
-        let spacing = spacing.clamp(0.8, 3.0);
+        let spacing = spacing.clamp(0.5, 3.0);
 
         let n = text.len();
         let limit = (width - pad_x).max(1.0);
@@ -927,6 +1029,7 @@ impl LayoutEngine {
             y: pad_y,
             prev_text_bottom: None,
             last_char: '\0',
+            line_breakable: false,
             run_text: String::new(),
             run_len: 0,
             run_start: 0,
@@ -981,6 +1084,9 @@ struct LineBuilder<'a> {
     /// 段内自动换行时只能把本行撑高。
     prev_text_bottom: Option<f32>,
     last_char: char,
+    /// 本行是否已有「实字」（行尾禁则字符以外的可见内容）。整行只有《（「 这类
+    /// 标点时，禁则无处可让（挪下去只会让标点独占一行），只能破例留在行尾。
+    line_breakable: bool,
     run_text: String,
     run_len: usize,
     run_start: usize,
@@ -1030,9 +1136,183 @@ impl<'a> LineBuilder<'a> {
         self.run_w = 0.0;
     }
 
+    /// 把行尾那串行尾禁则字符（《（「 等）挪到下一行开头，返回是否挪动过。
+    ///
+    /// 行尾禁则字符后面必须再跟一个字，否则它就成了行尾。旧逻辑是允许后面那个
+    /// 字越界挂在行外，于是行尾比别的行多出一个整字，右边距看着对不齐。这里改成
+    /// 「追い出し」：把行尾那串标点一起挪到下一行，后一个字跟着排进去。整行除了
+    /// 这串标点没有别的字时不动——挪下去只会让标点独占一行，还不如留在行尾。
+    fn push_kinsoku_tail(&mut self) -> bool {
+        if !self.line_breakable {
+            return false;
+        }
+        let mut tail: Vec<char> = Vec::new();
+        let mut tail_style = String::new();
+        let mut tail_off = self.run_start + self.run_len;
+        loop {
+            // 先从当前 run 的尾部取：标点通常就排在 run 末
+            let run_last = if self.run_len > 0 {
+                self.run_text.chars().last()
+            } else {
+                None
+            };
+            if let Some(last) = run_last {
+                if !NO_END.contains(last) {
+                    break;
+                }
+                if tail_style.is_empty() {
+                    tail_style = self.run_style.clone();
+                }
+                let w = self.engine.char_width(&self.run_style, last);
+                self.run_text.pop();
+                self.run_len -= 1;
+                self.run_w -= w;
+                self.x -= w;
+                tail.push(last);
+                tail_off -= 1;
+                continue;
+            }
+            // run 空了，接着看已经收掉的最后一个 text cell（标点后紧接样式切换）
+            let cell_last = match self.cells.last() {
+                Some(c) if c.kind == CellKind::Text => c.text.chars().last(),
+                _ => None,
+            };
+            let last = match cell_last {
+                Some(c) => c,
+                None => break,
+            };
+            if !NO_END.contains(last) {
+                break;
+            }
+            let cell = match self.cells.last_mut() {
+                Some(c) => c,
+                None => break,
+            };
+            if tail_style.is_empty() {
+                tail_style = cell.style.clone();
+            }
+            let w = self.engine.char_width(&cell.style, last);
+            cell.text.pop();
+            cell.width -= w;
+            cell.end -= 1;
+            *cell.xs.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            tail_off = cell.end;
+            self.x -= w;
+            tail.push(last);
+            if cell.text.is_empty() {
+                self.cells.pop();
+            }
+        }
+        if tail.is_empty() {
+            return false;
+        }
+        tail.reverse();
+        self.flush_line(None, false);
+        // 标点排到新行开头，后面那个字跟着排进来
+        self.run_start = tail_off;
+        self.run_style = tail_style;
+        for ch in tail {
+            let w = self.engine.char_width(&self.run_style, ch);
+            self.run_text.push(ch);
+            self.run_len += 1;
+            self.run_w += w;
+            self.x += w;
+            self.last_char = ch;
+        }
+        true
+    }
+
+    /// 行首标点要往左挂出的量：按实测墨迹左缘算，最多半格。
+    ///
+    /// 《（「 这类全角标点的墨迹只占字身盒的右半（左半是空白），顶格排版时墨迹
+    /// 离左边距还有半格，整行看起来比别的行缩进了一截。把整行按墨迹左缘往外挪，
+    /// 墨迹就正好压在左边距上，与别的行的正文左缘对齐（悬挂标点，与 iBooks 同做法）。
+    /// 只对全角字符生效：半角字形墨迹本来就贴边，挪了反而参差。
+    fn hang_left(&self, cells: &[Cell]) -> Option<f32> {
+        let cell = cells.first()?;
+        if cell.kind != CellKind::Text {
+            return None;
+        }
+        let m = self.engine.styles.get(&cell.style)?;
+        let ch = cell
+            .text
+            .chars()
+            .find(|&c| !c.is_whitespace() && !crate::text::is_zero_w(c))?;
+        if !crate::text::is_wide(ch) {
+            return None;
+        }
+        let w = m.char_width(ch);
+        if w <= 0.0 {
+            return None;
+        }
+        let (left, _) = m.char_ink_x(ch);
+        // 墨迹左缘缩进超过四分之一格才挂：普通汉字两侧留白只有一两像素，不算缩进。
+        // 上限给到四分之三格：全角左引号「」的墨迹挤在字身盒右端，留白接近 0.65 格，
+        // 卡在半格会挂不到位，段首引号行就比别的行多缩进几个像素。
+        let dx = left.clamp(0.0, w * 0.75);
+        if dx > w * 0.25 {
+            Some(dx)
+        } else {
+            None
+        }
+    }
+
+    /// 两端对齐（均等割り）：把行尾余白均分进字与字之间的空隙，让本行墨迹顶到右边距。
+    ///
+    /// 全角字一格 1em，正文宽度通常不是 1em 的整数倍，行尾必然剩下一截（最多近一格），
+    /// 逐行看就是右边参差；行尾还挂着 》。 这类标点时又多出半格空白。中日文正文按惯例
+    /// 两端对齐（iBooks / iReader 都是这么排的），段落末行不拉——末行本来就不齐右。
+    fn justify(&self, cells: &mut [Cell], limit: f32) {
+        let end = match cells.last() {
+            Some(c) => c.x + c.width,
+            None => return,
+        };
+        let left = limit - end;
+        if left <= EPS {
+            return;
+        }
+        // 可拉伸的空隙数 = 字位总数 - 1：文本 cell 内部每字之间、cell 之间都算一处。
+        // 不能按 cell 个数算：一整行同一样式只成 1 个 cell，字间照样能拉。
+        let chars: usize = cells
+            .iter()
+            .map(|c| match c.kind {
+                CellKind::Text => c.text.chars().count(),
+                CellKind::Box => 1,
+            })
+            .sum();
+        let gaps = chars.saturating_sub(1);
+        if gaps == 0 {
+            return;
+        }
+        // 每处最多拉半格：短行（只有两三个字）或含大图的行不会被拉成散字。
+        let em = self.engine.char_width(self.default_style, '中');
+        let cap = if em > 0.0 { em * 0.5 } else { f32::MAX };
+        let per = (left / gaps as f32).min(cap);
+        if per <= 0.0 {
+            return;
+        }
+        let n_cells = cells.len();
+        let mut add = 0.0f32;
+        for (i, c) in cells.iter_mut().enumerate() {
+            c.x += add;
+            if c.kind == CellKind::Text {
+                let n = c.text.chars().count();
+                if n > 0 {
+                    c.stretch = per;
+                    c.width += per * (n as f32 - 1.0);
+                    add += per * (n as f32 - 1.0);
+                }
+            }
+            if i + 1 < n_cells {
+                add += per;
+            }
+        }
+    }
+
     /// 收掉当前行：有 cell 就成行，空行按 blank_at 记一个可点击偏移。
     /// `hard` 表示这行是被硬换行（`<br>` / 段落结束）收掉的，下一行属于新段落。
     fn flush_line(&mut self, blank_at: Option<usize>, hard: bool) {
+        self.line_breakable = false;
         self.flush_run();
         if self.cells.is_empty() {
             if blank_at.is_none() {
@@ -1170,7 +1450,34 @@ impl<'a> LineBuilder<'a> {
                 }
             }
         }
-        let extra_gap = (linespace * self.spacing - linespace).max(0.0);
+        // 行高 = 字身行高 × 行距。行距小于 1 时行高会低于字身行高：字身盒
+        // （ascent + descent）比字形墨迹高出一截，压到墨迹高度之前都不会叠字，
+        // 所以按本行墨迹高度兜底，1 以下既有真正的压缩，又不会把上下两行粘住。
+        let mut ink_h = 0.0f32;
+        for cell in &cells {
+            if cell.kind == CellKind::Box {
+                if let Some(b) = &cell.r#box {
+                    if b.kind == BoxKind::Ruby && !b.rt_text.is_empty() {
+                        ink_h = ink_h.max(self.ruby_band(&cell.style));
+                    }
+                }
+                continue;
+            }
+            if cell.text.is_empty() || cell.style.starts_with("latin") {
+                continue;
+            }
+            if let Some(m) = self.engine.styles.get(&cell.style) {
+                ink_h = ink_h.max(m.ink_ascent + m.ink_descent);
+            }
+        }
+        // 墨迹兜底高度只在本行真有墨迹时才生效；空行（段距）仍按字身行高缩放。
+        let ink_floor = if ink_h > 0.0 {
+            (ink_h + linespace * 0.06).min(linespace)
+        } else {
+            linespace
+        };
+        let line_h = (linespace * self.spacing).max(ink_floor);
+        let extra_gap = line_h - linespace;
         let half_gap = extra_gap / 2.0;
         let mut extra_top = half_gap;
         let extra_bottom = half_gap;
@@ -1262,6 +1569,19 @@ impl<'a> LineBuilder<'a> {
                 cell.bottom = bottom_edge;
             }
         }
+        // 行首挂出：行首是「）」。、」这类行首禁则字符时，整行按实测墨迹左缘
+        // 往外挪，让墨迹压在左边距上，与别的行的正文左缘对齐。
+        // 必须先于两端对齐算：左挂把整行左移后右缘短了半格，得由对齐补回来。
+        if let Some(dx) = self.hang_left(&cells) {
+            for c in &mut cells {
+                c.x -= dx;
+            }
+        }
+        // 两端对齐：段内自动换行的行把行尾余白均分到字间，墨迹顶到右边距。
+        // 段落末行不拉：末行本来就不齐右。
+        if !hard {
+            self.justify(&mut cells, self.limit);
+        }
         let mut emph_y = -1.0f32;
         let mut emph_r = 0.0f32;
         if let Some(flags) = &self.emph_flags {
@@ -1342,6 +1662,26 @@ impl<'a> LineBuilder<'a> {
         };
         let index = self.lines.len();
         let has_ink = !cells.is_empty();
+        // 墨迹上缘取本行所有墨迹的最高处：正文按 `y + extra_top`（行顶额外行距的下沿），
+        // 图片 / 分隔线这类原子盒被 `top_shift` 抬到行顶之上时，盒顶才是真正的墨迹上缘。
+        // 整页高的插图就属于后一种：盒顶在 `y + extra_top` 之上，盒底才是 `y + extra_top`
+        // 附近。早先一律记 `y + extra_top`，图片行被记成「墨迹贴着页底」，分页时页首
+        // 直接滚到图片下沿——第一张图整张跑到屏幕外，后面每页的切页位置也各偏一行。
+        let mut ink_top: Option<f32> = if has_ink { Some(y + extra_top) } else { None };
+        for c in &cells {
+            if c.kind != CellKind::Box {
+                continue;
+            }
+            if let Some(b) = &c.r#box {
+                // 注音行：`cell.top` 是注音墨迹上缘。注音带顶在「行顶 + 额外行距」之上，
+                // 不把它算进墨迹上缘，页首留白就量在正文墨迹上，注音行看着比别的行
+                // 更贴页顶（页底量的是基线，注音在上方，不受影响）。
+                let ruby = b.kind == BoxKind::Ruby && !b.rt_text.is_empty();
+                if b.height > 0.0 || ruby {
+                    ink_top = Some(ink_top.map_or(c.top, |v| v.min(c.top)));
+                }
+            }
+        }
         self.lines.push(Line {
             index,
             y_top: y,
@@ -1352,8 +1692,11 @@ impl<'a> LineBuilder<'a> {
             end,
             emph_y,
             emph_r,
-            ink_top: if has_ink { Some(y + extra_top) } else { None },
+            ink_top,
             ink_bottom,
+            // 由 `Layout::new` 统一补算（那时才知道下一行墨迹上缘）。
+            under_y: 0.0,
+            under_gap: 0.0,
         });
         y + height
     }
@@ -1380,12 +1723,16 @@ impl<'a> LineBuilder<'a> {
                 let st = self.style_at(i);
                 let w = self.box_width(&mut bx, &st, self.rt_style);
                 if !self.cells.is_empty() && self.x + w > self.limit + EPS {
-                    self.flush_line(None, false);
+                    // 行尾是行尾禁则字符时先把它挪到下一行，原子盒跟着排进去
+                    if !NO_END.contains(self.last_char) || !self.push_kinsoku_tail() {
+                        self.flush_line(None, false);
+                    }
                 }
                 let span = bx.span;
                 let cell = Cell::atomic(self.x, w, bx.offset, bx.offset + span, st, bx);
                 self.cells.push(cell);
                 self.x += w;
+                self.line_breakable = true;
                 i += span;
                 bi += 1;
                 continue;
@@ -1469,13 +1816,20 @@ impl<'a> LineBuilder<'a> {
                     while p < nxt {
                         let piece = self.text[p];
                         let w = self.engine.char_width(&st, piece);
-                        if (!self.cells.is_empty() || self.run_len > 0)
-                            && self.x + w > self.limit + EPS
-                            && !NO_START.contains(piece)
-                            && !NO_END.contains(self.last_char)
-                        {
-                            self.flush_run();
-                            self.flush_line(None, false);
+                        let has_content = !self.cells.is_empty() || self.run_len > 0;
+                        if has_content && self.x + w > self.limit + EPS {
+                            // 放不下的字一律整字挪到下一行，行首禁则字符也不例外：
+                            // 让 。》， 越界挂在行外（哪怕只挂出墨迹那半格），本行右缘
+                            // 就比别的行多出一截，与 iReader 逐行齐右的观感对不上。
+                            // iReader 的实测做法是纯贪心换行：放不下的标点直接落到
+                            // 下一行行首（截图里确有以 。，开头的行），行尾从不挂标点。
+                            // 行尾是《（「 这类行尾禁则字符时，先把这串标点挪到下一行
+                            // （追い出し），本字跟着排进去；挪不动（整行只有标点）才
+                            // 破例在标点后换行。
+                            if !NO_END.contains(self.last_char) || !self.push_kinsoku_tail() {
+                                self.flush_run();
+                                self.flush_line(None, false);
+                            }
                         }
                         if self.run_len > 0 && self.run_style != st {
                             self.flush_run();
@@ -1489,6 +1843,9 @@ impl<'a> LineBuilder<'a> {
                         self.run_w += w;
                         self.x += w;
                         self.last_char = piece;
+                        if !NO_END.contains(piece) {
+                            self.line_breakable = true;
+                        }
                         p += 1;
                     }
                     pos = nxt;
@@ -1514,25 +1871,32 @@ impl<'a> LineBuilder<'a> {
                     && self.x + w > self.limit + EPS
                 {
                     if piece.trim().is_empty() {
-                        self.flush_run();
-                        let end = pos + piece.chars().count();
-                        self.cells.push(Cell::text(
-                            self.x,
-                            w,
-                            pos,
-                            end,
-                            st.clone(),
-                            piece.clone(),
-                        ));
-                        self.x += w;
-                        self.flush_line(None, false);
-                        pos = nxt;
-                        continue;
-                    }
-                    let first = piece.chars().next().unwrap_or('\0');
-                    if !NO_START.contains(first) && !NO_END.contains(self.last_char) {
-                        self.flush_run();
-                        self.flush_line(None, false);
+                        // 行尾标点是行尾禁则字符时先把它挪到下一行，空白跟着排过去
+                        if !(NO_END.contains(self.last_char) && self.push_kinsoku_tail()) {
+                            // 行尾空白挂在行外（看不见，不占正文宽度）
+                            self.flush_run();
+                            let end = pos + piece.chars().count();
+                            self.cells.push(Cell::text(
+                                self.x,
+                                w,
+                                pos,
+                                end,
+                                st.clone(),
+                                piece.clone(),
+                            ));
+                            self.x += w;
+                            self.flush_line(None, false);
+                            pos = nxt;
+                            continue;
+                        }
+                    } else {
+                        let first = piece.chars().next().unwrap_or('\0');
+                        if !NO_START.contains(first)
+                            && (!NO_END.contains(self.last_char) || !self.push_kinsoku_tail())
+                        {
+                            self.flush_run();
+                            self.flush_line(None, false);
+                        }
                     }
                 }
                 if self.run_len > 0 && self.run_style != st {
@@ -1547,6 +1911,7 @@ impl<'a> LineBuilder<'a> {
                 self.run_w += w;
                 self.x += w;
                 self.last_char = piece.chars().last().unwrap_or('\0');
+                self.line_breakable = true;
                 pos = nxt;
             }
             i = j;
@@ -1645,6 +2010,33 @@ mod tests {
         assert!((cell.bottom - (line.baseline + 4.0)).abs() < 0.01);
         assert!((cell.top - (cell.bottom - 32.0)).abs() < 0.01);
         assert!((cell.width - 26.67).abs() < 0.01);
+    }
+
+    /// 整页高的插图当行首时，墨迹上缘必须是图框顶，而不是「行顶额外行距」的位置。
+    /// 图片盒被 `top_shift` 顶到行顶之上，盒顶才是真正的墨迹上缘；记错的话分页会把
+    /// 图片行当成「墨迹贴着页底」，页首滚到图下沿，整张图跑到屏幕外。
+    #[test]
+    fn full_page_image_ink_top_is_box_top() {
+        let mut img = InlineBox::image(0, "page.png", 700.0);
+        img.width = 570.0;
+        let lay = layout("\u{fffc}后续正文", vec![img], Vec::new());
+        let line = &lay.lines[0];
+        let cell = &line.cells[0];
+        let ink = line.ink_top.expect("图片行有墨迹");
+        assert!(
+            (ink - cell.top).abs() < 0.01,
+            "图片行墨迹上缘 {ink} 应等于图框顶 {}",
+            cell.top
+        );
+        // 图比正文高，行顶被顶到图框顶：页首按图框顶算，图顶正好落在页边距内。
+        let (h, pad) = (700.0f32, 15.0f32);
+        let tops = lay.page_tops(h, pad);
+        assert!(!tops.is_empty());
+        let img_y = cell.top - tops[0];
+        assert!(
+            (-0.01..=pad + 0.01).contains(&img_y),
+            "图框顶离页顶 {img_y}px，应落在页边距 {pad}px 内（超出即整张图被滚出屏幕）"
+        );
     }
 
     /// 注音盒抬高行顶：rt_top = baseline - 底字墨迹顶 - gap - 注音墨迹高。
@@ -1789,6 +2181,113 @@ mod tests {
         assert!(h < line.height, "选区高度应小于行高，不覆盖行距余量");
     }
 
+    /// 划线贴着字脚：中心线落在字形墨迹下缘之下 [`UNDERLINE_GAP`]，
+    /// 行距压到放不下时自动收回，不会压到下一行墨迹。
+    #[test]
+    fn underline_drops_into_line_gap() {
+        let text = "天地玄黄".repeat(20);
+        let chars: Vec<char> = text.chars().collect();
+        let engine = LayoutEngine::new(styles());
+        // 标准行距 1.4：字脚到下一行墨迹之间有一截空白，划线贴字脚画。
+        let lay = engine.layout(
+            &chars, &[], &[], 600.0, "base", "rt", 1.0, 15.0, 0.0, 1.4, 1.0, &[],
+        );
+        let line = &lay.lines[0];
+        let glyph_bottom = line.baseline + 4.0;
+        assert!(
+            (line.under_y - (glyph_bottom + UNDERLINE_GAP)).abs() < 0.01,
+            "划线中心应在墨迹下缘之下 {UNDERLINE_GAP}px，实际 {}",
+            line.under_y - glyph_bottom
+        );
+        let rects = lay.underline_rects_for_range(line.start, line.end);
+        let &(_, y, _, h) = rects.first().expect("整行划线应有矩形");
+        assert!(
+            (y + h - (glyph_bottom + UNDERLINE_GAP)).abs() < 0.01,
+            "矩形下缘就是划线中心线，应落在墨迹下缘之下 {UNDERLINE_GAP}px"
+        );
+        // 再紧的行距：字脚下方不足 UNDERLINE_CLEAR 时不再下移，直接贴字脚。
+        let tight = engine.layout(
+            &chars, &[], &[], 600.0, "base", "rt", 1.0, 15.0, 0.0, 0.9, 1.0, &[],
+        );
+        let t0 = &tight.lines[0];
+        assert!(
+            (t0.under_y - (t0.baseline + 4.0)).abs() < 0.01,
+            "行距压紧时划线应贴字脚，实际 {}",
+            t0.under_y - t0.baseline
+        );
+        let rects = tight.underline_rects_for_range(t0.start, t0.end);
+        let &(_, _, _, h) = rects.first().expect("整行划线应有矩形");
+        assert!(
+            (h - (4.0 + 16.0 * 0.88)).abs() < 0.01,
+            "不下移时矩形高度就是字身下缘到 0.88em 之上，实际 {h}"
+        );
+    }
+
+    /// 注音行的划线要一条连到底：相邻 cell 之间那份两端对齐的 stretch
+    /// 不能露成白缝（注音盒本身不参与拉伸，是最容易露缝的地方），
+    /// 行末也不能因为末字补了 stretch 而伸到版心外。
+    #[test]
+    fn ruby_underline_has_no_seams() {
+        let mut text = String::new();
+        let mut rubies = Vec::new();
+        for _ in 0..8 {
+            text.push_str("天地玄黄");
+            rubies.push(InlineBox::ruby(text.chars().count(), "茉莉花", "まつりか"));
+            text.push('\u{fffc}');
+            text.push_str("宇宙洪荒");
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let engine = LayoutEngine::new(styles());
+        let lay = engine.layout(
+            &chars, &rubies, &[], 600.0, "base", "rt", 1.0, 15.0, 0.0, 1.0, 1.0, &[],
+        );
+        for ln in &lay.lines {
+            let rects = lay.underline_rects_for_range(ln.start, ln.end);
+            if rects.is_empty() {
+                continue;
+            }
+            for w in rects.windows(2) {
+                let gap = w[1].0 - (w[0].0 + w[0].2);
+                assert!(
+                    gap.abs() < 0.01,
+                    "行 {} 的划线在 {} 处断开了 {gap}px",
+                    ln.index,
+                    w[0].0 + w[0].2
+                );
+            }
+            let right = rects.last().unwrap().0 + rects.last().unwrap().2;
+            assert!(
+                right <= 600.0 - 15.0 + 0.01,
+                "行 {} 的划线右缘 {right} 伸出了版心",
+                ln.index
+            );
+        }
+    }
+
+    /// 注音行的墨迹上缘要量到注音墨迹：页边距的含义是「墨迹到页边的距离」，
+    /// 漏掉注音，带注音的首行就会比其他页更贴页顶。
+    #[test]
+    fn ruby_ink_top_includes_annotation() {
+        let text = "\u{fffc}天地玄黄";
+        let lay = layout(text, vec![InlineBox::ruby(0, "天", "てん")], Vec::new());
+        let line = &lay.lines[0];
+        let cell = line
+            .cells
+            .iter()
+            .find(|c| c.r#box.as_ref().is_some_and(|b| b.kind == BoxKind::Ruby))
+            .expect("首行应有注音盒");
+        let ink_top = line.ink_top.expect("注音行有墨迹");
+        assert!(
+            (ink_top - cell.top).abs() < 0.01,
+            "墨迹上缘 {ink_top} 应等于注音墨迹上缘 {}",
+            cell.top
+        );
+        assert!(
+            ink_top < line.baseline - 16.0,
+            "墨迹上缘应高于底字墨迹上缘（注音没算进去）"
+        );
+    }
+
     /// 严格命中：只有字形覆盖的位置才算命中。
     /// 行尾余白、行首缩进之外、空行都不该返回偏移，否则整行只有头几个字
     /// 也能在后面一大片空白处长按唤出选词 / 划线浮窗。
@@ -1825,6 +2324,115 @@ mod tests {
     fn text_cells_stay_inside_width() {
         let text = "天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏闰余成岁律吕调阳".repeat(6);
         let lay = layout(&text, Vec::new(), Vec::new());
+        for line in &lay.lines {
+            for cell in &line.cells {
+                assert!(
+                    cell.x + cell.width <= 600.0 - 15.0 + 0.01,
+                    "cell 越界: x={} w={}",
+                    cell.x,
+                    cell.width
+                );
+            }
+        }
+    }
+
+    /// 带标点墨迹的样式表：模拟全角标点只占字身一半（《（ 偏右、》）。 偏左）。
+    fn styles_with_punct_ink() -> StyleMap {
+        let mut m = styles();
+        if let Some(base) = m.get_mut("base") {
+            base.set_ink_x_fn(|ch| match ch {
+                '《' | '（' => (8.0, 16.0),
+                '》' | '）' | '。' | '、' => (0.0, 8.0),
+                _ => (0.0, 16.0),
+            });
+        }
+        m
+    }
+
+    /// 行首《 要往左挂出半格：墨迹才与别的行正文左缘对齐（否则整行看着缩进半格）。
+    #[test]
+    fn line_start_open_punct_hangs_left() {
+        let lay = layout_with(
+            styles_with_punct_ink(),
+            "天地玄黄\n《宇宙洪荒",
+            Vec::new(),
+            Vec::new(),
+        );
+        let cell = &lay.lines[1].cells[0];
+        assert_eq!(cell.text.chars().next(), Some('《'));
+        assert!(
+            (cell.x - 7.0).abs() < 0.01,
+            "行首《 应左挂半格（字身起点 15 → 7），实际 x={}",
+            cell.x
+        );
+    }
+
+    /// 段内自动换行的行要两端对齐：行尾余白均分进字间，墨迹顶到右边距，
+    /// 否则每行都短一截，右边看着参差（全角字 1em 一格，正文宽度不是整数格）。
+    #[test]
+    fn wrapped_lines_end_flush_right() {
+        let text = "天地玄黄宇宙洪荒日月盈昃辰宿列张寒来暑往秋收冬藏闰余成岁律吕调阳".repeat(3);
+        let lay = layout(&text, Vec::new(), Vec::new());
+        let limit = 600.0 - 15.0;
+        assert!(lay.lines.len() > 2);
+        for (i, line) in lay.lines.iter().enumerate() {
+            if i + 1 == lay.lines.len() {
+                continue;
+            }
+            let last = line.cells.last().unwrap();
+            let end = last.x + last.width;
+            assert!(
+                (end - limit).abs() < 0.01,
+                "第 {i} 行右缘 {end} 没顶到右边距 {limit}"
+            );
+        }
+    }
+
+    /// 行尾放不下的标点一律整字落到下一行（iReader 的做法）：既不越界挂在行外，
+    /// 也不把末字字形右挂，本行照常两端对齐顶到右边距。
+    #[test]
+    fn line_end_punct_wraps_to_next_line() {
+        let text = format!("{}。{}", "天".repeat(35), "地".repeat(3));
+        let lay = layout_with(styles_with_punct_ink(), &text, Vec::new(), Vec::new());
+        let limit = 600.0 - 15.0;
+        let last = lay.lines[0].cells.last().unwrap();
+        assert_eq!(
+            last.text.chars().last(),
+            Some('天'),
+            "行尾 。 放不下就该整字挪到下一行"
+        );
+        assert!(
+            (last.x + last.width - limit).abs() < 0.01,
+            "本行应两端对齐顶到右边距: {}",
+            last.x + last.width
+        );
+        let next = &lay.lines[1].cells[0];
+        assert_eq!(
+            next.text.chars().next(),
+            Some('。'),
+            "下一行应以 。 开头（iReader 的贪心换行结果）"
+        );
+        for c in &lay.lines[0].cells {
+            assert!(
+                c.x + c.width <= limit + EPS,
+                "行内字身越过右边距: {} > {}",
+                c.x + c.width,
+                limit
+            );
+        }
+    }
+
+    /// 行尾《 不许越界挂着：连同后一个字一起挪到下一行（追い出し），
+    /// 否则行尾比别的行多出半格墨迹，右边距看着对不齐。
+    #[test]
+    fn line_end_open_punct_moves_to_next_line() {
+        let text = format!("{}{}{}", "天".repeat(34), "《", "地".repeat(3));
+        let lay = layout_with(styles_with_punct_ink(), &text, Vec::new(), Vec::new());
+        let l0 = &lay.lines[0];
+        assert_eq!(l0.cells.last().unwrap().text.chars().last(), Some('天'));
+        let l1 = &lay.lines[1];
+        assert_eq!(l1.cells[0].text.chars().next(), Some('《'));
+        assert_eq!(l1.cells[0].start, 34);
         for line in &lay.lines {
             for cell in &line.cells {
                 assert!(

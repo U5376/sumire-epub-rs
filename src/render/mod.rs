@@ -22,8 +22,8 @@ pub const H_SCALES: [f32; 6] = [1.45, 1.30, 1.18, 1.10, 1.04, 1.0];
 
 /// 单字墨迹缓存键：(字号位模式, 字符)。跨样式共享，同一字号只量一次。
 type CharInkKey = (u32, char);
-/// 单字墨迹缓存值：(上缘, 下缘)（相对基线，正值）。
-type CharInkMap = Arc<Mutex<HashMap<CharInkKey, (f32, f32)>>>;
+/// 单字墨迹缓存值：(上缘, 下缘, 左缘, 右缘)（前两者相对基线，后两者相对字身原点）。
+type CharInkMap = Arc<Mutex<HashMap<CharInkKey, (f32, f32, f32, f32)>>>;
 
 /// 弹注锚点（iReader 风格）的蓝色：文字与下划线同色。
 pub const NOTE_BLUE: [u8; 3] = [26, 106, 194];
@@ -616,13 +616,145 @@ fn pixmap_transform(sx: f32, sy: f32, x: f32, y: f32) -> (Transform, PixmapPaint
     (ts, pp)
 }
 
+/// 颜色亮度（0..1）：按感知权重算，用来判断底色 / 字色的深浅。
+fn luma(c: [u8; 3]) -> f32 {
+    (c[0] as f32 * 0.299 + c[1] as f32 * 0.587 + c[2] as f32 * 0.114) / 255.0
+}
+
+fn rgb_to_hsl(c: [u8; 3]) -> (f32, f32, f32) {
+    let r = c[0] as f32 / 255.0;
+    let g = c[1] as f32 / 255.0;
+    let b = c[2] as f32 / 255.0;
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    if max - min < 1e-5 {
+        return (0.0, 0.0, l);
+    }
+    let d = max - min;
+    let s = if l > 0.5 {
+        d / (2.0 - max - min)
+    } else {
+        d / (max + min)
+    };
+    let h = if max == r {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    (h * 60.0, s, l)
+}
+
+fn hsl_to_rgb(h: f32, s: f32, l: f32) -> [u8; 3] {
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    let chan = |t: f32| -> f32 {
+        let t = if t < 0.0 {
+            t + 1.0
+        } else if t > 1.0 {
+            t - 1.0
+        } else {
+            t
+        };
+        if t < 1.0 / 6.0 {
+            p + (q - p) * 6.0 * t
+        } else if t < 0.5 {
+            q
+        } else if t < 2.0 / 3.0 {
+            p + (q - p) * (2.0 / 3.0 - t) * 6.0
+        } else {
+            p
+        }
+    };
+    let to_u8 = |v: f32| (v * 255.0).round().clamp(0.0, 255.0) as u8;
+    let hh = h / 360.0;
+    [
+        to_u8(chan(hh + 1.0 / 3.0)),
+        to_u8(chan(hh)),
+        to_u8(chan(hh - 1.0 / 3.0)),
+    ]
+}
+
+/// 字色 / 底色的 HSL 亮度分量（原版 `Util.rgb2hsl` 的第 3 项）。
+fn hsl_l(c: [u8; 3]) -> f32 {
+    (c[0].max(c[1]).max(c[2]) as f32 + c[0].min(c[1]).min(c[2]) as f32) / 510.0
+}
+
+/// iReader 的划线亮度适配系数：原版 `Config_Read.isNightMode` 里算出来喂给
+/// `HighLighter.setColorLightPercent` 的那个值（`HighLighter.mColorLightPercent`）：
+/// * 夜间主题：字色亮度的一半，不低于 0.1（夜里的字本来就压暗，划线跟着暗）；
+/// * 日间带底图：不调，保持原色，免得颜色被底图吃掉；
+/// * 日间纯色底、底色亮度 < 0.4（深底）：同样不调；
+/// * 其余日间纯色浅底：把亮度归到「字色 / 底色里较亮的那个的一半」，
+///   四支笔在浅底上的明度因此被拉齐，这就是原版观感的来源。
+fn hl_light_percent(th: &theme::Theme) -> f32 {
+    let lf = hsl_l(th.fg);
+    if th.night {
+        return (lf * 0.5).max(0.1);
+    }
+    if th.bg_img.is_some() {
+        return 0.0;
+    }
+    let lb = hsl_l(th.bg);
+    if lb < 0.4 {
+        return 0.0;
+    }
+    (lf.max(lb) * 0.5).max(0.1)
+}
+
+/// 划线在某个主题下的实际颜色：原版 `changeColorByLight` 只把 HSL 的亮度
+/// 整个换成适配系数，色相与饱和度原样保留 —— 同一支笔在任何主题下都是
+/// 「同一个色，只是明暗不同」，观感才和原版对得上。
+pub fn hl_color_for(th: &theme::Theme, base: [u8; 3]) -> [u8; 3] {
+    let pct = hl_light_percent(th);
+    if pct <= 0.0 {
+        return base;
+    }
+    let (h, s, _) = rgb_to_hsl(base);
+    hsl_to_rgb(h, s, pct)
+}
+
 /// 有笔记划线的尾端标识矩形（未缩放排版坐标）：(x, y, 宽, 高)。
-/// 标识是「接着划线继续画的一小段线条」，贴在划线最后一行的下划线上，
-/// 因此看起来是一条连续的线，而不是另贴上去的方块。
+/// 样式照 iReader 7.4 的 `shape_mark_*.xml` + `mark_point.png`：接在划线末端的
+/// 一枚圆角标签，里面点三个白点，表示这段划线挂着笔记。
+/// 原版量出来是 25dip × 11dip、圆角 2dip，点径 2.7dip、点距 4.7dip、纯白 #f6f6f6，
+/// 这里按排版单位等比照抄（排版单位 ≈ dip，正文 16 号字时基本 1:1）。
+/// 水平方向整体落在划线区间**内部**（右缘与划线右缘对齐），不往划线末端之外伸：
+/// 标记算划线自己的一部分，超出划线末端会看着像另贴了一块。
+/// 竖直方向**以划线中心线为轴上下居中**：线从标记正中间穿过去，和原版一致。
+/// 这要求划线本身离字脚够远（[`crate::layout::UNDERLINE_GAP`] 就是按这枚标记的
+/// 半高 5.5px + 0.5px 空隙反推的），所以标记上缘正好落在本行字脚之下。
+/// 行距压紧、划线被收回贴住字脚时空档不够，标记整体下移到上缘贴住字脚为止
+/// （宁可吊在线的下方，也不顶进本行字形）。尺寸固定，不因下行是注音或空档变窄而收窄。
 /// 绘制端与命中测试共用同一套几何，避免点不中。
+pub const NOTE_BADGE_W: f32 = 25.0;
+pub const NOTE_BADGE_H: f32 = 11.0;
+/// 标记里三个点的半径与点间距，按标记高度的比例给：改标记高度时点阵等比跟随。
+/// 原版量出来是点径 2.7dip、点距 4.7dip（比例 0.12 / 0.425），缩在 11 高的胶囊里
+/// 偏小偏挤，看着像糊成一团；这里放大到点径约 3.7、点距约 6.0，三点分明、留白匀称。
+pub const NOTE_BADGE_DOT_R: f32 = 0.17;
+pub const NOTE_BADGE_DOT_STEP: f32 = 0.55;
+/// 标记四角的圆角半径（未缩放排版像素）：原版 2dip，收得很轻。
+pub const NOTE_BADGE_RADIUS: f32 = 2.0;
+
+/// 波浪 / 点线两种划线样式与直线同粗：笔宽直接用划线粗细 `t`，
+/// 振幅与点径按 `t` 的比例给，改划线粗细时三种样式一起变，不会一个粗一个细。
+pub const UNDERLINE_WAVE_AMP: f32 = 0.7;
+/// 波浪笔宽按划线粗细的比例给：波浪本身有起伏，跟直线一样粗会显得厚重。
+pub const UNDERLINE_WAVE_W: f32 = 0.65;
+/// 波浪的一个「半波」长度（相对划线粗细）：给得越大锯齿越稀、起伏越平缓。
+pub const UNDERLINE_WAVE_STEP: f32 = 2.8;
+pub const UNDERLINE_DOT_R: f32 = 0.5;
+pub const UNDERLINE_DOT_STEP: f32 = 2.6;
+
 pub fn note_badge_rect(
     layout: &dyn Geom,
-    max_right: f32,
     a: usize,
     b: usize,
 ) -> Option<(f32, f32, f32, f32)> {
@@ -631,31 +763,76 @@ pub fn note_badge_rect(
     }
     let rects = layout.underline_rects_for_range(a, b);
     let &(x, y, w, h) = rects.last()?;
+    // 划线矩形下缘就是划线中心线（下移量已算在矩形里，与绘制端同一口径）。
     let uy = y + h;
-    let room = (max_right - (x + w)).max(6.0);
-    let len = 14.0f32.min(room).max(6.0);
-    let th = 3.2f32;
-    // 起点紧接划线末字，不留缝隙：标记是划线往右的延续，不是另贴一块。
-    // 纵向与划线落笔处对齐（划线绘制端在底边下方 0.6px 处），
-    // 这样标记中心与线条重合，看上去是一整条连续的线。
-    Some((x + w, uy + 0.6 - th * 0.5, len, th))
+    // 划线终点在 `b - 1`，先定位它所在的行。
+    let lines = layout.lines();
+    let li = lines.iter().position(|l| l.start < b && b - 1 < l.end)?;
+    // 上边界是本行实测字脚：`under_gap` 就是划线到墨迹下缘的距离。
+    let ink_bottom = uy - lines[li].under_gap;
+    let next = lines[li + 1..].iter().find(|l| l.ink_top.is_some());
+    // 尺寸固定：下行是注音（注音带压在行顶那一层）时也不收窄——缩小只会变成一个
+    // 看不出内容的小点，固定尺寸反而更接近原版。
+    let bh = NOTE_BADGE_H;
+    // 以划线中心线为轴上下居中；上方空档不够（行距压紧把划线收回到字脚上）时
+    // 整体下移，上缘顶到本行字脚为止，绝不压进本行字形。
+    let mut by = (uy - bh * 0.5).max(ink_bottom);
+    // 下行墨迹还在划线下方时，再夹一次下缘；下行墨迹已经越过划线（极限压紧叠字）
+    // 就没有可让的空间，保持「贴本行字脚」优先。
+    if let Some(top) = next.and_then(|l| l.ink_top) {
+        if top - bh > ink_bottom {
+            by = by.min(top - bh);
+        }
+    }
+    // 宽度不超过划线本身（很短的划线就整条铺满），不随高度变化。
+    let bw = NOTE_BADGE_W.min(w).max(1.0);
+    // 标签右缘与划线右缘对齐。
+    let xx = x + w - bw;
+    Some((xx, by, bw, bh))
 }
 
-/// 波浪划线路径：按 4px 周期在基线上下起伏（振幅由调用方按渲染倍率给出）。
-fn wave_path(x0: f32, x1: f32, y: f32, amp: f32) -> Option<Path> {
-    if x1 - x0 < 1.0 {
+/// 波浪划线路径：在基线上下交替起伏，`amp` 为振幅、`step` 为一个半波的长度。
+/// 用二次曲线在峰谷之间过渡，比折线少一层硬角，起伏看着平缓。
+fn wave_path(x0: f32, x1: f32, y: f32, amp: f32, step: f32) -> Option<Path> {
+    if x1 - x0 < 1.0 || step <= 0.0 {
         return None;
     }
-    let step = 4.0f32;
     let mut pb = PathBuilder::new();
     pb.move_to(x0, y);
     let mut x = x0;
     let mut up = true;
     while x < x1 {
-        x = (x + step).min(x1);
-        pb.line_to(x, if up { y - amp } else { y + amp });
+        let nx = (x + step).min(x1);
+        let ty = if up { y - amp } else { y + amp };
+        // 控制点放在两端之间的中点、峰谷高度上：曲线在端点处仍保持水平，
+        // 峰谷不会是尖角，锯齿感自然淡掉。
+        pb.quad_to(x + (nx - x) * 0.5, ty, nx, y);
+        x = nx;
         up = !up;
     }
+    pb.finish()
+}
+
+/// 圆角矩形路径：四个角各用一个二次曲线收角。`r` 超过半宽 / 半高时自动收成胶囊。
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let r = r.clamp(0.0, w.min(h) * 0.5);
+    if r <= 0.0 {
+        return Some(PathBuilder::from_rect(tiny_skia::Rect::from_xywh(x, y, w, h)?));
+    }
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(x + w - r, y);
+    pb.quad_to(x + w, y, x + w, y + r);
+    pb.line_to(x + w, y + h - r);
+    pb.quad_to(x + w, y + h, x + w - r, y + h);
+    pb.line_to(x + r, y + h);
+    pb.quad_to(x, y + h, x, y + h - r);
+    pb.line_to(x, y + r);
+    pb.quad_to(x, y, x + r, y);
+    pb.close();
     pb.finish()
 }
 
@@ -825,35 +1002,44 @@ impl Renderer {
             m.set_ink(ink_asc, ink_desc);
             let ink_fonts = self.fonts.clone();
             let ink_cache = char_ink.clone();
-            m.set_ink_fn(move |t: &str| {
-                let mut a = 0.0f32;
-                let mut d = 0.0f32;
-                for ch in t.chars() {
-                    if ch.is_whitespace() || is_zero_w(ch) {
-                        continue;
-                    }
+            // 同一字形的墨迹上下缘与左右缘一次量出、共用缓存：排版端按竖向
+            // （注音带）与横向（行首标点挂出）分别取用，量字只跑一次。
+            let bounds: Arc<dyn Fn(char) -> (f32, f32, f32, f32) + Send + Sync> =
+                Arc::new(move |ch: char| {
                     let key = (p.to_bits(), ch);
-                    let (ca, cd) = {
-                        let mut g = ink_cache.lock().unwrap_or_else(|e| e.into_inner());
-                        match g.get(&key) {
-                            Some(v) => *v,
-                            None => {
-                                let v = ink_fonts
-                                    .outline_at(p, ch)
-                                    .map(|q| {
-                                        let b = q.bounds();
-                                        (-b.top(), b.bottom())
-                                    })
-                                    .unwrap_or((0.0, 0.0));
-                                g.insert(key, v);
-                                v
-                            }
+                    let mut g = ink_cache.lock().unwrap_or_else(|e| e.into_inner());
+                    if let Some(v) = g.get(&key) {
+                        return *v;
+                    }
+                    let v = ink_fonts
+                        .outline_at(p, ch)
+                        .map(|q| {
+                            let b = q.bounds();
+                            (-b.top(), b.bottom(), b.left(), b.right())
+                        })
+                        .unwrap_or((0.0, 0.0, 0.0, 0.0));
+                    g.insert(key, v);
+                    v
+                });
+            m.set_ink_fn({
+                let bounds = bounds.clone();
+                move |t: &str| {
+                    let mut a = 0.0f32;
+                    let mut d = 0.0f32;
+                    for ch in t.chars() {
+                        if ch.is_whitespace() || is_zero_w(ch) {
+                            continue;
                         }
-                    };
-                    a = a.max(ca);
-                    d = d.max(cd);
+                        let (ca, cd, _, _) = bounds(ch);
+                        a = a.max(ca);
+                        d = d.max(cd);
+                    }
+                    (a, d)
                 }
-                (a, d)
+            });
+            m.set_ink_x_fn(move |ch: char| {
+                let (_, _, l, r) = bounds(ch);
+                (l, r)
             });
             map.insert(name.clone(), m);
         }
@@ -1062,8 +1248,8 @@ impl Renderer {
         if !fr.highlights.is_empty() {
             let mut paint = Paint::default();
             paint.anti_alias = true;
-            // 划线粗细：渲染缩放 + 1 个像素，既压得住字脚又不至于太细。
-            let t = s.max(1.0) + 1.0;
+            // 划线粗细：渲染缩放 + 2 个像素，既压得住字脚又不至于太细。
+            let t = s.max(1.0) + 1.5;
             for &(a, b, color, style, has_note) in fr.highlights {
                 let (ca, cb) = match vis_offsets {
                     Some((lo, hi)) => (a.max(lo), b.min(hi)),
@@ -1072,21 +1258,44 @@ impl Renderer {
                 if cb <= ca {
                     continue;
                 }
+                // 落笔前按主题适配亮度：原版只换 HSL 的亮度分量，
+                // 夜间压暗、浅底归一，带底图 / 深底保持原色（见 `hl_light_percent`）。
+                let color = hl_color_for(&fr.theme, color);
                 paint.set_color(Color::from_rgba8(color[0], color[1], color[2], 255));
                 let rects = fr.layout.underline_rects_for_range(ca, cb);
-                for &(x, y, w, h) in &rects {
-                    // 划线贴字形下缘（与 ruby 行同一口径）再留一点空隙，不压字脚。
-                    let uy = (y - fr.scroll + h) * s + 0.6 * s;
+                // 有笔记的划线：尾端接一枚圆角标签，里面点三个点（iReader 样式）。
+                // 只有划线终点就落在本页时才画标记，免得标记跑到邻页页底。
+                // 先算出标记位置：波浪 / 点线不许画进标记底下，否则标记边缘的抗锯齿
+                // 会把线从缝里透出来一点，看着像线「穿出」了标记。
+                let badge = if has_note && vis_offsets.map_or(true, |(_, hi)| b <= hi) {
+                    note_badge_rect(fr.layout, ca, cb)
+                } else {
+                    None
+                };
+                let last = rects.len().saturating_sub(1);
+                for (i, &(x, y, w, h)) in rects.iter().enumerate() {
+                    // 矩形下缘就是划线的中心线（下移量已在排版里算进矩形高度）。
+                    let uy = (y - fr.scroll + h) * s;
                     let x0 = x * s;
-                    let x1 = (x + w) * s;
+                    let mut x1 = (x + w) * s;
+                    // 最后一段到标记左缘为止：标记本身就是划线的收尾，线画到标记里
+                    // 只是被盖住，露出的边角反而像线没画齐。
+                    if i == last {
+                        if let Some((bx, _, _, _)) = badge {
+                            x1 = x1.min((bx * s).max(x0));
+                        }
+                    }
                     match style {
                         1 => {
-                            if let Some(path) = wave_path(x0, x1, uy, 1.1 * s) {
+                            // 波浪笔宽比直线细一点、半波拉长：起伏平缓，不糊成一条带。
+                            let amp = (t * UNDERLINE_WAVE_AMP).max(0.8);
+                            let step = (t * UNDERLINE_WAVE_STEP).max(4.0);
+                            if let Some(path) = wave_path(x0, x1, uy, amp, step) {
                                 pm.stroke_path(
                                     &path,
                                     &paint,
                                     &Stroke {
-                                        width: (t * 0.65).max(1.0),
+                                        width: (t * UNDERLINE_WAVE_W).max(1.0),
                                         ..Default::default()
                                     },
                                     Transform::identity(),
@@ -1095,8 +1304,9 @@ impl Renderer {
                             }
                         }
                         2 => {
-                            let r = (t * 0.8).max(0.8);
-                            let step = (t * 2.4).max(3.0);
+                            // 点径 = 划线粗细的一半半径（直径与线同粗），点距按粗细比例给。
+                            let r = (t * UNDERLINE_DOT_R).max(0.8);
+                            let step = (t * UNDERLINE_DOT_STEP).max(r * 1.7);
                             let mut cx = x0 + r;
                             while cx + r <= x1 {
                                 if let Some(c) = PathBuilder::from_circle(cx, uy, r) {
@@ -1112,28 +1322,57 @@ impl Renderer {
                             }
                         }
                         _ => {
-                            if let Some(r) = tiny_skia::Rect::from_xywh(x0, uy, x1 - x0, t) {
+                            // 直线以 `uy` 为轴上下各半，波浪 / 点线的中线也落在这里。
+                            if let Some(r) = tiny_skia::Rect::from_xywh(
+                                x0,
+                                uy - t * 0.5,
+                                x1 - x0,
+                                t,
+                            ) {
                                 pm.fill_rect(r, &paint, Transform::identity(), None);
                             }
                         }
                     }
                 }
-                // 有笔记的划线：接着划线尾端再画一小段线，与划线连成一条，
-                // 只在末尾加一个很小的圆点，不遮挡正文。
-                // 只有划线终点就落在本页时才画标记，免得标记跑到邻页页底。
-                if has_note && vis_offsets.map_or(true, |(_, hi)| b <= hi) {
-                    if let Some((x, y, w, h)) =
-                        note_badge_rect(fr.layout, fr.width as f32 / s, ca, cb)
-                    {
-                        let bx = x * s;
-                        let by = (y - fr.scroll) * s;
-                        let bw = w * s;
-                        let bh = h * s;
-                        if let Some(r) = tiny_skia::Rect::from_xywh(bx, by, bw, bh) {
-                            pm.fill_rect(r, &paint, Transform::identity(), None);
-                        }
-                        if let Some(c) = PathBuilder::from_circle(bx + bw, by + bh * 0.5, bh * 1.3) {
-                            pm.fill_path(&c, &paint, FillRule::Winding, Transform::identity(), None);
+                // 有笔记的划线：尾端接一枚圆角标签，里面点三个点（iReader 样式）。
+                if let Some((x, y, w, h)) = badge {
+                    let bx = x * s;
+                    let by = (y - fr.scroll) * s;
+                    let bw = w * s;
+                    let bh = h * s;
+                    // 圆角标签以划线中心线为轴上下居中：线从标记正中间穿过去。
+                    if let Some(path) = rounded_rect_path(bx, by, bw, bh, NOTE_BADGE_RADIUS * s) {
+                        pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+                    }
+                    // 三个点：原版 `mark_point.png` 是固定的 #f6f6f6 白点，
+                    // 只有用户自己挑的极浅色才换成深灰，免得白点糊成一片。
+                    let luma = luma(color);
+                    let mut dot = Paint {
+                        anti_alias: true,
+                        ..Paint::default()
+                    };
+                    dot.set_color(if luma > 0.72 {
+                        Color::from_rgba8(70, 70, 70, 255)
+                    } else {
+                        Color::from_rgba8(0xF6, 0xF6, 0xF6, 255)
+                    });
+                    let dr = (bh * NOTE_BADGE_DOT_R).max(0.7);
+                    // 点距放大后，极短划线的小胶囊可能装不下三点：按胶囊实际宽度
+                    // 收一下步长，保证最外侧的点仍留在胶囊里（圆角内还留一点余量）。
+                    let room = (bw * 0.5 - dr - 1.0).max(0.0);
+                    let step = (bh * NOTE_BADGE_DOT_STEP).max(dr * 1.7).min(room);
+                    let cy = by + bh * 0.5;
+                    let cx = bx + bw * 0.5;
+                    for k in -1i32..=1 {
+                        let px = cx + step * k as f32;
+                        if let Some(c) = PathBuilder::from_circle(px, cy, dr) {
+                            pm.fill_path(
+                                &c,
+                                &dot,
+                                FillRule::Winding,
+                                Transform::identity(),
+                                None,
+                            );
                         }
                     }
                 }
@@ -1245,7 +1484,7 @@ impl Renderer {
                             blit_mask(pm, &m, pen, y, ink, bg);
                         }
                     }
-                    x += self.fonts.advance_at(px, ch);
+                    x += self.fonts.advance_at(px, ch) + cell.stretch;
                 }
             }
         }
@@ -1394,7 +1633,7 @@ impl Renderer {
                             pm.fill_path(&p, &paint, FillRule::Winding, Transform::identity(), None);
                         }
                     }
-                    x += self.fonts.advance_at(px, ch);
+                    x += self.fonts.advance_at(px, ch) + cell.stretch;
                 }
             }
         }
@@ -2057,5 +2296,78 @@ mod store_tests {
         let (bytes, n) = s.usage();
         assert_eq!(bytes, 4 << 20);
         assert_eq!(n, 2);
+    }
+}
+
+#[cfg(test)]
+mod hl_tests {
+    use super::*;
+
+    const PENS: [[u8; 3]; 4] = [
+        [0xFF, 0x72, 0x00],
+        [0x56, 0xBB, 0x36],
+        [0x42, 0xA9, 0xF1],
+        [0xA4, 0x5F, 0xDF],
+    ];
+
+    /// 色相、饱和度一支笔在任何主题下都不许漂移：原版只换 HSL 的亮度。
+    #[test]
+    fn hl_keeps_hue_and_saturation() {
+        let mut themes: Vec<theme::Theme> = theme::DAY.to_vec();
+        themes.extend(theme::NIGHT.iter().copied());
+        for th in themes {
+            for pen in PENS {
+                let (h0, s0, _) = rgb_to_hsl(pen);
+                let out = hl_color_for(&th, pen);
+                let (h1, s1, _) = rgb_to_hsl(out);
+                // 极暗的夜间划线量化误差会放大，容差按 8 位色阶给。
+                let dh = (h0 - h1).abs().min(360.0 - (h0 - h1).abs());
+                assert!(dh < 6.0, "{} 上 {pen:?} 色相漂了 {dh}", th.name);
+                assert!((s0 - s1).abs() < 0.1, "{} 上 {pen:?} 饱和度漂了", th.name);
+            }
+        }
+    }
+
+    /// 浅底纯色主题：亮度被归到「较亮那项的一半」，四支笔明度因此拉齐。
+    #[test]
+    fn hl_light_paper_normalizes_lightness() {
+        let th = theme::get(0); // 浅色：白底 #222 字
+        assert!((hl_light_percent(&th) - 0.5).abs() < 1e-3);
+        for pen in PENS {
+            let out = hl_color_for(&th, pen);
+            assert!(
+                (hsl_l(out) - 0.5).abs() < 0.01,
+                "{} 上 {pen:?} 亮度没归到 0.5：{out:?}",
+                th.name
+            );
+        }
+    }
+
+    /// 带底图的日间主题与深底主题一律不动原色，免得被底图吃掉。
+    #[test]
+    fn hl_keeps_raw_color_on_image_and_dark_paper() {
+        let paper = theme::DAY.iter().find(|t| t.name == "羊皮纸").unwrap();
+        assert_eq!(hl_light_percent(paper), 0.0);
+        let dark = theme::custom([0x20, 0x20, 0x20], [0xE0, 0xE0, 0xE0]);
+        assert_eq!(hl_light_percent(&dark), 0.0);
+        for pen in PENS {
+            assert_eq!(hl_color_for(paper, pen), pen);
+            assert_eq!(hl_color_for(&dark, pen), pen);
+        }
+    }
+
+    /// 夜间主题：亮度压到字色的一半，划线必须明显比日间暗。
+    #[test]
+    fn hl_night_dims_to_half_fg_lightness() {
+        let th = theme::night(0); // 深色：底 #1E1E1E / 字 #D4D4D4
+        let pct = hl_light_percent(&th);
+        assert!((pct - 0.4157).abs() < 1e-2, "夜间亮度系数 {pct}");
+        for pen in PENS {
+            let out = hl_color_for(&th, pen);
+            assert!(hsl_l(out) <= 0.43, "{} 上 {pen:?} 没压暗：{out:?}", th.name);
+        }
+        // 夜间主题最暗的「省电」（字 #222222）会撞到 0.1 的下限。
+        let dim = theme::night(7);
+        assert!((hl_light_percent(&dim) - 0.1).abs() < 1e-3);
     }
 }

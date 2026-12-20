@@ -11,6 +11,8 @@ use crate::text::{is_wide, is_zero_w};
 pub type MeasureFn = Box<dyn Fn(&str) -> f32 + Send>;
 /// 按字符串量取字形墨迹 (上缘, 下缘)（相对基线，均为正值）。
 pub type InkFn = Box<dyn Fn(&str) -> (f32, f32) + Send>;
+/// 按单字量取字形墨迹横向范围 (左缘, 右缘)（相对字身原点）。
+pub type InkXFn = Box<dyn Fn(char) -> (f32, f32) + Send>;
 
 /// 样式名 -> 度量。引擎与版面共享同一份（宽度缓存跨章/跨窗口复用）。
 pub type StyleMap = HashMap<String, StyleMetrics>;
@@ -31,6 +33,9 @@ pub struct StyleMetrics {
     /// 按实际字符串量墨迹（渲染端提供；缺失时退回采样的 ink_ascent / ink_descent）。
     ink_fn: Option<InkFn>,
     ink_cache: RefCell<HashMap<String, (f32, f32)>>,
+    /// 按单字量墨迹横向范围（渲染端提供；缺失时退回整格字身）。
+    ink_x_fn: Option<InkXFn>,
+    ink_x_cache: RefCell<HashMap<char, (f32, f32)>>,
     pub char_w: RefCell<HashMap<char, f32>>,
     pub str_w: RefCell<HashMap<String, f32>>,
     /// 全角字宽一致性探测结果（预填缓存用；Rust 端当前按需量宽，保留字段供后续加速）。
@@ -58,6 +63,8 @@ impl StyleMetrics {
             measure_fn: Box::new(measure),
             ink_fn: None,
             ink_cache: RefCell::new(HashMap::new()),
+            ink_x_fn: None,
+            ink_x_cache: RefCell::new(HashMap::new()),
             char_w: RefCell::new(HashMap::new()),
             str_w: RefCell::new(HashMap::new()),
             wide_ok: RefCell::new(None),
@@ -103,6 +110,37 @@ impl StyleMetrics {
             (if a > 0.0 { a } else { self.ink_ascent }, d)
         };
         self.ink_cache.borrow_mut().insert(text.to_string(), v);
+        v
+    }
+
+    /// 写入「按单字量墨迹横向范围」的实现（渲染端持有字体，排版端只能通过这个闭包问）。
+    pub fn set_ink_x_fn(&mut self, f: impl Fn(char) -> (f32, f32) + Send + 'static) {
+        self.ink_x_fn = Some(Box::new(f));
+        self.ink_x_cache.borrow_mut().clear();
+    }
+
+    /// 单字墨迹的横向范围 (左缘, 右缘)，相对字身原点。
+    ///
+    /// 全角标点的墨迹只占字身一半（《（ 墨迹偏右、）》。墨迹偏左），排版要靠
+    /// 实测值把行首的标点往左挂出半格，墨迹才与正文左缘对齐；行尾不挂，放不下的标点
+    /// 整字落到下一行。量不出字形（或渲染端没给实现）时退回整格字身，挂出量为 0。
+    pub fn char_ink_x(&self, ch: char) -> (f32, f32) {
+        if let Some(v) = self.ink_x_cache.borrow().get(&ch) {
+            return *v;
+        }
+        let w = self.char_width(ch);
+        let v = match &self.ink_x_fn {
+            Some(f) => {
+                let (l, r) = f(ch);
+                if r <= l {
+                    (0.0, w)
+                } else {
+                    (l, r)
+                }
+            }
+            None => (0.0, w),
+        };
+        self.ink_x_cache.borrow_mut().insert(ch, v);
         v
     }
 

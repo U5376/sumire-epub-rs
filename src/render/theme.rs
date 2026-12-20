@@ -20,6 +20,8 @@ pub struct Theme {
     pub name: &'static str,
     /// 是否为深色系（界面控件用 egui 的 dark / light 视觉风格）。
     pub dark: bool,
+    /// 是否夜间主题（对应原版 `NightMode` 开关，划线亮度适配要按它分支）。
+    pub night: bool,
     pub bg: [u8; 3],
     pub fg: [u8; 3],
     pub rt_fg: [u8; 3],
@@ -49,6 +51,7 @@ const fn day(
     Theme {
         name,
         dark,
+        night: false,
         bg,
         fg,
         // 注音 / 页眉页脚小字：只比正文略淡一档（压向底色 1/5），
@@ -70,6 +73,7 @@ const fn mk_night(name: &'static str, bg: [u8; 3], fg: [u8; 3]) -> Theme {
     Theme {
         name,
         dark: true,
+        night: true,
         bg,
         fg,
         rt_fg: mix(fg, bg, 4, 5),
@@ -101,29 +105,33 @@ const PAPER: BgImg = BgImg {
     tile: false,
 };
 
-/// 日间主题（`theme_bg*.xml` 原样取值），末尾补回原来的「浅色」纯色主题。
-/// 深色系主题一律归到夜间主题表（见 `NIGHT` 末尾的「深色」）。
+/// 日间主题（`theme_bg*.xml` 原样取值）。
+/// 色卡顺序按「最常用在前」排：浅色（纯白底）打头，其余底图 / 护眼系依次往后。
+/// 深色系主题一律归到夜间主题表（见 `NIGHT` 开头的「深色」）。
 pub static DAY: [Theme; 8] = [
-    // 苍劲：DayBgColor #393430 / DayFontColor #95938F / bg1.png
-    day("苍劲", true, [0x39, 0x34, 0x30], [0x95, 0x93, 0x8F], Some(BG1)),
+    // 浅色（SPEC §8.10 原值）：纯白底 + 近黑字，最干净的阅读底色
+    day("浅色", false, [0xFF, 0xFF, 0xFF], [0x22, 0x22, 0x22], None),
     // 空灵：DayBgColor #F5F4F0 / DayFontColor #3D3D3D（原版 DayUseBgImg=false）
     day("空灵", false, [0xF5, 0xF4, 0xF0], [0x3D, 0x3D, 0x3D], None),
-    // 海蓝：DayBgColor #001D29 / DayFontColor #637079 / bg3.png
-    day("海蓝", true, [0x00, 0x1D, 0x29], [0x63, 0x70, 0x79], Some(BG3)),
-    // 书香：DayBgColor #000000 / DayFontColor #3A342B / bg5.png（底色被底图盖住）
-    day("书香", false, [0x00, 0x00, 0x00], [0x3A, 0x34, 0x2B], Some(BG5)),
     // 护眼：DayBgColor #CCE8CF / DayFontColor #333333
     day("护眼", false, [0xCC, 0xE8, 0xCF], [0x33, 0x33, 0x33], None),
     // 羊皮纸：DayBgColor #D2C5A2 / DayFontColor #3A342B / paper.jpg
     day("羊皮纸", false, [0xD2, 0xC5, 0xA2], [0x3A, 0x34, 0x2B], Some(PAPER)),
     // 精细：DayFontColor #38393A / bgfine.png（原版没写 DayBgColor，取底图均值）
     day("精细", false, [0xF5, 0xF4, 0xEC], [0x38, 0x39, 0x3A], Some(BGFINE)),
-    // 浅色（SPEC §8.10 原值）：纯白底 + 近黑字，最干净的阅读底色
-    day("浅色", false, [0xFF, 0xFF, 0xFF], [0x22, 0x22, 0x22], None),
+    // 苍劲：DayBgColor #393430 / DayFontColor #95938F / bg1.png
+    day("苍劲", true, [0x39, 0x34, 0x30], [0x95, 0x93, 0x8F], Some(BG1)),
+    // 海蓝：DayBgColor #001D29 / DayFontColor #637079 / bg3.png
+    day("海蓝", true, [0x00, 0x1D, 0x29], [0x63, 0x70, 0x79], Some(BG3)),
+    // 书香：DayBgColor #000000 / DayFontColor #3A342B / bg5.png（底色被底图盖住）
+    day("书香", false, [0x00, 0x00, 0x00], [0x3A, 0x34, 0x2B], Some(BG5)),
 ];
 
 /// 夜间主题（`theme_bg_yejian*.xml` 原样取值），与日间主题完全独立。
+/// 同样按「最常用在前」排：深色（纯灰底 + 浅字）打头，纯黑系夜间主题依次往后。
 pub static NIGHT: [Theme; 10] = [
+    // 深色（SPEC §8.10 原值）：纯色夜间，不带底图
+    mk_night("深色", [0x1E, 0x1E, 0x1E], [0xD4, 0xD4, 0xD4]),
     // theme_bg_yejian4.xml：夜间（默认）
     mk_night("夜间", [0x00, 0x00, 0x00], [0x33, 0x33, 0x33]),
     // theme_bg_yejian1.xml
@@ -142,8 +150,6 @@ pub static NIGHT: [Theme; 10] = [
     mk_night("夜间8", [0x17, 0x1F, 0x27], [0x44, 0x50, 0x53]),
     // theme_bg_yejian9.xml
     mk_night("夜间9", [0x25, 0x1C, 0x05], [0x57, 0x4F, 0x3C]),
-    // 深色（SPEC §8.10 原值）：纯色夜间，不带底图
-    mk_night("深色", [0x1E, 0x1E, 0x1E], [0xD4, 0xD4, 0xD4]),
 ];
 
 /// 书架固定配色：书架不跟随阅读主题，始终保持原来的浅色外观。

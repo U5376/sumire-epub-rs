@@ -6,7 +6,10 @@ use std::path::{Path, PathBuf};
 
 pub const FONT_SIZE_MIN: f32 = 8.0;
 pub const FONT_SIZE_MAX: f32 = 24.0;
-pub const SPACING_MIN: f32 = 1.0;
+/// 行距（字身行高的倍数）。小于 1 时压缩行高：字身行高（ascent + descent）
+/// 比字形墨迹高出一截，压到墨迹高度之前都不会叠字，所以 1 以下还有可压空间
+/// （真正的下限由排版按墨迹高度兜底，见 `layout::LineBuilder::finish_line`）。
+pub const SPACING_MIN: f32 = 0.5;
 pub const SPACING_MAX: f32 = 3.0;
 /// 首行缩进（全角字符个数）。
 pub const INDENT_MIN: f32 = 0.0;
@@ -15,16 +18,16 @@ pub const INDENT_MAX: f32 = 3.0;
 pub const PARA_GAP_MIN: f32 = 0.5;
 pub const PARA_GAP_MAX: f32 = 2.5;
 /// 左右页边距（逻辑像素）。文本到页边的距离是排版属性，不随窗口 / 设备屏幕变化。
-/// 下限与上下边距同口径（页眉页脚文字带占位），两个滑条共用同一区间：
-/// 边距只有一个含义「墨迹到页边的距离」，左右上下才能调成一样宽。
-pub const PAD_X_MIN: f32 = PAGE_BAND;
+/// 上下左右共用同一区间：边距只有一个含义「墨迹到页边的距离」，四边才能调成一样宽。
+pub const PAD_X_MIN: f32 = 8.0;
 pub const PAD_X_MAX: f32 = 96.0;
 /// 页眉 / 页脚文字带的占位高度（逻辑像素）：章节名 13px 贴在页顶 2px、
 /// 页码与时间电量 11px 贴在页底 6px，墨迹各占约 15 / 17px，再留 7px 呼吸间距。
-/// 正文上下边距不小于这个值，正文与插图才不会压到页眉页脚。
+/// 正文边距压到这个值以下时，页眉页脚会按边距余量淡出（见 `page_overlay`），
+/// 不再硬画到正文上。
 pub const PAGE_BAND: f32 = 24.0;
-/// 上下页边距（逻辑像素）。下限就是页眉页脚文字带的占位高度，再小正文会压字。
-pub const PAD_Y_MIN: f32 = PAGE_BAND;
+/// 上下页边距（逻辑像素）。下限不再绑页眉页脚带：带里放不下就淡出页眉页脚。
+pub const PAD_Y_MIN: f32 = 8.0;
 pub const PAD_Y_MAX: f32 = 96.0;
 /// 拖动边距滑条时的量化步长（1px），避免连续浮点值与预设的近似判定打架。
 pub const PAD_STEP: f32 = 1.0;
@@ -88,6 +91,36 @@ pub const TYPO_PRESETS: [TypoPreset; 3] = [
 ];
 pub const UI_SCALE_MIN: f32 = 0.75;
 pub const UI_SCALE_MAX: f32 = 1.60;
+/// 自定义排版方案的槽位数（最多 3 套）。
+pub const TYPO_SLOTS: usize = 3;
+
+/// 一套自定义排版方案：与三档预设同口径的五项参数 + 一个显示名。
+/// 预设是写死的档位，这里是用户自己存下来的几套值，切着用。
+#[derive(Clone, Debug)]
+pub struct TypoScheme {
+    /// 槽位是否已经存过方案（空槽在面板上不显示）。
+    pub used: bool,
+    pub name: String,
+    pub spacing: f32,
+    pub indent: f32,
+    pub para_gap: f32,
+    pub pad_x: f32,
+    pub pad_y: f32,
+}
+
+impl Default for TypoScheme {
+    fn default() -> Self {
+        TypoScheme {
+            used: false,
+            name: String::new(),
+            spacing: TYPO_PRESETS[1].spacing,
+            indent: TYPO_PRESETS[1].indent,
+            para_gap: TYPO_PRESETS[1].para_gap,
+            pad_x: TYPO_PRESETS[1].pad_x,
+            pad_y: TYPO_PRESETS[1].pad_y,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -108,6 +141,10 @@ pub struct Settings {
     /// 自定义排版的记忆值：行距 / 首行缩进 / 段距 / 左右边距 / 上下边距。
     /// 面板点「自定义」时整套恢复，切走再切回来不会丢。
     pub custom_typo: [f32; 5],
+    /// 用户自己存下来的自定义排版方案（固定 3 个槽位，`used` 区分空槽）。
+    pub typo_slots: Vec<TypoScheme>,
+    /// 设置面板上次停在那一页：下次打开直接落在这一页，不用每次从第一页翻。
+    pub panel_page: u8,
     /// 日间主题下标（`theme::DAY` 的顺序，与夜间主题互不影响）；
     /// 取 `theme::DAY.len()` 表示使用自定义配色。
     pub theme: u8,
@@ -160,6 +197,8 @@ impl Default for Settings {
                 TYPO_PRESETS[1].pad_x,
                 TYPO_PRESETS[1].pad_y,
             ],
+            typo_slots: vec![TypoScheme::default(); TYPO_SLOTS],
+            panel_page: 0,
             theme: 0,
             night: 0,
             night_mode: false,
@@ -172,7 +211,7 @@ impl Default for Settings {
             swipe_back: true,
             zone: 0.10,
             ui_scale: 1.0,
-            hl_color: [0x2B, 0x6C, 0xB0],
+            hl_color: [0xFF, 0x72, 0x00],
             hl_style: 0,
             bright: 1.0,
             sys_bright: false,
@@ -221,15 +260,70 @@ impl Settings {
         self.custom_typo = [self.spacing, self.indent, self.para_gap, self.pad_x, self.pad_y];
     }
 
-    /// 恢复记忆的自定义排版（面板「自定义」按钮）。
-    pub fn apply_custom_typo(&mut self) {
-        let v = self.custom_typo;
-        self.spacing = v[0].clamp(SPACING_MIN, SPACING_MAX);
-        self.indent = v[1].clamp(INDENT_MIN, INDENT_MAX);
-        self.para_gap = v[2].clamp(PARA_GAP_MIN, PARA_GAP_MAX);
-        self.pad_x = v[3].clamp(PAD_X_MIN, PAD_X_MAX);
-        self.pad_y = v[4].clamp(PAD_Y_MIN, PAD_Y_MAX);
+    /// 存一套自定义排版方案到第 `i` 个槽位（当前五项参数原样存下）。
+    /// 空槽自动取「方案N」这类名字，之后面板第三排按名字列出。
+    pub fn save_typo_slot(&mut self, i: usize) -> bool {
+        let s = match self.typo_slots.get_mut(i) {
+            Some(s) => s,
+            None => return false,
+        };
+        if s.name.trim().is_empty() {
+            s.name = format!("方案{}", i + 1);
+        }
+        s.used = true;
+        s.spacing = self.spacing;
+        s.indent = self.indent;
+        s.para_gap = self.para_gap;
+        s.pad_x = self.pad_x;
+        s.pad_y = self.pad_y;
+        true
+    }
+
+    /// 套用第 `i` 个槽位里的方案；同时把它记成「自定义」的记忆值。
+    pub fn apply_typo_slot(&mut self, i: usize) -> bool {
+        let s = match self.typo_slots.get(i) {
+            Some(s) if s.used => s,
+            _ => return false,
+        };
+        let (spacing, indent, para_gap, pad_x, pad_y) =
+            (s.spacing, s.indent, s.para_gap, s.pad_x, s.pad_y);
+        self.spacing = spacing.clamp(SPACING_MIN, SPACING_MAX);
+        self.indent = indent.clamp(INDENT_MIN, INDENT_MAX);
+        self.para_gap = para_gap.clamp(PARA_GAP_MIN, PARA_GAP_MAX);
+        self.pad_x = pad_x.clamp(PAD_X_MIN, PAD_X_MAX);
+        self.pad_y = pad_y.clamp(PAD_Y_MIN, PAD_Y_MAX);
+        self.custom_typo = [self.spacing, self.indent, self.para_gap, self.pad_x, self.pad_y];
         self.typo_custom = true;
+        true
+    }
+
+    /// 清空第 `i` 个槽位（名字一并抹掉，下次存进来重新起名）。
+    pub fn clear_typo_slot(&mut self, i: usize) {
+        if let Some(s) = self.typo_slots.get_mut(i) {
+            *s = TypoScheme::default();
+        }
+    }
+
+    /// 槽位显示名（空槽返回 None）。
+    pub fn typo_slot_name(&self, i: usize) -> Option<&str> {
+        self.typo_slots
+            .get(i)
+            .filter(|s| s.used)
+            .map(|s| s.name.as_str())
+    }
+
+    /// 当前排版是否恰好等于第 `i` 个方案（面板据此高亮那个方案名）。
+    pub fn matches_typo_slot(&self, i: usize) -> bool {
+        match self.typo_slots.get(i) {
+            Some(s) if s.used => {
+                (s.spacing - self.spacing).abs() < 0.01
+                    && (s.indent - self.indent).abs() < 0.01
+                    && (s.para_gap - self.para_gap).abs() < 0.01
+                    && (s.pad_x - self.pad_x).abs() < PAD_STEP * 0.5
+                    && (s.pad_y - self.pad_y).abs() < PAD_STEP * 0.5
+            }
+            _ => false,
+        }
     }
 
     /// 实际生效的亮度：系统亮度按钮优先，其次才是亮度滑条的值。
@@ -471,6 +565,43 @@ pub struct Highlight {
     pub style: u8,
 }
 
+/// 划线笔记按行持久化，一行一条；附注里的换行 / 反斜杠先转义成字面量再写，
+/// 读回时还原，笔记内容就能带换行而不破坏文件格式。
+fn encode_note(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
+}
+
+fn decode_note(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut esc = false;
+    for c in s.chars() {
+        if esc {
+            match c {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                '\\' => out.push('\\'),
+                // 旧数据里没有转义，反斜杠原样保留（如 Windows 路径），
+                // 否则读回旧笔记会把路径里的分隔符吃掉。
+                other => {
+                    out.push('\\');
+                    out.push(other);
+                }
+            }
+            esc = false;
+        } else if c == '\\' {
+            esc = true;
+        } else {
+            out.push(c);
+        }
+    }
+    if esc {
+        out.push('\\');
+    }
+    out
+}
+
 /// 划线笔记：按书保存「显示偏移区间 + 附注」，与书签同一持久化口径。
 pub struct Highlights {
     map: HashMap<String, Vec<Highlight>>,
@@ -497,9 +628,10 @@ impl Highlights {
                     .collect();
                 let (color, style, note) = if color.len() == 3 {
                     let style = it.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
-                    let note = it.next().unwrap_or("").to_string();
+                    let note = decode_note(it.next().unwrap_or(""));
                     ([color[0], color[1], color[2]], style.min(2), note)
                 } else {
+                    // 旧格式附注就是第五段：那时的换行早被替换成空格，这里按原样读。
                     ([0x2B, 0x6C, 0xB0], 0u8, fifth.to_string())
                 };
                 if let (Some(chapter), Some(start), Some(end)) = (ch, s, e) {
@@ -533,7 +665,8 @@ impl Highlights {
     }
 
     /// 添加划线；同区间已存在时只更新附注与颜色样式。
-    /// 与已有划线重叠时合并成一条（保留原有附注），避免同一段文字叠多条划线。
+    /// 与已有划线有任何交集的一律拒绝（返回 false）：重叠的划线删一条会连带删掉
+    /// 另一条，点划线时也分不清改的是哪条，所以区间必须互不重叠。
     pub fn add(
         &mut self,
         id: &str,
@@ -543,60 +676,65 @@ impl Highlights {
         note: String,
         color: [u8; 3],
         style: u8,
-    ) {
-        if end <= start {
-            return;
+    ) -> bool {
+        let ok = self.insert(
+            id,
+            Highlight {
+                chapter,
+                start,
+                end,
+                note,
+                color,
+                style,
+            },
+        );
+        if ok {
+            self.save();
         }
-        let note = note.replace(['|', '\n', '\r'], " ");
+        ok
+    }
+
+    /// `add` 的本体（不落盘，便于测试）：区间必须与已有划线互不重叠，
+    /// 完全相同的区间视为「同一条」，只更新附注与颜色样式。
+    fn insert(&mut self, id: &str, h: Highlight) -> bool {
+        let Highlight {
+            chapter,
+            start,
+            end,
+            note,
+            color,
+            style,
+        } = h;
+        if end <= start {
+            return false;
+        }
+        // 附注允许换行（TextEdit 是多行框），只把分隔符换成空格，换行原样保留，
+        // 持久化时由 encode_note 转义。CRLF 先归一成 LF，免得存进一个多余的行尾空格。
+        let note = note.replace("\r\n", "\n").replace(['|', '\r'], " ");
+        let exact = self.map.get(id).is_some_and(|v| {
+            v.iter()
+                .any(|h| h.chapter == chapter && h.start == start && h.end == end)
+        });
+        if !exact
+            && self.map.get(id).is_some_and(|v| {
+                v.iter()
+                    .any(|h| h.chapter == chapter && h.start < end && start < h.end)
+            })
+        {
+            return false;
+        }
         let v = self.map.entry(id.to_string()).or_default();
         if let Some(h) = v
             .iter_mut()
             .find(|h| h.chapter == chapter && h.start == start && h.end == end)
         {
-            if !note.is_empty() {
-                h.note = note;
-            }
+            // 附注一律以本次提交为准，空串也照样写回：用户把内容清空就是不想要
+            // 这条附注了（保留旧内容会让「清空后保存」变成「悄悄还原成原文」）。
+            h.note = note;
             h.color = color;
             h.style = style;
-            self.save();
-            return;
+            return true;
         }
-        // 与已有划线有交集就合并成一条（区间取并集，附注保留最长的那条），
-        // 避免同一段文字叠出多条互相压盖的划线。
-        let (mut start, mut end) = (start, end);
-        loop {
-            let mut grew = false;
-            for h in v.iter() {
-                if h.chapter == chapter && h.start < end && start < h.end {
-                    if h.start < start {
-                        start = h.start;
-                        grew = true;
-                    }
-                    if h.end > end {
-                        end = h.end;
-                        grew = true;
-                    }
-                }
-            }
-            if !grew {
-                break;
-            }
-        }
-        let mut kept: Option<(String, [u8; 3], u8)> = None;
-        v.retain(|h| {
-            let hit = h.chapter == chapter && h.start < end && start < h.end;
-            if hit
-                && !h.note.is_empty()
-                && kept.as_ref().map_or(true, |k| h.note.len() > k.0.len())
-            {
-                kept = Some((h.note.clone(), h.color, h.style));
-            }
-            !hit
-        });
-        let (note, color, style) = match kept {
-            Some((old, oc, os)) if note.is_empty() => (old, oc, os),
-            _ => (note, color, style),
-        };
         v.push(Highlight {
             chapter,
             start,
@@ -608,7 +746,7 @@ impl Highlights {
         if v.len() > 500 {
             v.remove(0);
         }
-        self.save();
+        true
     }
 
     pub fn remove(&mut self, id: &str, chapter: usize, start: usize, end: usize) {
@@ -627,7 +765,14 @@ impl Highlights {
             for h in list {
                 txt.push_str(&format!(
                     "{id}|{}|{}|{}|{},{},{}|{}|{}\n",
-                    h.chapter, h.start, h.end, h.color[0], h.color[1], h.color[2], h.style, h.note
+                    h.chapter,
+                    h.start,
+                    h.end,
+                    h.color[0],
+                    h.color[1],
+                    h.color[2],
+                    h.style,
+                    encode_note(&h.note)
                 ));
             }
         }
@@ -691,6 +836,36 @@ impl Settings {
                     "pad_y" => {
                         if let Ok(x) = v.parse::<f32>() {
                             s.pad_y = x.clamp(PAD_Y_MIN, PAD_Y_MAX);
+                        }
+                    }
+                    // 自定义排版方案：`tslot0..2 = used|名字|行距|缩进|段距|左右边距|上下边距`
+                    k if k.starts_with("tslot") => {
+                        let i = k[5..].parse::<usize>().unwrap_or(usize::MAX);
+                        if i < TYPO_SLOTS {
+                            let mut it = v.splitn(7, '|');
+                            let used = it.next().map(|x| x.trim() == "1").unwrap_or(false);
+                            let name = it.next().unwrap_or("").trim().to_string();
+                            let mut nums = [0.0f32; 5];
+                            for slot in nums.iter_mut() {
+                                *slot = it
+                                    .next()
+                                    .and_then(|x| x.trim().parse::<f32>().ok())
+                                    .unwrap_or(0.0);
+                            }
+                            s.typo_slots[i] = TypoScheme {
+                                used,
+                                name,
+                                spacing: nums[0].clamp(SPACING_MIN, SPACING_MAX),
+                                indent: nums[1].clamp(INDENT_MIN, INDENT_MAX),
+                                para_gap: nums[2].clamp(PARA_GAP_MIN, PARA_GAP_MAX),
+                                pad_x: nums[3].clamp(PAD_X_MIN, PAD_X_MAX),
+                                pad_y: nums[4].clamp(PAD_Y_MIN, PAD_Y_MAX),
+                            };
+                        }
+                    }
+                    "panel_page" => {
+                        if let Ok(x) = v.parse::<u8>() {
+                            s.panel_page = x.min(2);
                         }
                     }
                     "theme" => {
@@ -813,6 +988,18 @@ impl Settings {
             s.pad_x = d.pad_x;
             s.pad_y = d.pad_y;
         }
+        if ver < 8 {
+            // 主题表重排（v7 → v8）：色卡把「浅色」「深色」各自排到本类最前，
+            // 旧下标按新表顺序换算，用户上次选的主题保持不变。
+            const DAY_MAP: [u8; 8] = [5, 1, 6, 7, 2, 3, 4, 0];
+            const NIGHT_MAP: [u8; 10] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 0];
+            if (s.theme as usize) < DAY_MAP.len() {
+                s.theme = DAY_MAP[s.theme as usize];
+            }
+            if (s.night as usize) < NIGHT_MAP.len() {
+                s.night = NIGHT_MAP[s.night as usize];
+            }
+        }
         s
     }
 
@@ -824,8 +1011,26 @@ impl Settings {
             Some([x, y, w, h]) => format!("{x},{y},{w},{h}"),
             None => String::new(),
         };
+        // 自定义排版方案逐槽落盘；名字里的分隔符与换行换成空格，读回来才不会被截断。
+        let mut slots = String::new();
+        for i in 0..TYPO_SLOTS {
+            let s = match self.typo_slots.get(i) {
+                Some(s) => s,
+                None => continue,
+            };
+            slots.push_str(&format!(
+                "tslot{i}={}|{}|{}|{}|{}|{}|{}\n",
+                if s.used { 1 } else { 0 },
+                s.name.replace(['|', '\n', '\r'], " "),
+                s.spacing,
+                s.indent,
+                s.para_gap,
+                s.pad_x,
+                s.pad_y
+            ));
+        }
         let txt = format!(
-            "ver=7\nsize={}\nspacing={}\nindent={}\npara_gap={}\nctypo={},{},{},{},{}\ntypo_custom={}\npad_x={}\npad_y={}\ntheme={}\nnight={}\nnight_mode={}\ncustom_bg={},{},{}\ncustom_fg={},{},{}\ntop={}\nswipe_back={}\nzone={}\nui_scale={}\nhl_color={},{},{}\nhl_style={}\nbright={}\nsys_bright={}\nanim={}\nwin={}\nfont={}\ntoc_w={}\ntoc_collapsed={}\n",
+            "ver=8\nsize={}\nspacing={}\nindent={}\npara_gap={}\nctypo={},{},{},{},{}\ntypo_custom={}\npad_x={}\npad_y={}\n{}panel_page={}\ntheme={}\nnight={}\nnight_mode={}\ncustom_bg={},{},{}\ncustom_fg={},{},{}\ntop={}\nswipe_back={}\nzone={}\nui_scale={}\nhl_color={},{},{}\nhl_style={}\nbright={}\nsys_bright={}\nanim={}\nwin={}\nfont={}\ntoc_w={}\ntoc_collapsed={}\n",
             self.size,
             self.spacing,
             self.indent,
@@ -838,6 +1043,8 @@ impl Settings {
             if self.typo_custom { 1 } else { 0 },
             self.pad_x,
             self.pad_y,
+            slots,
+            self.panel_page.min(2),
             self.theme,
             self.night,
             if self.night_mode { 1 } else { 0 },
@@ -925,5 +1132,57 @@ pub fn copy_into_library(src: &Path) -> Option<PathBuf> {
         Some(dst)
     } else {
         Some(src.to_path_buf())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_note, encode_note, Highlight, Highlights};
+    use std::collections::HashMap;
+
+    #[test]
+    fn note_escapes_roundtrip() {
+        // 换行、回车、反斜杠都要原样还原，且编码后不含真正的换行（不破坏按行存储）。
+        for s in [
+            "第一行\n第二行",
+            "a\r\nb",
+            "路径 C:\\books\\x.epub",
+            "结尾反斜杠 \\",
+            "普通附注",
+            "",
+        ] {
+            let enc = encode_note(s);
+            assert!(!enc.contains('\n') && !enc.contains('\r'), "编码后不该有换行: {enc}");
+            assert_eq!(decode_note(&enc), s);
+        }
+    }
+
+    #[test]
+    fn highlight_rejects_overlap_and_keeps_single_line() {
+        // 划线与已有区间有交集就必须拒绝：重叠的两条删一条会连带删掉另一条。
+        let mut hl = Highlights {
+            map: HashMap::new(),
+        };
+        let h = |chapter, start, end, note: &str| Highlight {
+            chapter,
+            start,
+            end,
+            note: note.to_string(),
+            color: [0x2B, 0x6C, 0xB0],
+            style: 0,
+        };
+        assert!(hl.insert("book", h(0, 10, 20, "甲")));
+        assert!(!hl.insert("book", h(0, 15, 25, "乙")), "部分重叠要拒绝");
+        assert!(!hl.insert("book", h(0, 5, 30, "乙")), "完全包住要拒绝");
+        assert!(!hl.insert("book", h(0, 8, 12, "乙")), "只压住开头要拒绝");
+        assert!(hl.insert("book", h(0, 20, 30, "乙")), "首尾相接不算重叠");
+        assert!(hl.insert("book", h(1, 10, 20, "丙")), "不同章节互不影响");
+        // 同一区间再写一次只是改附注，不新增也不删除。
+        assert!(hl.insert("book", h(0, 10, 20, "甲改")));
+        assert_eq!(hl.list("book").len(), 3);
+        assert_eq!(hl.list("book")[0].note, "甲改");
+        // 附注一律以本次提交为准：清空也照原样写回空串（不再「悄悄还原」原文）。
+        assert!(hl.insert("book", h(0, 10, 20, "")));
+        assert_eq!(hl.list("book")[0].note, "");
     }
 }
