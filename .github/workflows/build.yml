@@ -88,20 +88,35 @@ jobs:
           yes | "$SDKMGR" --licenses > /dev/null || true
           "$SDKMGR" --install \
             "platforms;android-${{ env.ANDROID_TARGET_API }}" \
-            "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" \
-            "ndk;${{ env.NDK_VERSION }}"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
-          ls "$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
+            "build-tools;${{ env.ANDROID_BUILD_TOOLS }}"
+
+          # NDK 镜像已预装并设好 ANDROID_NDK_ROOT，直接复用（省一次 ~1GB 下载）。
+          # 只有镜像没预装时才装 pin 的版本。两个变量必须写成同一个值：
+          # cargo-ndk 会同时读 ANDROID_NDK_HOME / ANDROID_NDK_ROOT，不一致就告警。
+          NDK_DIR="${ANDROID_NDK_ROOT:-}"
+          if [ ! -d "$NDK_DIR" ]; then
+            NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/*/ 2>/dev/null | sort -V | tail -n1 || true)
+            NDK_DIR="${NDK_DIR%/}"
+          fi
+          if [ ! -d "$NDK_DIR" ]; then
+            "$SDKMGR" --install "ndk;${{ env.NDK_VERSION }}"
+            NDK_DIR="$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK in use: $NDK_DIR ($(sed -n 's/^Pkg.Revision *= */r/p' "$NDK_DIR/source.properties" 2>/dev/null))"
 
       - name: 安装 cargo-ndk
         run: command -v cargo-ndk || cargo install cargo-ndk --locked
 
       # 只编 lib（cdylib）：安卓侧的入口是 android_main，桌面 bin 用不上。
-      # armeabi-v7a 覆盖 32 位老机，arm64-v8a 覆盖新机；-p 是最低运行 API。
+      # armeabi-v7a 覆盖 32 位老机，arm64-v8a 覆盖新机；--platform 是最低运行 API。
+      # 注意 cargo-ndk 4.x 把 --platform 的短选项改成了 -P（-p 已留给 cargo 的
+      # --package），写成 -p 会被当成包名，报 "unknown package: 23"。
       - name: 交叉编译 libsumire.so
         run: |
           cargo ndk \
-            -p "${{ env.ANDROID_API }}" \
+            --platform "${{ env.ANDROID_API }}" \
             -t arm64-v8a \
             -t armeabi-v7a \
             -o android/lib \
