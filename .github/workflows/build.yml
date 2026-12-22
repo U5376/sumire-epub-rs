@@ -7,10 +7,15 @@ on:
     branches: [main, master]
   pull_request:
   workflow_dispatch:
+    inputs:
+      min_api:
+        description: "minSdkVersion：21=Android 5.0 / 23=Android 6.0（NDK r27 的下限是 21）"
+        type: choice
+        default: "23"
+        options: ["21", "22", "23", "24", "26", "28"]
 
 env:
   CARGO_TERM_COLOR: always
-  ANDROID_API: "23"
   ANDROID_TARGET_API: "33"
   ANDROID_BUILD_TOOLS: "34.0.0"
   NDK_VERSION: "27.0.12077973"
@@ -43,6 +48,12 @@ jobs:
   android:
     name: Android APK
     runs-on: ubuntu-latest
+    env:
+      # 手动触发时可选 21~28，push 时固定 23
+      ANDROID_API: ${{ inputs.min_api || '23' }}
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
+      ANDROID_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
     steps:
       - uses: actions/checkout@v4
 
@@ -54,23 +65,39 @@ jobs:
         with:
           key: android
 
-      # SDK：只要 platform 的 android.jar 与 build-tools（aapt2 / zipalign / apksigner）
-      - uses: android-actions/setup-android@v3
+      # sdkmanager 与 apksigner 都要 JDK，固定 17 免得 runner 默认 JDK 变动。
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
 
+      # runner 镜像自带 Android SDK（/usr/local/lib/android/sdk），这里不再用
+      # android-actions/setup-android@v3：它会跑 `sdkmanager tools`，而 cmdline-tools
+      # 16 起已删掉 "tools" 这个包，该 action 在新镜像上必然 exit 1。
       - name: 安装 Android SDK 组件与 NDK
         run: |
-          yes | sdkmanager --licenses > /dev/null
-          sdkmanager --install \
+          set -eux
+          if [ -z "${ANDROID_HOME:-}" ]; then
+            ANDROID_HOME=/usr/local/lib/android/sdk
+            echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
+            echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
+          fi
+          SDKMGR="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          [ -x "$SDKMGR" ] || SDKMGR=$(command -v sdkmanager)
+          # 非交互接受 license：yes 被 SIGPIPE 打断，这里吞掉退出码
+          yes | "$SDKMGR" --licenses > /dev/null || true
+          "$SDKMGR" --install \
             "platforms;android-${{ env.ANDROID_TARGET_API }}" \
             "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" \
             "ndk;${{ env.NDK_VERSION }}"
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+          ls "$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}"
 
       - name: 安装 cargo-ndk
-        run: cargo install cargo-ndk --locked
+        run: command -v cargo-ndk || cargo install cargo-ndk --locked
 
       # 只编 lib（cdylib）：安卓侧的入口是 android_main，桌面 bin 用不上。
-      # API 23 对应安卓 6，armeabi-v7a 覆盖 32 位老机，arm64-v8a 覆盖新机。
+      # armeabi-v7a 覆盖 32 位老机，arm64-v8a 覆盖新机；-p 是最低运行 API。
       - name: 交叉编译 libsumire.so
         run: |
           cargo ndk \
@@ -111,18 +138,30 @@ jobs:
 
           # 4) 对齐（.so 按页对齐，-p）后签名
           "$BT/zipalign" -f -p 4 "$BUILD/app.apk" "$BUILD/aligned.apk"
-          keytool -genkeypair -keystore "$BUILD/sumire.jks" -storepass sumire -keypass sumire \
-            -alias sumire -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Sumire"
+
+          # 配了 ANDROID_KEYSTORE_BASE64 就复用固定密钥，否则临时生成一把。
+          # 临时密钥每次构建都不同，手机上覆盖安装会因签名不一致被拒。
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$BUILD/sumire.jks"
+            KS_PASS="${ANDROID_KEYSTORE_PASS:-sumire}"
+            KS_ALIAS="${ANDROID_KEYSTORE_ALIAS:-sumire}"
+          else
+            KS_PASS=sumire
+            KS_ALIAS=sumire
+            keytool -genkeypair -keystore "$BUILD/sumire.jks" \
+              -storepass "$KS_PASS" -keypass "$KS_PASS" \
+              -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Sumire"
+          fi
           "$BT/apksigner" sign \
             --ks "$BUILD/sumire.jks" \
-            --ks-pass pass:sumire \
-            --key-pass pass:sumire \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KS_PASS" \
             --out "$BUILD/sumire.apk" \
             "$BUILD/aligned.apk"
           "$BT/apksigner" verify --print-certs "$BUILD/sumire.apk"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sumire-android
+          name: sumire-android-api${{ env.ANDROID_API }}
           path: android/build/sumire.apk
           if-no-files-found: error
