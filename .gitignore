@@ -2,6 +2,9 @@
 # 安卓构建产物（CI 现场生成，不入库）
 /android/build
 /android/lib
+# 签名密钥只存在本地 / GitHub Secrets 里，绝不入库
+*.jks
+*.keystore
 ireader6.8参考/decoded/AndroidManifest.xml
 ireader6.8参考/decoded/apktool.yml
 ireader6.8参考/decoded/classes.dex

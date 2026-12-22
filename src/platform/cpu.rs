@@ -272,6 +272,42 @@ impl CpuSurface {
         let r = self.dirty?;
         self.blit_to(dst, dst_stride_bytes, dst_w, dst_h, r)
     }
+
+    /// 把脏区写进 RGB_565 的上屏缓冲（`dst` 每像素 2 字节，`dst_stride_bytes` 按字节）。
+    ///
+    /// 有些窗口只给 565（老机型默认格式、或 gralloc mapper 起不来时
+    /// `setBuffersGeometry` 被拒），这时不能按 4 字节/像素拷：映射长度只有
+    /// 一半，硬拷会写出边界。帧缓冲里的 alpha 恒为 255（不透明），
+    /// 直接按 5/6/5 截位即可，不需要 alpha 混合。
+    pub fn blit565_to(
+        &self,
+        dst: &mut [u8],
+        dst_stride_bytes: usize,
+        dst_w: u32,
+        dst_h: u32,
+        r: Rect,
+    ) -> Option<Rect> {
+        let r = r
+            .clip(self.w, self.h)
+            .and_then(|r| r.clip(dst_w, dst_h))?;
+        let need = (r.h as usize - 1) * dst_stride_bytes + r.w as usize * 2;
+        if dst.len() < need {
+            return None;
+        }
+        let src_stride = self.w as usize * 4;
+        for y in 0..r.h as usize {
+            let s = (r.y as usize + y) * src_stride + r.x as usize * 4;
+            let d = (r.y as usize + y) * dst_stride_bytes + r.x as usize * 2;
+            let src = &self.buf[s..s + r.w as usize * 4];
+            let out = &mut dst[d..d + r.w as usize * 2];
+            for (px, o) in src.chunks_exact(4).zip(out.chunks_exact_mut(2)) {
+                // 预乘 alpha 在这里不用还原：alpha 恒为 255，RGB 就是原值。
+                let v = ((px[0] as u16 >> 3) << 11) | ((px[1] as u16 >> 2) << 5) | (px[2] as u16 >> 3);
+                o.copy_from_slice(&v.to_ne_bytes());
+            }
+        }
+        Some(r)
+    }
 }
 
 #[cfg(test)]
@@ -344,5 +380,32 @@ mod tests {
     fn copy_from_rejects_short_source() {
         let mut s = CpuSurface::new(4, 4);
         assert!(!s.copy_from(&[0u8; 4], 16, Rect::new(0, 0, 4, 4)));
+    }
+
+    #[test]
+    fn blit565_writes_half_size_buffer() {
+        // 窗口只给 RGB_565 时映射长度只有 8888 的一半，按 4 字节拷就是越界写。
+        // 这里用「刚好等于 565 真实长度」的目标缓冲，验证整块区域都能写完。
+        let mut s = CpuSurface::new(4, 2);
+        s.fill_rect(Rect::new(0, 0, 4, 2), [0xff, 0x00, 0x00, 0xff]);
+        let mut dst = vec![0u8; 4 * 2 * 2];
+        let r = s
+            .blit565_to(&mut dst, 4 * 2, 4, 2, Rect::new(0, 0, 4, 2))
+            .expect("565 目标够长");
+        assert_eq!(r, Rect::new(0, 0, 4, 2));
+        // 纯红 = R 全 1（0xF800）
+        assert!(dst.chunks_exact(2).all(|p| u16::from_ne_bytes([p[0], p[1]]) == 0xf800));
+    }
+
+    #[test]
+    fn blit565_rejects_short_destination() {
+        // 目标缓冲只够一行 565，却要写满 8 行：必须返回 None，
+        // 不能偷偷越界（真机上这一步就是 SIGSEGV）。
+        let s = CpuSurface::new(8, 8);
+        let mut dst = vec![0u8; 8 * 2];
+        assert_eq!(
+            s.blit565_to(&mut dst, 8 * 2, 8, 8, Rect::new(0, 0, 8, 8)),
+            None
+        );
     }
 }

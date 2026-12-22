@@ -60,3 +60,6 @@ opt-level = 3
 
 [target.'cfg(not(target_os = "android"))'.dependencies]
 softbuffer = { version = "0.4", default-features = false }
+# 导入用的系统文件对话框。关掉默认特性是为了不把 Linux 那套
+# xdg-portal / async-std 拖进来；Windows 后端本身不受特性开关影响。
+rfd = { version = "0.18", default-features = false }

@@ -7,16 +7,28 @@
 //! 这里直接声明 NDK 的 C 接口（`android/native_window.h`，API 9 起稳定），
 //! 不依赖任何 Rust 侧绑定 crate，避免绑定层版本差异带来的不确定性。
 //!
-//! 说明：P1 阶段这个后端尚未接入主流程（`app::run_android` 仍走 GL 以尽快出包），
-//! 所以先整体 `allow(dead_code)`；P2 换成 CPU 整页渲染时它就成为唯一上屏路径。
+//! 上屏的关键约束：`lock` 回来的缓冲格式由系统决定，不一定是我们要的
+//! RGBA_8888——`setBuffersGeometry` 被拒（gralloc mapper 缺失）或机型本身
+//! 只给 RGB_565 时都是 565。每像素字节数必须按 `ANativeWindow_Buffer.format`
+//! 现算，否则伪造出来的 slice 会比真实映射长，写出边界就是 SIGSEGV。
 
 #![allow(dead_code)]
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::platform::cpu::{CpuSurface, Rect};
 use crate::platform::Presenter;
+
+/// 上屏是每帧都跑的路径，异常只在第一次出现时记一行，免得刷爆 logcat。
+static GEOMETRY_WARNED: AtomicBool = AtomicBool::new(false);
+static FORMAT_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// 第一次调用返回 true（表示「该打日志了」）。
+fn warned(flag: &AtomicBool) -> bool {
+    !flag.swap(true, Ordering::Relaxed)
+}
 
 /// `ANativeWindow_Buffer`（`android/native_window.h`）。
 /// 末尾 6 个 `u32` 是官方保留字段，布局必须一致，否则 stride/bits 会读错位。
@@ -41,6 +53,10 @@ struct ARect {
 
 /// `WINDOW_FORMAT_RGBA_8888`
 const FORMAT_RGBA_8888: i32 = 1;
+/// `WINDOW_FORMAT_RGBX_8888`
+const FORMAT_RGBX_8888: i32 = 2;
+/// `WINDOW_FORMAT_RGB_565`（每像素 2 字节）
+const FORMAT_RGB_565: i32 = 4;
 
 #[link(name = "android")]
 extern "C" {
@@ -87,10 +103,18 @@ impl WindowSurface {
 
     /// 把缓冲区几何设成当前画布尺寸（RGBA8888）。
     /// 窗口尺寸变化后必须重设，否则 lock 出来的 stride 与内容尺寸会对不上。
-    pub fn set_geometry(&self, w: u32, h: u32) {
-        unsafe {
+    ///
+    /// 返回 false 表示系统拒绝了这次设置（gralloc mapper 起不来时就是这样，
+    /// 窗口会退回默认的 RGB_565）。这不致命——`present` 会按 lock 回来的
+    /// 真实 format 走 565 输出路径——但值得记一次日志，方便排查画质问题。
+    pub fn set_geometry(&self, w: u32, h: u32) -> bool {
+        let r = unsafe {
             ANativeWindow_setBuffersGeometry(self.ptr.as_ptr(), w as i32, h as i32, FORMAT_RGBA_8888)
         };
+        if r != 0 && !warned(&GEOMETRY_WARNED) {
+            eprintln!("setBuffersGeometry({w}x{h}, RGBA_8888) 失败: {r}，按窗口默认格式上屏");
+        }
+        r == 0
     }
 }
 
@@ -110,7 +134,7 @@ impl Presenter for WindowSurface {
         if size == self.size {
             return false;
         }
-        self.set_geometry(size.0, size.1);
+        let _ = self.set_geometry(size.0, size.1);
         self.size = size;
         true
     }
@@ -136,10 +160,24 @@ impl Presenter for WindowSurface {
         if status != 0 {
             return false;
         }
-        if buf.bits.is_null() || buf.stride <= 0 {
+        if buf.bits.is_null() || buf.stride <= 0 || buf.height <= 0 {
             unsafe { ANativeWindow_unlockAndPost(self.ptr.as_ptr()) };
             return false;
         }
+        // 每像素字节数必须问系统要：`setBuffersGeometry` 失败时（gralloc mapper
+        // 没起来、或机型本身只给 565），lock 回来的是 RGB_565，按 4 字节算
+        // 会让 slice 长度翻倍，写出映射末尾就是 SIGSEGV。
+        let bpp = match buf.format {
+            FORMAT_RGBA_8888 | FORMAT_RGBX_8888 => 4,
+            FORMAT_RGB_565 => 2,
+            other => {
+                if !warned(&FORMAT_WARNED) {
+                    eprintln!("未知的窗口像素格式 {other}，跳过本次上屏");
+                }
+                unsafe { ANativeWindow_unlockAndPost(self.ptr.as_ptr()) };
+                return false;
+            }
+        };
         // lock 之后 bounds 可能被放大：系统要求我们把放大后的区域一起重画。
         // 我们的 `surface` 里是整帧数据，直接按放大后的矩形再拷一遍即可。
         let need = Rect::new(
@@ -148,15 +186,16 @@ impl Presenter for WindowSurface {
             (bounds.right - bounds.left).max(0) as u32,
             (bounds.bottom - bounds.top).max(0) as u32,
         );
-        let dst_len = buf.stride as usize * buf.height.max(0) as usize * 4;
+        let w = buf.width.max(0) as u32;
+        let h = buf.height.max(0) as u32;
+        let stride_bytes = buf.stride as usize * bpp;
+        let dst_len = stride_bytes * h as usize;
         let dst = unsafe { std::slice::from_raw_parts_mut(buf.bits as *mut u8, dst_len) };
-        let _ = surface.blit_to(
-            dst,
-            buf.stride as usize * 4,
-            buf.width.max(0) as u32,
-            buf.height.max(0) as u32,
-            need,
-        );
+        if bpp == 4 {
+            let _ = surface.blit_to(dst, stride_bytes, w, h, need);
+        } else {
+            let _ = surface.blit565_to(dst, stride_bytes, w, h, need);
+        }
         unsafe { ANativeWindow_unlockAndPost(self.ptr.as_ptr()) };
         true
     }

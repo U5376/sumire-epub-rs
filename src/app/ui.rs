@@ -977,7 +977,7 @@ impl App {
                         });
                     } else {
                         ui.add_space(12.0);
-                        ui.label(RichText::new("把 EPUB 拖进窗口即可导入").size(12.0).weak());
+                        ui.label(RichText::new("点 ＋ 按路径导入 EPUB").size(12.0).weak());
                     }
                 });
                 ui.add_space(14.0);
@@ -989,9 +989,9 @@ impl App {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(if narrow {
-                                "点右上角 ＋ 导入 EPUB"
+                                "点右上角 ＋ 按路径导入 EPUB"
                             } else {
-                                "拖入 .epub 文件即可加入书库"
+                                "点右上角 ＋，再选一个 .epub 文件"
                             })
                             .size(12.0)
                             .weak(),
@@ -1428,81 +1428,105 @@ impl App {
         }
     }
 
-    /// 导入界面：左栏智能导入（勾选散书），右栏目录浏览（可整夹导入成分组）。
-    /// 两栏并排，是因为手机上「书在哪」经常说不清：左栏把常见目录里的书一次列出来，
-    /// 右栏保留一层层翻目录的老办法，找不到就自己钻进去。
+    /// 导入界面：一个 EPUB 文件路径 + 导入按钮（PC 另有「选择文件…」走系统对话框）。
+    /// 一次只导入一本，不再遍历目录：手机存储里文件成千上万，全盘扫描又慢又费电。
     fn import_window(&mut self, ctx: &egui::Context) {
         if self.import.is_none() {
             return;
         }
         let now = ctx.input(|i| i.time);
-        // 手机竖屏只有 400 上下逻辑点，两栏各摊 200 点谁都不好用：
-        // 宽度不够就退化成「标签页 + 单栏」，一屏只放一栏。
+        // 手机竖屏只有 400 上下逻辑点，窗口跟着屏幕收窄，别把路径挤出可视区。
         let screen = ctx.content_rect().size();
-        let two_col = screen.x >= 620.0;
-        let w = (screen.x - 16.0).clamp(280.0, 820.0);
-        let h = (screen.y - 16.0).clamp(260.0, 560.0);
+        let w = (screen.x - 16.0).clamp(260.0, 520.0);
         let mut open = true;
         let mut busy = false;
+        let mut want_import = false;
+        let mut want_pick = false;
         if let Some(imp) = self.import.as_mut() {
             egui::Window::new("导入书籍")
                 .order(egui::Order::Foreground)
                 .open(&mut open)
                 .collapsible(false)
-                .resizable(true)
-                .default_size(vec2(w, h))
+                .resizable(false)
+                .default_width(w)
                 .show(ctx, |ui| {
+                    ui.label(RichText::new("EPUB 文件路径").size(12.0).weak());
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut imp.path)
+                            .hint_text("粘贴 .epub 文件路径")
+                            .desired_width(f32::INFINITY),
+                    );
+                    // 回车直接开始导入，省一次点按钮。
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                        want_import = true;
+                    }
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        #[cfg(not(target_os = "android"))]
+                        if ui
+                            .add_enabled(!imp.importing, egui::Button::new("选择文件…"))
+                            .on_hover_text("打开系统文件对话框选一个 EPUB")
+                            .clicked()
+                        {
+                            want_pick = true;
+                        }
+                        let can_import = !imp.importing && !imp.path.trim().is_empty();
+                        if ui
+                            .add_enabled(can_import, egui::Button::new("导入"))
+                            .clicked()
+                        {
+                            want_import = true;
+                        }
+                        if imp.importing {
+                            ui.spinner();
+                        }
+                    });
+                    if let Some(err) = &imp.error {
+                        ui.label(
+                            RichText::new(err.clone())
+                                .size(12.0)
+                                .color(Color32::from_rgb(0xb0, 0x3a, 0x2a)),
+                        );
+                    }
                     if imp.importing {
-                        let frac = if imp.total > 0 {
-                            imp.done as f32 / imp.total as f32
-                        } else {
-                            0.0
-                        };
-                        let text = if imp.total > 0 {
-                            format!("{}/{}  {}", imp.done, imp.total, imp.current)
-                        } else {
-                            "正在统计文件…".to_string()
-                        };
-                        ui.add(egui::ProgressBar::new(frac).text(text));
+                        ui.add(egui::ProgressBar::new(0.0).text(format!(
+                            "正在导入 {}",
+                            imp.current
+                        )));
                     } else if let Some((msg, until)) = &imp.note {
                         if now < *until {
                             ui.label(RichText::new(msg).size(13.0).strong());
                         }
                     }
-                    if two_col {
-                        ui.columns(2, |cols| {
-                            import_left(&mut cols[0], imp);
-                            import_right(&mut cols[1], imp);
-                        });
-                    } else {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .selectable_label(imp.tab == 0, RichText::new("智能导入").size(13.0))
-                                .clicked()
-                            {
-                                imp.tab = 0;
-                            }
-                            if ui
-                                .selectable_label(imp.tab == 1, RichText::new("目录浏览").size(13.0))
-                                .clicked()
-                            {
-                                imp.tab = 1;
-                            }
-                        });
-                        ui.separator();
-                        if imp.tab == 0 {
-                            import_left(ui, imp);
-                        } else {
-                            import_right(ui, imp);
-                        }
-                    }
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new("封面仍从 EPUB 内嵌图片里提取")
+                            .size(11.0)
+                            .weak(),
+                    );
                 });
-            busy = imp.scanning || imp.importing;
+            busy = imp.importing;
+        }
+        // PC：系统文件对话框是阻塞调用，只在点了按钮的那一帧里跑，
+        // 选完直接把路径填进输入框并开始导入。
+        #[cfg(not(target_os = "android"))]
+        if want_pick {
+            if let Some(p) = pick_epub() {
+                if let Some(imp) = self.import.as_mut() {
+                    imp.set_path(&p);
+                }
+                want_import = true;
+            }
+        }
+        if want_import {
+            if let Some(imp) = self.import.as_mut() {
+                imp.start();
+            }
         }
         if !open {
             self.import = None;
         }
-        // 扫描 / 导入都在后台线程推进，界面靠这一句轮询消息。
+        // 导入在后台线程推进，界面靠这一句轮询消息。
         if busy {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
@@ -8813,237 +8837,14 @@ fn date_text(secs: u64) -> String {
     )
 }
 
-/// 勾选框状态取反：勾上就取消，没勾就加入。
-fn toggle_set(set: &mut std::collections::HashSet<std::path::PathBuf>, p: &std::path::Path) {
-    if !set.remove(p) {
-        set.insert(p.to_path_buf());
-    }
-}
 
-/// 导入界面左栏：智能扫描出来的候选书，勾选后一次性导入（不分组）。
-fn import_left(ui: &mut egui::Ui, imp: &mut crate::importer::ImportUi) {
-    use crate::importer::ImportSort;
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("智能导入").size(14.0).strong());
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if imp.scanning {
-                ui.spinner();
-            } else if ui.button("重新扫描").clicked() {
-                imp.rescan();
-            }
-        });
-    });
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("排序").size(12.0).weak());
-        let mut sort = imp.sort;
-        egui::ComboBox::from_id_salt("import_sort")
-            .selected_text(sort.name())
-            .width(96.0)
-            .show_ui(ui, |ui| {
-                for s in ImportSort::ALL {
-                    ui.selectable_value(&mut sort, s, s.name());
-                }
-            });
-        if sort != imp.sort {
-            imp.set_sort(sort);
-        }
-        ui.label(
-            RichText::new(format!("{} 本", imp.found.len()))
-                .size(12.0)
-                .weak(),
-        );
-    });
-    ui.separator();
-    let h = (ui.available_height() - 44.0).max(120.0);
-    let mut toggles: Vec<std::path::PathBuf> = Vec::new();
-    egui::ScrollArea::vertical()
-        .id_salt("import_left_list")
-        .auto_shrink([false, false])
-        .max_height(h)
-        .show(ui, |ui| {
-            if imp.found.is_empty() && !imp.scanning {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("常见目录里没找到 EPUB：用右侧目录浏览翻一翻")
-                        .size(12.0)
-                        .weak(),
-                );
-            }
-            for f in &imp.found {
-                let mut checked = imp.sel.contains(&f.path);
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut checked, "").changed() {
-                        toggles.push(f.path.clone());
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(f.name()).size(13.0));
-                        ui.label(
-                            RichText::new(format!(
-                                "{} · {:.1} MB · {}",
-                                f.from_name(),
-                                f.size as f64 / 1_048_576.0,
-                                date_text(f.mtime)
-                            ))
-                            .size(11.0)
-                            .weak(),
-                        );
-                    });
-                });
-            }
-        });
-    for p in toggles {
-        toggle_set(&mut imp.sel, &p);
-    }
-    ui.separator();
-    ui.horizontal(|ui| {
-        if ui.button("全选").clicked() {
-            for f in &imp.found {
-                imp.sel.insert(f.path.clone());
-            }
-        }
-        if ui.button("清空").clicked() {
-            imp.sel.clear();
-        }
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let n = imp.sel.len();
-            let importing = imp.importing;
-            let text = if importing {
-                format!("导入中 {}/{}", imp.done, imp.total)
-            } else {
-                format!("导入选中（{n}）")
-            };
-            if ui
-                .add_enabled(
-                    n > 0 && !importing,
-                    egui::Button::new(RichText::new(text).size(13.0)),
-                )
-                .clicked()
-            {
-                let books: Vec<std::path::PathBuf> = imp
-                    .found
-                    .iter()
-                    .filter(|f| imp.sel.contains(&f.path))
-                    .map(|f| f.path.clone())
-                    .collect();
-                imp.start_import_files(books);
-            }
-        });
-    });
-}
-
-/// 导入界面右栏：一层层翻目录，既能勾散书导入，也能把整个文件夹作为分组导入。
-fn import_right(ui: &mut egui::Ui, imp: &mut crate::importer::ImportUi) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("目录浏览").size(14.0).strong());
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if ui.button("上一级").clicked() {
-                if let Some(p) = imp.view.parent.clone() {
-                    imp.navigate(p);
-                }
-            }
-        });
-    });
-    let path_txt = imp.dir.to_string_lossy().to_string();
-    ui.label(RichText::new(truncate_chars(&path_txt, 42)).size(11.0).weak())
-        .on_hover_text(path_txt);
-    if let Some(err) = &imp.view.error {
-        ui.label(
-            RichText::new(err.clone())
-                .size(11.0)
-                .color(Color32::from_rgb(0xb0, 0x3a, 0x2a)),
-        );
-    }
-    let h = (ui.available_height() - 92.0).max(100.0);
-    let mut nav: Option<std::path::PathBuf> = None;
-    let mut toggles: Vec<std::path::PathBuf> = Vec::new();
-    egui::ScrollArea::vertical()
-        .id_salt("import_right_list")
-        .auto_shrink([false, false])
-        .max_height(h)
-        .show(ui, |ui| {
-            for (name, p) in &imp.view.dirs {
-                if ui
-                    .selectable_label(false, RichText::new(format!("▸ {name}")).size(12.5))
-                    .clicked()
-                {
-                    nav = Some(p.clone());
-                }
-            }
-            if !imp.view.dirs.is_empty() && !imp.view.files.is_empty() {
-                ui.separator();
-            }
-            for f in &imp.view.files {
-                let mut checked = imp.dir_sel.contains(&f.path);
-                ui.horizontal(|ui| {
-                    if ui.checkbox(&mut checked, "").changed() {
-                        toggles.push(f.path.clone());
-                    }
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(f.name()).size(12.5));
-                        ui.label(
-                            RichText::new(format!(
-                                "{:.1} MB · {}",
-                                f.size as f64 / 1_048_576.0,
-                                date_text(f.mtime)
-                            ))
-                            .size(11.0)
-                            .weak(),
-                        );
-                    });
-                });
-            }
-            if imp.view.dirs.is_empty() && imp.view.files.is_empty() && imp.view.error.is_none() {
-                ui.add_space(6.0);
-                ui.label(
-                    RichText::new("这个目录里没有子目录或 EPUB")
-                        .size(12.0)
-                        .weak(),
-                );
-            }
-        });
-    if let Some(p) = nav {
-        imp.navigate(p);
-    }
-    for p in toggles {
-        toggle_set(&mut imp.dir_sel, &p);
-    }
-    ui.separator();
-    ui.horizontal(|ui| {
-        ui.label(RichText::new("分组名").size(12.0).weak());
-        ui.add(egui::TextEdit::singleline(&mut imp.group).desired_width(110.0));
-    });
-    ui.horizontal(|ui| {
-        let importing = imp.importing;
-        if ui
-            .add_enabled(
-                !importing,
-                egui::Button::new(RichText::new("导入整个文件夹").size(12.5)),
-            )
-            .on_hover_text("连同子目录一起导入，作为一个分组")
-            .clicked()
-        {
-            let dir = imp.dir.clone();
-            let group = imp.group.clone();
-            imp.start_import_dir(dir, group);
-        }
-        let n = imp.dir_sel.len();
-        if ui
-            .add_enabled(
-                n > 0 && !importing,
-                egui::Button::new(RichText::new(format!("导入选中（{n}）")).size(12.5)),
-            )
-            .clicked()
-        {
-            let books: Vec<std::path::PathBuf> = imp
-                .view
-                .files
-                .iter()
-                .filter(|f| imp.dir_sel.contains(&f.path))
-                .map(|f| f.path.clone())
-                .collect();
-            imp.start_import_files(books);
-        }
-    });
+/// 系统文件对话框里选一个 EPUB（PC 专用，安卓没有可用的原生对话框）。
+#[cfg(not(target_os = "android"))]
+fn pick_epub() -> Option<std::path::PathBuf> {
+    rfd::FileDialog::new()
+        .set_title("选择 EPUB")
+        .add_filter("EPUB", &["epub"])
+        .pick_file()
 }
 
 fn page_label(cur: Option<usize>, total: Option<usize>) -> String {
