@@ -63,3 +63,10 @@ softbuffer = { version = "0.4", default-features = false }
 # 导入用的系统文件对话框。关掉默认特性是为了不把 Linux 那套
 # xdg-portal / async-std 拖进来；Windows 后端本身不受特性开关影响。
 rfd = { version = "0.18", default-features = false }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# 智能导入的秒开路径：一次 ContentResolver 查询读系统媒体索引（MediaStore），
+# 不做任何目录遍历。没权限 / 查询失败时退回白名单限量扫描。
+# jni / ndk-context 本来就是 android-activity 的传递依赖，这里只是提到直接依赖。
+jni = "0.22"
+ndk-context = "0.1"

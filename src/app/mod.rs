@@ -197,6 +197,13 @@ pub struct App {
     pub shelf_anim: std::collections::HashMap<String, (egui::Pos2, f64)>,
     /// 正在查看详情的书。
     pub shelf_info: Option<PathBuf>,
+    /// 待确认删除的书：弹确认框问「要不要连磁盘上的文件一起删」。
+    pub shelf_del: Option<PathBuf>,
+    /// 确认框里的勾选项：同时删除源文件。
+    pub shelf_del_file: bool,
+    /// 备份目录列表缓存（`None` 表示还没扫过；备份 / 还原后置空重扫）。
+    /// 缓存在这里是为了避免设置窗口开着时每帧都去读一次目录。
+    pub backups: Option<Vec<(String, PathBuf)>>,
     /// 导入界面（`Some` 即打开）：两栏式智能导入 + 目录浏览。
     pub import: Option<crate::importer::ImportUi>,
     /// 等待拖入图片替换封面的书。
@@ -337,6 +344,9 @@ impl App {
             shelf_rects: Vec::new(),
             shelf_anim: std::collections::HashMap::new(),
             shelf_info: None,
+            shelf_del: None,
+            shelf_del_file: false,
+            backups: None,
             import: None,
             cover_target: None,
         }

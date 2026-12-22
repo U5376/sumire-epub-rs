@@ -375,8 +375,207 @@ pub fn data_dir() -> PathBuf {
     static MIGRATE: std::sync::Once = std::sync::Once::new();
     let dir = crate::paths::data_root();
     let d = dir.clone();
-    MIGRATE.call_once(|| migrate_legacy(&d));
+    MIGRATE.call_once(|| {
+        migrate_legacy(&d);
+        ensure_layout(&d);
+    });
     dir
+}
+
+/// 用户可见目录：能自己往里放字体、也能把备份拷出来的地方。
+///
+/// 桌面就是数据目录本身；Android 的数据目录是应用私有的
+/// （`/data/data/<包名>/files`，不 root 根本进不去），所以改用应用的外部私有目录
+/// `/storage/emulated/0/Android/data/<包名>/files`——插上 USB 或走 MTP 就能看见，
+/// 而且不需要任何存储权限。
+pub fn user_dir() -> PathBuf {
+    let dir = user_root(&data_dir());
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// 可见目录的纯计算版本：`data_dir()` 的初始化回调里不能反过来调 `data_dir()`
+/// （`Once::call_once` 重入会死锁），所以这里只依赖传入的路径。
+fn user_root(data: &Path) -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        if let Some(d) = crate::paths::android_external_root() {
+            return d;
+        }
+    }
+    data.to_path_buf()
+}
+
+/// 启动时把目录结构一次性建好，并写一份说明。
+///
+/// 懒加载（用到才建目录）在桌面上没问题，但在安卓上会让用户「打开文件管理器
+/// 什么都看不到」：数据目录是私有的，只有外部私有目录能看见，而它平时不建。
+/// 这里主动建 `fonts/`、`backup/`、`books/`、`covers/`，再放一份 README 说明用法。
+fn ensure_layout(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    for name in ["books", "covers", "fonts"] {
+        let _ = fs::create_dir_all(dir.join(name));
+    }
+    let user = user_root(dir);
+    let _ = fs::create_dir_all(&user);
+    for name in ["fonts", "backup", "books"] {
+        let _ = fs::create_dir_all(user.join(name));
+    }
+    let readme = user.join("README.txt");
+    if !readme.exists() {
+        let _ = fs::write(
+            readme,
+            "Sumire 数据目录\n\
+             \n\
+             fonts/    把 .ttf / .otf / .ttc 放进来，重启后在「设置 → 字体」里选用。\n\
+             backup/   「设置 → 数据备份」生成的备份目录，也可以把它拷到别的设备。\n\
+             books/    旧版本导入时拷贝进来的书（现在导入不再拷贝，只登记原路径）。\n\
+             \n\
+             书放在哪个目录都行：在书架里点右上角 ＋ 按路径导入，或从扫描列表里勾选。\n\
+             导入只登记路径，不会复制文件，也不会改动你的原始文件。\n",
+        );
+    }
+}
+
+/// 用户字体目录（可见的那个）：安卓上是外部私有目录，桌面就是数据目录。
+pub fn user_fonts_dir() -> PathBuf {
+    let dir = user_dir().join("fonts");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// 需要加载的用户字体目录。内部与可见目录都登记：老版本把字体放在数据目录里，
+/// 直接换路径会让这些字体「消失」。
+pub fn fonts_dirs() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    for d in [fonts_dir(), user_fonts_dir()] {
+        if !v.contains(&d) {
+            v.push(d);
+        }
+    }
+    v
+}
+
+/// 备份目录：放在用户可见目录下，方便拷出来。
+pub fn backup_root() -> PathBuf {
+    let dir = user_dir().join("backup");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// 备份需要复制的文件 / 目录（不含 books：导入不再拷贝，书本体不在数据目录里）。
+const BACKUP_FILES: [&str; 6] = [
+    "settings.txt",
+    "progress.txt",
+    "bookmarks.txt",
+    "highlights.txt",
+    "library.txt",
+    "refs.txt",
+];
+const BACKUP_DIRS: [&str; 2] = ["covers", "fonts"];
+
+/// 做一份备份，返回备份目录。
+///
+/// 用目录而不是 zip：手机上没有解压工具时 zip 只能干瞪眼，而目录可以直接
+/// 用文件管理器逐个看、逐个拷。封面与字体都是小文件，体积不是问题。
+pub fn backup_now() -> Result<PathBuf, String> {
+    let stamp = format!("{}", now_stamp());
+    let dir = backup_root().join(stamp);
+    fs::create_dir_all(&dir).map_err(|e| format!("建备份目录失败：{e}"))?;
+    let src = data_dir();
+    for name in BACKUP_FILES {
+        let from = src.join(name);
+        if from.is_file() {
+            fs::copy(&from, dir.join(name)).map_err(|e| format!("复制 {name} 失败：{e}"))?;
+        }
+    }
+    for name in BACKUP_DIRS {
+        let from = src.join(name);
+        if from.is_dir() {
+            copy_tree(&from, &dir.join(name))?;
+        }
+        // 安卓上字体可能在外部私有目录里，两边都收。
+        let from = user_dir().join(name);
+        if from.is_dir() && from != src.join(name) {
+            copy_tree(&from, &dir.join(name))?;
+        }
+    }
+    Ok(dir)
+}
+
+/// 已有备份，按时间倒序（目录名就是时间戳）。
+pub fn backups() -> Vec<(String, PathBuf)> {
+    let mut v: Vec<(String, PathBuf)> = Vec::new();
+    let rd = match fs::read_dir(backup_root()) {
+        Ok(r) => r,
+        Err(_) => return v,
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            let name = e.file_name().to_string_lossy().to_string();
+            v.push((name, p));
+        }
+    }
+    v.sort_by(|a, b| b.0.cmp(&a.0));
+    v
+}
+
+/// 从某个备份目录还原：覆盖数据目录里的同名文件，封面与字体合并进来。
+///
+/// 只覆盖这几类数据，不动书库目录里的书本身。
+pub fn restore_from(dir: &Path) -> Result<(), String> {
+    if !dir.is_dir() {
+        return Err("备份目录不存在".to_string());
+    }
+    let dst = data_dir();
+    for name in BACKUP_FILES {
+        let from = dir.join(name);
+        if from.is_file() {
+            fs::copy(&from, dst.join(name)).map_err(|e| format!("还原 {name} 失败：{e}"))?;
+        }
+    }
+    for name in BACKUP_DIRS {
+        let from = dir.join(name);
+        if from.is_dir() {
+            copy_tree(&from, &dst.join(name))?;
+        }
+        // 字体还原到用户可见目录，方便继续往里放新字体。
+        if name == "fonts" && from.is_dir() {
+            let to = user_fonts_dir();
+            if to != dst.join(name) {
+                copy_tree(&from, &to)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn now_stamp() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// 递归复制目录（已存在的同名文件直接覆盖）。
+fn copy_tree(from: &Path, to: &Path) -> Result<(), String> {
+    fs::create_dir_all(to).map_err(|e| format!("建目录 {} 失败：{e}", to.display()))?;
+    let rd = match fs::read_dir(from) {
+        Ok(r) => r,
+        Err(_) => return Ok(()),
+    };
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name();
+        let target = to.join(name);
+        if p.is_dir() {
+            copy_tree(&p, &target)?;
+        } else if p.is_file() {
+            fs::copy(&p, &target).map_err(|e| format!("复制 {} 失败：{e}", p.display()))?;
+        }
+    }
+    Ok(())
 }
 
 fn legacy_dir() -> Option<PathBuf> {

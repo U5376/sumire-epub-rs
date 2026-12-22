@@ -43,11 +43,13 @@ pub fn font_db() -> fontdb::Database {
             }
         }
     }
-    // 用户字体：data_dir/fonts 下的 .ttf/.otf/.ttc 一并登记，
+    // 用户字体：把字体目录下的 .ttf/.otf/.ttc 一并登记，
     // 设置里选中后就是全局唯一字体（见 `glyph::load` 的 strict 分支）。
-    let user = crate::settings::fonts_dir();
-    if user.is_dir() {
-        db.load_fonts_dir(&user);
+    // 安卓上有两个目录：应用私有目录（老版本的位置）与外部私有目录（用户能往里放文件的）。
+    for dir in crate::settings::fonts_dirs() {
+        if dir.is_dir() {
+            db.load_fonts_dir(&dir);
+        }
     }
     db
 }

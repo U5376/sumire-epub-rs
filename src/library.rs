@@ -95,15 +95,100 @@ fn library_path() -> PathBuf {
     data_dir().join("library.txt")
 }
 
-fn file_key(p: &Path) -> String {
-    p.file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default()
+/// 外部引用清单：导入不拷贝 EPUB，只在这里登记原文件的绝对路径。
+/// 每行 `分组名<TAB>绝对路径`，分组名为空表示不归类。
+fn refs_path() -> PathBuf {
+    data_dir().join("refs.txt")
 }
 
-/// 自定义封面文件位置：放在数据目录的 covers 下，按书名文件命名。
+fn read_refs() -> Vec<(Option<String>, PathBuf)> {
+    let mut out = Vec::new();
+    let txt = match fs::read_to_string(refs_path()) {
+        Ok(t) => t,
+        Err(_) => return out,
+    };
+    for line in txt.lines() {
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        let (g, p) = match line.split_once('\t') {
+            Some((g, p)) => (g.trim(), p),
+            None => ("", line),
+        };
+        if p.is_empty() {
+            continue;
+        }
+        out.push((
+            if g.is_empty() {
+                None
+            } else {
+                Some(g.to_string())
+            },
+            PathBuf::from(p),
+        ));
+    }
+    out
+}
+
+fn write_refs(v: &[(Option<String>, PathBuf)]) -> bool {
+    let mut txt = String::new();
+    for (g, p) in v {
+        txt.push_str(g.as_deref().unwrap_or(""));
+        txt.push('\t');
+        txt.push_str(&p.to_string_lossy());
+        txt.push('\n');
+    }
+    if let Some(d) = refs_path().parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    fs::write(refs_path(), txt).is_ok()
+}
+
+/// 元数据 / 封面的键。
+///
+/// 书库目录内的书用文件名（保持 `library.txt` 里已有记录的格式不变）；
+/// 外部引用的书用完整路径——不同目录下的同名 EPUB 必须能区分开。
+/// `library.txt` 以 `|` 分隔，Windows 路径不会含它；Linux 上文件名含 `|` 时
+/// 只会让该书丢掉阅读记录，不影响其它书。
+fn file_key(p: &Path) -> String {
+    if p.starts_with(books_dir()) {
+        p.file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    } else {
+        p.to_string_lossy().to_string()
+    }
+}
+
+/// 封面缓存文件名。
+///
+/// 书库内的书沿用「文件名」这一旧命名，已有的 covers 缓存不会失效；
+/// 外部引用的书带一个路径摘要，避免和书库里同名的书互相覆盖封面。
+fn cover_name(p: &Path) -> String {
+    let name = p
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if p.starts_with(books_dir()) {
+        name
+    } else {
+        format!("{name}-{:08x}", path_hash(p))
+    }
+}
+
+fn path_hash(p: &Path) -> u32 {
+    let mut h: u32 = 0x811c_9dc5;
+    for b in p.to_string_lossy().as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(0x0100_0193);
+    }
+    h
+}
+
+/// 自定义封面文件位置：放在数据目录的 covers 下，按书命名。
 pub fn cover_file(p: &Path) -> PathBuf {
-    crate::settings::covers_dir().join(file_key(p))
+    crate::settings::covers_dir().join(cover_name(p))
 }
 
 /// 把一本书的封面转成母版尺寸的 WebP 存进 covers 目录；真的写入了新文件才返回 true。
@@ -127,45 +212,30 @@ pub fn ensure_cover(p: &Path) -> bool {
     fs::write(&dst, &webp).is_ok()
 }
 
-/// 导入一本书：拷进书库（`group` 非空时放进同名分组子目录），顺带生成封面缩略图。
-/// 返回书库内的目标路径；文件本身不是 EPUB 或拷贝失败时返回 None。
+/// 把一本书登记进书架：**不拷贝原文件**，只在引用清单里记下它的路径与分组。
+///
+/// 封面照旧转成缩略图存进 covers（那只是一份缓存，不动用户的原始文件）。
+/// 返回书架里的路径（即原文件路径）；不是 EPUB 或文件不存在时返回 None。
 pub fn import_file(src: &Path, group: Option<&str>) -> Option<PathBuf> {
-    if !is_epub(src) {
+    if !is_epub(src) || !src.is_file() {
         return None;
     }
-    let name = src.file_name()?.to_os_string();
-    let group = group.map(str::trim).filter(|g| !g.is_empty());
-    let dst = match group {
-        Some(g) => {
-            let dir = books_dir().join(safe_dir_name(g));
-            fs::create_dir_all(&dir).ok()?;
-            dir.join(name)
-        }
-        None => books_dir().join(name),
-    };
-    if dst != src && fs::copy(src, &dst).is_err() {
-        return None;
+    // 扫描 / 对话框给的都是绝对路径，但用户手填的可能是相对路径：
+    // 书架要长期记住这个位置，必须存绝对路径。
+    let src = fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    let folder = group
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(|g| g.to_string());
+    // 书库目录里的书不用登记：`scan` 直接扫得到。
+    if !src.starts_with(books_dir()) {
+        let mut refs = read_refs();
+        refs.retain(|(_, p)| p != &src);
+        refs.push((folder, src.clone()));
+        write_refs(&refs);
     }
-    ensure_cover(&dst);
-    Some(dst)
-}
-
-/// 分组目录名清洗：去掉路径分隔符与 Windows 保留字符，避免拼出非法路径。
-fn safe_dir_name(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
-            out.push('_');
-        } else {
-            out.push(c);
-        }
-    }
-    let t = out.trim_matches(['.', ' ']).to_string();
-    if t.is_empty() {
-        "导入".to_string()
-    } else {
-        t
-    }
+    ensure_cover(&src);
+    Some(src)
 }
 
 /// 用一张图片替换书的封面；成功返回 true。
@@ -225,6 +295,19 @@ impl Library {
         let dir = books_dir();
         let mut files: Vec<(PathBuf, Option<String>)> = Vec::new();
         collect_epubs(&dir, &dir, 0, &mut files);
+        // 外部引用：只登记路径，不拷贝。源文件被用户删掉 / 挪走后这条记录就失效，
+        // 顺手从清单里清掉，免得书架里挂着一堆打不开的条目。
+        let mut refs = read_refs();
+        let before = refs.len();
+        refs.retain(|(_, p)| p.is_file() && is_epub(p));
+        if refs.len() != before {
+            write_refs(&refs);
+        }
+        for (folder, p) in refs {
+            if !p.starts_with(&dir) && !files.iter().any(|(q, _)| q == &p) {
+                files.push((p, folder));
+            }
+        }
         for (p, folder) in files {
             if let Ok(b) = Book::open(&p) {
                 let key = file_key(&p);
@@ -326,22 +409,37 @@ impl Library {
         self.save_meta();
     }
 
-    /// 从书架删除一本书：条目与元数据一并移除，书库目录里的文件也删掉。
-    pub fn remove(&mut self, path: &Path) -> bool {
+    /// 从书架移除一本书：条目、元数据、封面缓存一并清掉。
+    ///
+    /// `delete_file` 决定要不要连磁盘上的源文件一起删——导入不拷贝之后，
+    /// 那个文件就是用户自己的书，删不删必须由用户点头。
+    /// 返回值只在「要求删文件但删失败」时是 `Some(原因)`，条目本身一定已经移除。
+    pub fn remove(&mut self, path: &Path, delete_file: bool) -> Option<String> {
         let key = file_key(path);
         let before = self.entries.len();
         self.entries.retain(|e| e.path != path);
         self.meta.remove(&key);
         if self.entries.len() == before {
-            return false;
+            return None;
         }
-        // 只删书库目录内的文件：外部路径只从书架移除，不动用户的原始文件。
-        if path.starts_with(books_dir()) {
-            let _ = fs::remove_file(path);
+        // 外部引用不管删不删文件都要从清单里去掉。
+        let mut refs = read_refs();
+        let n = refs.len();
+        refs.retain(|(_, p)| p != path);
+        if refs.len() != n {
+            write_refs(&refs);
+        }
+        let mut err = None;
+        if delete_file {
+            if let Err(e) = fs::remove_file(path) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    err = Some(format!("删除文件失败：{e}"));
+                }
+            }
         }
         let _ = fs::remove_file(cover_file(path));
         self.save_meta();
-        true
+        err
     }
 
     fn save_meta(&mut self) {
