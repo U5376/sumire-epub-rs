@@ -8,8 +8,9 @@
 
     <!--
       minSdkVersion / targetSdkVersion 不写在这里：由 CI 的 aapt2 link
-      --min-sdk-version / --target-sdk-version 注入，避免两处数值不一致。
+      用 min-sdk-version / target-sdk-version 参数注入，避免两处数值不一致。
       默认 minSdk 23（Android 6.0），手动触发工作流可降到 21（Android 5.0）。
+      注意：XML 注释里不能出现连续两个减号，否则 aapt2 报 not well-formed。
     -->
 
     <!--
