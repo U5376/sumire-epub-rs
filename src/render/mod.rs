@@ -161,7 +161,11 @@ pub fn py_round(v: f32) -> f32 {
 /// 预算只留「当前页 + 前后几页」那一批：1080p 一张整页大图约 8MB，
 /// 96MB 够放十来张，正好覆盖 ±3 页的预载窗口；再往前翻才淘汰最久没看的那张。
 /// 超预算按插入顺序淘汰，不做整表清空——否则翻回去的页要全部重解码。
-const IMG_BUDGET: usize = 96 << 20;
+///
+/// 具体数值按设备档位走 [`crate::budget`]：桌面 96MB，安卓低端降到 24MB。
+fn img_budget() -> usize {
+    crate::budget::current().img_bytes
+}
 
 /// 共享的插图缓存：UI 线程与预载工作线程用同一份「解码 + 缩放」结果。
 ///
@@ -211,7 +215,7 @@ impl ImgStore {
                 running: HashSet::new(),
             }),
             done: Condvar::new(),
-            budget: IMG_BUDGET,
+            budget: img_budget(),
         }
     }
 
@@ -1128,7 +1132,7 @@ impl Renderer {
             None => (None, false),
         };
         let p = p.map(Arc::new);
-        // 预算见 IMG_BUDGET：一本书的插图远超这个量，按插入顺序淘汰最旧的，不做整表清空。
+        // 预算见 img_budget：一本书的插图远超这个量，按插入顺序淘汰最旧的，不做整表清空。
         self.store.put(key, p.clone(), opaque);
         p.map(|pm| (pm, opaque))
     }
@@ -2191,6 +2195,12 @@ pub fn decode_rgba(bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     Some((rgba.into_raw(), w, h))
 }
 
+/// 按目标尺寸解码 WebP（libwebp 在 YUV→RGB 那一步顺带缩放）。
+/// 导入封面缩略图时用：源图直接解到接近成品的尺寸，省掉整图解码再重采样。
+pub fn webp_decode_scaled(bytes: &[u8], w: u32, h: u32) -> Option<(Vec<u8>, u32, u32)> {
+    webp_rgba(bytes, Some((w, h)))
+}
+
 fn is_webp(bytes: &[u8]) -> bool {
     bytes.len() >= 16 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
 }
@@ -2236,7 +2246,7 @@ fn webp_rgba(bytes: &[u8], scaled: Option<(u32, u32)>) -> Option<(Vec<u8>, u32, 
 }
 
 /// WebP 源图尺寸（不解码，只读文件头）。判断「缩小解码是否划算」用。
-pub(crate) fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
+pub fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
     if !is_webp(bytes) {
         return None;
     }

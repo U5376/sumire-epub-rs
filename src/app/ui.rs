@@ -248,11 +248,12 @@ pub struct Flip {
     pub wait: Option<(u64, u64)>,
     /// 手势起手时的页码：落位时页码已变（滚轮 / 快捷键翻页）就不重复翻页。
     pub from: usize,
-    /// 起手时手指靠哪一头：1 = 底角卷起，0 = 顶角卷起。
-    pub corner: f32,
     /// 跳章目标（菜单里的上一章 / 下一章）：落位时直接跳该章首页。
     /// None 表示普通翻页（go_next / go_prev，章末章首自动跨章）。
     pub target: Option<usize>,
+    /// 折痕拱起的位置：手指落在页面上的高度占比（0 顶边、1 底边）。
+    /// 跟手时随手指高度更新，点按翻页固定在中线。
+    pub apex: f32,
 }
 
 /// 划线笔记浮窗的编辑状态（区间 + 附注 + 该条划线的颜色与样式）。
@@ -362,19 +363,17 @@ fn rubber(d: f32) -> f32 {
     d.signum() * (CAP * a / (a + CAP))
 }
 
-/// 仿真翻页的折痕横坐标：从起手的那一角先卷起（corner = 1 底角、0 顶角），
-/// 另一头滞后，进度到 1 时两头一起收拢到对边，翻完不留残角。
-fn fold_x(rect: Rect, dir: i8, p: f32, yn: f32, corner: f32) -> f32 {
-    const LEAD: f32 = 0.5;
-    // 离起手角越远滞后越多，折痕因此是斜的：手指按在哪一头，那一头就先翻起来。
-    let near = 1.0 - (corner - yn).abs();
-    let a = (p * (1.0 - LEAD * (1.0 - near) * (1.0 - p))).clamp(0.0, 1.0);
+/// 仿真翻页的折痕横坐标：仿书页的右页，一律从右边缘整片翻起，折痕整体是一道竖线，
+/// 进度到 1 时扫到对边，翻完不留残页。往左翻就是这一动作的反向（从左边扫回来）。
+fn fold_x(rect: Rect, dir: i8, p: f32) -> f32 {
+    let a = p.clamp(0.0, 1.0);
     if dir > 0 {
         rect.right() - a * rect.width()
     } else {
         rect.left() + a * rect.width()
     }
 }
+
 
 /// 系统字体族列表（按 family 去重，优先含中日文字形的族）。
 pub fn font_families(db: &fontdb::Database) -> Vec<String> {
@@ -665,6 +664,7 @@ impl App {
 
     pub fn build_ui(&mut self, ui: &mut egui::Ui) {
         self.poll_library();
+        self.poll_import();
         let ctx = ui.ctx().clone();
         // 界面缩放只在滑条松手后应用：拖动过程中逐帧改 zoom_factor 会让整屏反复重排、闪烁。
         if !self.show_settings {
@@ -700,7 +700,9 @@ impl App {
         });
 
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.show_typo_custom {
+            if self.import.is_some() {
+                self.import = None;
+            } else if self.show_typo_custom {
                 self.show_typo_custom = false;
             } else if self.show_panel {
                 self.show_panel = false;
@@ -738,6 +740,7 @@ impl App {
         }
 
         self.settings_window(&ctx);
+        self.import_window(&ctx);
         self.typo_custom_popup(&ctx);
         self.note_window(&ctx);
         self.note_peek_popup(&ctx);
@@ -843,10 +846,19 @@ impl App {
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(bgc))
             .show(ui, |ui| {
-                ui.add_space(24.0);
+                // 手机竖屏一排放不下「标题 + 设置 + 导入 + 排序」，窄屏把排序挪到第二排，
+                // 并去掉拖拽提示（手机上没有拖文件这回事）。
+                let narrow = ui.available_width() < 560.0;
+                let pad = if narrow { 14.0 } else { 24.0 };
+                ui.add_space(if narrow { 14.0 } else { 24.0 });
                 ui.horizontal(|ui| {
-                    ui.add_space(24.0);
-                    ui.label(RichText::new("Sumire").size(26.0).color(acc).strong());
+                    ui.add_space(pad);
+                    ui.label(
+                        RichText::new("Sumire")
+                            .size(if narrow { 20.0 } else { 26.0 })
+                            .color(acc)
+                            .strong(),
+                    );
                     ui.add_space(10.0);
                     ui.label(
                         RichText::new(format!("{} 本", self.lib.entries.len()))
@@ -854,29 +866,39 @@ impl App {
                             .weak(),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add_space(24.0);
+                        ui.add_space(pad);
                         if ui.button("设置").clicked() {
                             self.show_settings = true;
                         }
                         ui.add_space(6.0);
-                        let mut sort = self.lib.sort;
-                        egui::ComboBox::from_id_salt("shelf_sort")
-                            .selected_text(sort.name())
-                            .width(96.0)
-                            .show_ui(ui, |ui| {
-                                for s in [
-                                    SortMode::Recent,
-                                    SortMode::Title,
-                                    SortMode::Added,
-                                    SortMode::Manual,
-                                ] {
-                                    ui.selectable_value(&mut sort, s, s.name());
-                                }
-                            });
-                        if sort != self.lib.sort {
-                            self.lib.set_sort(sort);
+                        if ui
+                            .button(RichText::new("＋").size(16.0).color(acc))
+                            .on_hover_text("导入书籍")
+                            .clicked()
+                        {
+                            self.import = Some(crate::importer::ImportUi::new());
                         }
-                        ui.label(RichText::new("排序").size(12.0).weak());
+                        if !narrow {
+                            ui.add_space(6.0);
+                            let mut sort = self.lib.sort;
+                            egui::ComboBox::from_id_salt("shelf_sort")
+                                .selected_text(sort.name())
+                                .width(96.0)
+                                .show_ui(ui, |ui| {
+                                    for s in [
+                                        SortMode::Recent,
+                                        SortMode::Title,
+                                        SortMode::Added,
+                                        SortMode::Manual,
+                                    ] {
+                                        ui.selectable_value(&mut sort, s, s.name());
+                                    }
+                                });
+                            if sort != self.lib.sort {
+                                self.lib.set_sort(sort);
+                            }
+                            ui.label(RichText::new("排序").size(12.0).weak());
+                        }
                     });
                 });
                 ui.add_space(6.0);
@@ -892,7 +914,7 @@ impl App {
                     v
                 };
                 ui.horizontal(|ui| {
-                    ui.add_space(24.0);
+                    ui.add_space(pad);
                     if ui
                         .selectable_label(!self.shelf_recent, RichText::new("全部").size(12.0))
                         .clicked()
@@ -912,7 +934,7 @@ impl App {
                             Some(f) => truncate_chars(f, 16),
                             None => "全部分类".to_string(),
                         })
-                        .width(120.0)
+                        .width(if narrow { 92.0 } else { 120.0 })
                         .show_ui(ui, |ui| {
                             if ui
                                 .selectable_label(self.shelf_folder.is_none(), "全部分类")
@@ -931,8 +953,32 @@ impl App {
                         self.shelf_folder = p;
                         self.shelf_recent = false;
                     }
-                    ui.add_space(12.0);
-                    ui.label(RichText::new("把 EPUB 拖进窗口即可导入").size(12.0).weak());
+                    if narrow {
+                        // 窄屏把排序挪到这一排，右对齐，刚好补上第一排省下的位置。
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.add_space(pad);
+                            let mut sort = self.lib.sort;
+                            egui::ComboBox::from_id_salt("shelf_sort")
+                                .selected_text(sort.name())
+                                .width(88.0)
+                                .show_ui(ui, |ui| {
+                                    for s in [
+                                        SortMode::Recent,
+                                        SortMode::Title,
+                                        SortMode::Added,
+                                        SortMode::Manual,
+                                    ] {
+                                        ui.selectable_value(&mut sort, s, s.name());
+                                    }
+                                });
+                            if sort != self.lib.sort {
+                                self.lib.set_sort(sort);
+                            }
+                        });
+                    } else {
+                        ui.add_space(12.0);
+                        ui.label(RichText::new("把 EPUB 拖进窗口即可导入").size(12.0).weak());
+                    }
                 });
                 ui.add_space(14.0);
 
@@ -941,7 +987,15 @@ impl App {
                         ui.add_space(80.0);
                         ui.label(RichText::new("书库还是空的").size(16.0));
                         ui.add_space(6.0);
-                        ui.label(RichText::new("拖入 .epub 文件即可加入书库").size(12.0).weak());
+                        ui.label(
+                            RichText::new(if narrow {
+                                "点右上角 ＋ 导入 EPUB"
+                            } else {
+                                "拖入 .epub 文件即可加入书库"
+                            })
+                            .size(12.0)
+                            .weak(),
+                        );
                     });
                     return;
                 }
@@ -953,18 +1007,21 @@ impl App {
                 let allow_drag = !self.shelf_recent && self.shelf_folder.is_none();
                 if self.shelf_recent {
                     entries.retain(|e| e.last > 0);
-                    entries.sort_by(|a, b| b.last.cmp(&a.last));
+                    entries.sort_by_key(|e| std::cmp::Reverse(e.last));
                     if entries.is_empty() {
                         ui.horizontal(|ui| {
-                            ui.add_space(24.0);
+                            ui.add_space(pad);
                             ui.label(RichText::new("还没有阅读记录").size(12.0).weak());
                         });
                         return;
                     }
                 }
-                let avail = ui.available_width() - 48.0;
-                let gap = 14.0;
-                let cols = ((avail / 156.0).floor() as usize).clamp(3, 6);
+                let avail = ui.available_width() - pad * 2.0;
+                let gap = if narrow { 10.0 } else { 14.0 };
+                // 手机上两列封面才够大（一列太浪费、三列又小得看不清字）；
+                // 桌面上保持三列起步。
+                let min_cols = if narrow { 2 } else { 3 };
+                let cols = ((avail / 156.0).floor() as usize).clamp(min_cols, 6);
                 let cell_w = ((avail - gap * (cols.saturating_sub(1) as f32)) / cols as f32)
                     .max(90.0);
                 let cover_h = cell_w * 1.5;
@@ -982,7 +1039,7 @@ impl App {
                         let mut i = 0usize;
                         while i < entries.len() {
                             ui.horizontal(|ui| {
-                                ui.add_space(24.0);
+                                ui.add_space(pad);
                                 for c in 0..cols {
                                     let idx = i + c;
                                     if idx >= entries.len() {
@@ -990,8 +1047,8 @@ impl App {
                                     }
                                     let e = &entries[idx];
                                     let pct = self.progress.percent(&e.id).unwrap_or(0.0);
-                                    let key = format!("{}#{idx}", e.path.to_string_lossy());
-                                    let tex = self.cover_tex(&ctx, &e.path, &key);
+                                    let key = e.path.to_string_lossy().to_string();
+                                    let tex = self.cover_tex(&ctx, &e.path, &key, cell_w);
                                     let slot = ui.cursor().min;
                                     let target =
                                         Rect::from_min_size(slot, vec2(cell_w, cover_h + 74.0));
@@ -1293,7 +1350,7 @@ impl App {
             }
         };
         let key = format!("info:{}", e.path.to_string_lossy());
-        let tex = self.cover_tex(ctx, &e.path, &key);
+        let tex = self.cover_tex(ctx, &e.path, &key, 108.0);
         let size = std::fs::metadata(&e.path).map(|m| m.len()).unwrap_or(0);
         let mut close = false;
         egui::Window::new("书籍详情")
@@ -1368,6 +1425,86 @@ impl App {
             });
         if close {
             self.shelf_info = None;
+        }
+    }
+
+    /// 导入界面：左栏智能导入（勾选散书），右栏目录浏览（可整夹导入成分组）。
+    /// 两栏并排，是因为手机上「书在哪」经常说不清：左栏把常见目录里的书一次列出来，
+    /// 右栏保留一层层翻目录的老办法，找不到就自己钻进去。
+    fn import_window(&mut self, ctx: &egui::Context) {
+        if self.import.is_none() {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        // 手机竖屏只有 400 上下逻辑点，两栏各摊 200 点谁都不好用：
+        // 宽度不够就退化成「标签页 + 单栏」，一屏只放一栏。
+        let screen = ctx.content_rect().size();
+        let two_col = screen.x >= 620.0;
+        let w = (screen.x - 16.0).clamp(280.0, 820.0);
+        let h = (screen.y - 16.0).clamp(260.0, 560.0);
+        let mut open = true;
+        let mut busy = false;
+        if let Some(imp) = self.import.as_mut() {
+            egui::Window::new("导入书籍")
+                .order(egui::Order::Foreground)
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size(vec2(w, h))
+                .show(ctx, |ui| {
+                    if imp.importing {
+                        let frac = if imp.total > 0 {
+                            imp.done as f32 / imp.total as f32
+                        } else {
+                            0.0
+                        };
+                        let text = if imp.total > 0 {
+                            format!("{}/{}  {}", imp.done, imp.total, imp.current)
+                        } else {
+                            "正在统计文件…".to_string()
+                        };
+                        ui.add(egui::ProgressBar::new(frac).text(text));
+                    } else if let Some((msg, until)) = &imp.note {
+                        if now < *until {
+                            ui.label(RichText::new(msg).size(13.0).strong());
+                        }
+                    }
+                    if two_col {
+                        ui.columns(2, |cols| {
+                            import_left(&mut cols[0], imp);
+                            import_right(&mut cols[1], imp);
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .selectable_label(imp.tab == 0, RichText::new("智能导入").size(13.0))
+                                .clicked()
+                            {
+                                imp.tab = 0;
+                            }
+                            if ui
+                                .selectable_label(imp.tab == 1, RichText::new("目录浏览").size(13.0))
+                                .clicked()
+                            {
+                                imp.tab = 1;
+                            }
+                        });
+                        ui.separator();
+                        if imp.tab == 0 {
+                            import_left(ui, imp);
+                        } else {
+                            import_right(ui, imp);
+                        }
+                    }
+                });
+            busy = imp.scanning || imp.importing;
+        }
+        if !open {
+            self.import = None;
+        }
+        // 扫描 / 导入都在后台线程推进，界面靠这一句轮询消息。
+        if busy {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
     }
 
@@ -1504,9 +1641,17 @@ impl App {
         ctx: &egui::Context,
         path: &std::path::Path,
         key: &str,
+        want: f32,
     ) -> Option<egui::TextureHandle> {
-        if let Some(v) = self.covers.get(key) {
-            return v.clone();
+        // 纹理按实际显示像素来：格子多大就解多大。母版是 512x768，直接整张传上屏
+        // 缩到 160 点既是 3 倍下采样（边缘锯齿），又多占一倍多的显存。
+        let px = ((want * ctx.pixels_per_point()).round() as u32).clamp(96, 1024);
+        // 对齐到 64 的整数倍：窗口小幅拖动时不必为几个像素的差重传纹理。
+        let bucket = px.div_ceil(64) * 64;
+        if let Some((b, tex)) = self.covers.get(key) {
+            if *b == bucket {
+                return tex.clone();
+            }
         }
         // 用户自定义封面优先于 EPUB 内嵌封面
         let bytes = std::fs::read(crate::library::cover_file(path))
@@ -1516,12 +1661,13 @@ impl App {
                     .ok()
                     .and_then(|b| b.cover_bytes())
             });
+        let h = bucket * 3 / 2;
         let tex = bytes
-            .and_then(|bytes| crate::render::decode_rgba(&bytes))
+            .and_then(|bytes| crate::importer::decode_cover(&bytes, bucket, h))
             .map(|(data, w, h)| {
                 let img =
                     egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &data);
-                // 封面原图通常远大于书架缩略图，开 mipmap 才能缩小得清楚。
+                // 纹理已经贴着显示尺寸，留 mipmap 只是为了窗口拉伸时缩小不抖。
                 ctx.load_texture(
                     format!("cover:{key}"),
                     img,
@@ -1529,7 +1675,7 @@ impl App {
                         .with_mipmap_mode(Some(egui::TextureFilter::Linear)),
                 )
             });
-        self.covers.insert(key.to_string(), tex.clone());
+        self.covers.insert(key.to_string(), (bucket, tex.clone()));
         tex
     }
 
@@ -4389,6 +4535,9 @@ impl App {
                 }
             }
             if let Some((dir, fx)) = flip_now {
+                // 传贴好物理像素网格、且按纹理尺寸反算的矩形：翻页时整页是平移，
+                // 只要纹理与屏幕 1:1，光栅化就能整行拷纹素（或恒定权重采样）。
+                // 传 `rect` 会让纹理被缩放几个像素，整页退化成逐像素双线性采样。
                 self.paint_flip(ui, prect, dir, fx, uv, tint);
             } else {
                 // 上下过伸时露出的底衬：日间、夜间统一用同一个深灰，纸面挪开时
@@ -4408,40 +4557,29 @@ impl App {
                         tint,
                     );
             }
-            // 仿真翻页（跨章兜底）：斜向折痕从翻页方向扫过整页，和跟手翻页同一套卷边观感。
+            // 仿真翻页（跨章兜底）：竖折痕从翻页方向扫过整页，和跟手翻页同一套卷边观感。
             if let Some((dir, e)) = curl {
                 let d: i8 = if dir > 0.0 { 1 } else { -1 };
                 let band_w = (prect.width() * 0.11).max(10.0);
-                let rows = ((prect.height() / 2.0) as usize).clamp(48, 320);
-                let mut mesh = egui::Mesh::default();
-                for i in 0..=rows {
-                    let yn = i as f32 / rows as f32;
-                    let y = prect.top() + prect.height() * yn;
-                    let fold = fold_x(prect, d, e, yn, 1.0);
-                    mesh.colored_vertex(pos2(fold, y), Color32::from_black_alpha(150));
-                    mesh.colored_vertex(
-                        pos2(fold + d as f32 * band_w, y),
-                        Color32::from_black_alpha(0),
-                    );
-                }
-                for i in 0..rows {
-                    let a = (i * 2) as u32;
-                    mesh.indices
-                        .extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
-                }
+                let fold = fold_x(prect, d, e);
+                let (top, bot) = (prect.top(), prect.bottom());
                 let cp = ui.painter().with_clip_rect(prect.intersect(ui.clip_rect()));
+                // 竖折痕下折痕位置不随 y 变，整条阴影带就是一块四边形。
+                let mut mesh = egui::Mesh::default();
+                mesh.colored_vertex(pos2(fold, top), Color32::from_black_alpha(150));
+                mesh.colored_vertex(
+                    pos2(fold + d as f32 * band_w, top),
+                    Color32::from_black_alpha(0),
+                );
+                mesh.colored_vertex(pos2(fold, bot), Color32::from_black_alpha(150));
+                mesh.colored_vertex(
+                    pos2(fold + d as f32 * band_w, bot),
+                    Color32::from_black_alpha(0),
+                );
+                mesh.indices.extend_from_slice(&[0, 1, 2, 1, 3, 2]);
                 cp.add(egui::Shape::mesh(mesh));
-                let crease: Vec<Pos2> = (0..=rows)
-                    .map(|i| {
-                        let yn = i as f32 / rows as f32;
-                        pos2(
-                            fold_x(prect, d, e, yn, 1.0),
-                            prect.top() + prect.height() * yn,
-                        )
-                    })
-                    .collect();
                 cp.add(egui::Shape::line(
-                    crease,
+                    vec![pos2(fold, top), pos2(fold, bot)],
                     egui::Stroke::new(1.4, Color32::from_white_alpha(90)),
                 ));
             }
@@ -5022,8 +5160,6 @@ impl App {
                         if ok {
                             // 记下方向：预载窗口据此偏置。
                             self.nav_dir = dir;
-                            // 起手高度决定从哪一头卷起：按在下半页就从底角翻，按在上半页就从顶角翻。
-                            let hn = (py / (resp.rect.height() * z).max(1.0)).clamp(0.0, 1.0);
                             self.flip = Some(Flip {
                                 dir,
                                 dx: 0.0,
@@ -5032,8 +5168,8 @@ impl App {
                                 alt: None,
                                 wait: None,
                                 from: reader.page,
-                                corner: if hn >= 0.5 { 1.0 } else { 0.0 },
                                 target: None,
+                                apex: 0.5,
                             });
                             Some(dir)
                         } else {
@@ -5052,6 +5188,8 @@ impl App {
                     if let Some(f) = &mut self.flip {
                         f.dx = d;
                         f.release = None;
+                        // 折痕拱起的位置跟着手指高度走：手指在哪儿拽，哪儿就被拉得最远。
+                        f.apex = (local.y / z / resp.rect.height().max(1.0)).clamp(0.0, 1.0);
                     }
                     ui.ctx().request_repaint();
                 }
@@ -5386,9 +5524,8 @@ impl App {
             alt: None,
             wait: None,
             from: cur_page,
-            // 点按 / 键盘 / 滚轮没有起手位置，默认从底角卷起。
-            corner: 1.0,
             target: None,
+            apex: 0.5,
         });
         // 邻页纹理立刻渲染：动画第一帧就有底衬，不会先露一帧纸面。
         self.prepare_flip_tex();
@@ -5444,8 +5581,8 @@ impl App {
             alt: None,
             wait: None,
             from: cur_page,
-            corner: 1.0,
             target,
+            apex: 0.5,
         });
         self.prepare_flip_tex();
         self.ctx.request_repaint();
@@ -5525,16 +5662,21 @@ impl App {
     }
 
     /// 缓存页纹理的页数上限：来回拖 + 预载窗口几页，8 页就够用。
-    const CACHE_PAGES: usize = 8;
+    fn cache_pages() -> usize {
+        crate::budget::current().page_pages
+    }
+
     /// 页纹理的字节上限（RGBA）。1080p 一页约 8MB，8 页约 64MB；
     /// 高 DPI 屏一页能到 24MB，只按页数卡会吃到几百兆，所以再按字节兜一道底。
-    const CACHE_BYTES: usize = 96 << 20;
+    fn cache_bytes() -> usize {
+        crate::budget::current().page_bytes
+    }
 
     /// 缓存是否还需要再淘汰一页：超页数，或超字节且不止一页。
     /// 「不止一页」这半句是必须的：刚画好的那一页刚入队就被自己的字节数挤掉，
     /// 等于每帧都白画一遍——高 DPI 屏一页 24MB，单页超限时也只能留着它。
     fn cache_over(len: usize, bytes: usize) -> bool {
-        len > Self::CACHE_PAGES || (bytes > Self::CACHE_BYTES && len > 1)
+        len > Self::cache_pages() || (bytes > Self::cache_bytes() && len > 1)
     }
 
     /// 存一页纹理进缓存：已存在就不重复占位；超页数 / 超字节就淘汰最旧的。
@@ -6415,7 +6557,7 @@ impl App {
         let covers: f64 = self
             .covers
             .values()
-            .filter_map(|c| c.as_ref())
+            .filter_map(|(_, c)| c.as_ref())
             .map(tex_mb)
             .sum();
         let theme: f64 = self
@@ -6647,184 +6789,94 @@ impl App {
         let clip = rect.intersect(ui.clip_rect());
         let p = ui.painter().with_clip_rect(clip);
         let w = rect.width().max(1.0);
+        // 邻页纹理尺寸与当前页可能差一两个像素（页脚行数、边距不同）：各自按自身
+        // 纹素尺寸反算显示矩形。差得多才退回拉伸；差一像素也拉伸的话，光栅化
+        // 认不出 1:1 映射，整页退化成逐像素双线性采样，一帧要多花上百毫秒。
+        let unit = 1.0 / ui.ctx().pixels_per_point().max(1.0);
+        let fit_rect = |t: &egui::TextureHandle| {
+            let sz = t.resolution();
+            let (pw, ph) = (sz[0] as f32 * unit, sz[1] as f32 * unit);
+            if (pw - rect.width()).abs() < 1.0 && (ph - rect.height()).abs() < 1.0 {
+                Rect::from_min_size(rect.min, vec2(pw, ph))
+            } else {
+                rect
+            }
+        };
         if self.settings.anim == 0 {
             // 滑动：当前页跟着手指平移，邻页从另一侧贴上来。
+            // 位移贴到物理像素网格再画：分数位移会让整页采样落在两个纹素之间，
+            // 一帧要从「整行拷纹素」退化成逐像素插值（低端机上就是 5～10 倍开销），
+            // 而且动画全程文字都被半像素采样糊掉。一像素的量化在滑动中看不出来。
+            let fx = (fx / unit).round() * unit;
             let nx = if dir > 0 { fx + w } else { fx - w };
             match neighbor {
-                Some(t) => p.image(t.id(), rect.translate(vec2(nx, 0.0)), uv, Color32::WHITE),
+                Some(t) => p.image(
+                    t.id(),
+                    fit_rect(t).translate(vec2(nx, 0.0)),
+                    uv,
+                    Color32::WHITE,
+                ),
                 None => p.rect_filled(rect.translate(vec2(nx, 0.0)), 0.0, blank),
             };
             p.image(cur.id(), rect.translate(vec2(fx, 0.0)), uv, tint);
             return;
         }
-        // 仿真：从手指按下的那一角卷起。折痕是斜的——起手那一头先翻起，
-        // 另一头滞后，拖动时整页实时跟手；松手补完的动画继续沿用这套绘制。
+        // 仿真：1:1 复刻 android-pagecurl-master。原库把页面矩形平移到「卷起点」、
+        // 按卷起方向旋转，再按扫描线切成 10 段沿圆柱半周卷起来；默认正交投影下
+        // `z` 不参与屏幕坐标，这套 3D 网格正好摊成一张 2D 三角带，直接交给本项目的
+        // CPU 光栅化后端。手势进度 `fx` 换算成指针位置，再按原库的
+        // `updateCurlPos` / `setCurlPos` 反算卷起点、方向与半径。
         let prog = ((-(dir as f32) * fx) / w).clamp(0.0, 1.0);
-        let corner = self.flip.as_ref().map(|f| f.corner).unwrap_or(1.0);
-        // 邻页先铺满整屏，作为纸下面那一层。邻页纹理还没渲染好时露出同色纸面：
-        // 拿当前页垫底会让人看到「两页一模一样」，比短暂空一帧更容易误判成 bug。
-        match neighbor {
-            Some(t) => p.image(t.id(), rect, uv, Color32::WHITE),
-            None => p.rect_filled(rect, 0.0, blank),
-        };
-        // 折痕是斜线，mesh 的边不做抗锯齿：行距压到 2 点以内，斜边与渐变的
-        // 台阶才看不出来（之前 4 点一行，斜边上就是一格一格的锯齿）。
-        let rows = ((rect.height() / 2.0) as usize).clamp(48, 320);
-        let y_at = |i: usize| rect.top() + rect.height() * (i as f32 / rows as f32);
-        let fold_at = |i: usize| {
-            let yn = i as f32 / rows as f32;
-            (fold_x(rect, dir, prog, yn, corner), y_at(i), yn)
-        };
-        // 沿折痕铺一条随 y 走的渐变带：side 与 dir 同号为卷起/露出的一侧。
-        let band = |side: f32, width: &dyn Fn(f32) -> f32, c0: Color32, c1: Color32| {
-            let mut m = egui::Mesh::default();
-            for i in 0..=rows {
-                let (fold, y, yn) = fold_at(i);
-                m.colored_vertex(pos2(fold, y), c0);
-                m.colored_vertex(pos2(fold + side * width(yn), y), c1);
+        let apex = self.flip.as_ref().map_or(0.5, |f| f.apex);
+        let h = rect.height().max(1.0);
+        // 往回翻时卷的是上一页，邻页纹理没就绪就没有可卷的纸：直接铺当前页。
+        if dir < 0 && neighbor.is_none() {
+            p.image(cur.id(), rect, uv, tint);
+            return;
+        }
+        // 底下那张平铺的页：往后翻时露出来的是下一页，往回翻时卷的是上一页、
+        // 底下铺的是当前页（与原库 startCurl 的网格分配一致）。
+        let (ctex, ctint) = if dir > 0 {
+            match neighbor {
+                Some(t) => {
+                    p.add(egui::Shape::mesh(crate::flip::flat_page(
+                        t.id(),
+                        fit_rect(t),
+                        uv,
+                        Color32::WHITE,
+                    )));
+                    (cur.id(), tint)
+                }
+                None => {
+                    p.rect_filled(rect, 0.0, blank);
+                    (cur.id(), tint)
+                }
             }
-            for i in 0..rows {
-                let a = (i * 2) as u32;
-                m.indices.extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
-            }
-            p.add(egui::Shape::mesh(m));
-        };
-        let out = dir as f32;
-        // 起手瞬间纸张还没真的掀起来，阴影与高光随进度淡入，避免边缘突然出现暗带。
-        let shade = (prog * 4.0).min(1.0);
-        // 卷起的纸背：掀起来的是一整张纸，不是一条纸边。纸背宽度跟着「掀了多少」
-        // 变化——起手瞬间只在角上折起一小片，翻到一半整张纸立起来最宽，快翻完再收回。
-        let lift = ((prog * 3.0).min(1.0)) * (((1.0 - prog) * 3.0).min(1.0));
-        let paper = if th.dark {
-            mix(blank, Color32::from_rgb(255, 255, 255), 0.07)
         } else {
-            mix(blank, Color32::from_rgb(0, 0, 0), 0.04)
+            p.image(cur.id(), rect, uv, tint);
+            (neighbor.map_or(cur.id(), |t| t.id()), Color32::WHITE)
         };
-        // 最宽约页面宽度的三成：比原来那条 5% 的细边真实得多，又不会盖掉大半张邻页。
-        let curl_max = w * 0.30 * lift;
-        // 沿折痕方向宽度也变：起手角那头卷得最多，另一头卷得少，纸是斜着掀起来的。
-        let cw_at = |yn: f32| curl_max * (0.45 + 0.55 * (1.0 - (corner - yn).abs()));
-        let curl = curl_max > 0.5;
-        // 卷起的纸在邻页上投下的阴影：贴着折痕，向外渐隐。
-        band(
-            out,
-            &|_| (w * 0.11).max(10.0),
-            Color32::from_black_alpha((120.0 * shade) as u8),
-            Color32::from_black_alpha(0),
-        );
-        // 纸背投在邻页上的影子：从纸底下往外淡出。内侧硬边压在纸背下面，
-        // 露出来的只有渐隐的那一段，边缘才不会是一道硬台阶。
-        if curl {
-            let mut drop = egui::Mesh::default();
-            for i in 0..=rows {
-                let (fold, y, yn) = fold_at(i);
-                let cw = cw_at(yn);
-                drop.colored_vertex(
-                    pos2(fold + out * (cw - 3.0), y),
-                    Color32::from_black_alpha((70.0 * shade) as u8),
-                );
-                drop.colored_vertex(
-                    pos2(fold + out * (cw + w * 0.10), y),
-                    Color32::from_black_alpha(0),
-                );
-            }
-            for i in 0..rows {
-                let a = (i * 2) as u32;
-                drop.indices
-                    .extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
-            }
-            p.add(egui::Shape::mesh(drop));
-        }
-        // 还没被卷走的当前页：折痕是斜的，逐行按折痕截断纹理。
-        // 边缘多给半像素，和阴影带交叠，避免两条 mesh 接缝漏出一条虚线。
-        let mut page = egui::Mesh {
-            texture_id: cur.id(),
-            ..Default::default()
+        // 纸背背着光，夜间压得更狠一点。
+        let back_tint = if th.dark {
+            Color32::from_rgb(140, 140, 150)
+        } else {
+            Color32::from_rgb(226, 218, 203)
         };
-        for i in 0..=rows {
-            let (fold, y, yn) = fold_at(i);
-            let xn = ((fold - rect.left()) / w).clamp(0.0, 1.0);
-            let (a, b, ua, ub) = if dir > 0 {
-                (rect.left(), fold + 0.5, 0.0, xn)
-            } else {
-                (fold - 0.5, rect.right(), xn, 1.0)
-            };
-            page.vertices.push(egui::epaint::Vertex {
-                pos: pos2(a, y),
-                uv: pos2(ua, yn),
-                color: tint,
-            });
-            page.vertices.push(egui::epaint::Vertex {
-                pos: pos2(b, y),
-                uv: pos2(ub, yn),
-                color: tint,
-            });
-        }
-        for i in 0..rows {
-            let a = (i * 2) as u32;
-            page.indices
-                .extend_from_slice(&[a, a + 1, a + 2, a + 1, a + 2, a + 3]);
-        }
-        p.add(egui::Shape::mesh(page));
-        // 纸面贴折痕的一侧压暗：纸被掀起后，靠折痕处才有厚度感。
-        band(
-            -out,
-            &|_| (w * 0.05).max(6.0),
-            Color32::from_black_alpha((70.0 * shade) as u8),
-            Color32::from_black_alpha(0),
-        );
-        if curl {
-            // 纸背是素纸：翻过去的那一面不印字，只给纸色与明暗。之前把正文镜像过来
-            // 贴上去，看起来像同一页叠印了两遍，掀起来的那张纸反而分不清正反。
-            // 横截面按「卷起的圆筒」打光：贴折痕处背光、中段迎光最亮、外沿折向背面
-            // 重新变暗并渐隐到全透明。原先整条纸背是一个平涂的实色块（越靠外沿越暗，
-            // 最后一档才透明），翻起来就是「一坨颜色」；分成十档打光之后纸背有了
-            // 弧度和厚度，斜边也由硬台阶变成渐变，锯齿一并消失。
-            const SLICES: usize = 10;
-            let dark = mix(paper, Color32::from_rgb(0, 0, 0), 0.32);
-            let lit = mix(paper, Color32::from_rgb(255, 255, 255), 0.14);
-            // 明暗只跟横截面位置有关：整页共用一份色阶，逐行只换宽度。
-            let mut tone: [Color32; SLICES + 1] = [Color32::TRANSPARENT; SLICES + 1];
-            for (k, c) in tone.iter_mut().enumerate() {
-                let t = k as f32 / SLICES as f32;
-                let lum = (std::f32::consts::PI * t).sin().powf(0.7);
-                let base = mix(dark, lit, lum);
-                // 纸背略透：透出底下的邻页一点点，比一整块实色更像纸。
-                // 外沿最后一小段收到全透明，斜边才不会留一道硬边。
-                let a = ((1.0 - t) / 0.22).clamp(0.0, 1.0);
-                let alpha = (0.94 * a * 255.0).round() as u8;
-                *c = Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), alpha);
-            }
-            let mut back = egui::Mesh::default();
-            for i in 0..=rows {
-                let (fold, y, yn) = fold_at(i);
-                let cw = cw_at(yn);
-                for (k, c) in tone.iter().enumerate() {
-                    let t = k as f32 / SLICES as f32;
-                    back.colored_vertex(pos2(fold + out * cw * t, y), *c);
-                }
-            }
-            for i in 0..rows {
-                let a = (i * (SLICES + 1)) as u32;
-                let b = ((i + 1) * (SLICES + 1)) as u32;
-                for k in 0..SLICES as u32 {
-                    back.indices
-                        .extend_from_slice(&[a + k, b + k, a + k + 1, a + k + 1, b + k, b + k + 1]);
-                }
-            }
-            p.add(egui::Shape::mesh(back));
-        }
-        // 折痕高光：一条斜细亮线，明确纸被折起的位置，同时抹平接缝处的锯齿。
-        let crease: Vec<Pos2> = (0..=rows)
-            .map(|i| {
-                let (fold, y, _) = fold_at(i);
-                pos2(fold, y)
-            })
-            .collect();
-        p.add(egui::Shape::line(
-            crease,
-            egui::Stroke::new(1.6, Color32::from_white_alpha((110.0 * shade) as u8)),
-        ));
+        let sign = if dir > 0 {
+            crate::flip::CURL_RIGHT
+        } else {
+            crate::flip::CURL_LEFT
+        };
+        let edge_x = if dir > 0 { rect.right() } else { rect.left() };
+        let start = pos2(edge_x, rect.top() + apex * h);
+        let pointer = pos2(edge_x - (dir as f32) * prog * w, start.y);
+        let (cpos, cdir, radius) = crate::flip::curl_params(rect, sign, start, pointer)
+            .unwrap_or((rect.center(), vec2(0.0, 0.0), 0.0));
+        let g = crate::flip::curl_frame(rect, cpos, cdir, radius, ctex, uv, ctint, back_tint);
+        p.add(egui::Shape::mesh(g.drop));
+        p.add(egui::Shape::mesh(g.front));
+        p.add(egui::Shape::mesh(g.back));
+        p.add(egui::Shape::mesh(g.self_shadow));
     }
 
     fn apply_gesture(&mut self, g: Option<reader::Gesture>, t: f64) {
@@ -7223,6 +7275,19 @@ impl App {
                             font_changed = true;
                             changed = true;
                         }
+                    }
+                });
+                // 自定义字体说明：字体文件放在 data_dir/fonts 下，重启后出现在上面列表里。
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("把 .ttf / .otf / .ttc 放进 fonts 文件夹即可选用；选中后只用这一款字体")
+                            .size(11.0)
+                            .weak(),
+                    );
+                    if ui.small_button("复制路径").clicked() {
+                        let dir = crate::settings::fonts_dir();
+                        ctx.copy_text(dir.to_string_lossy().to_string());
+                        self.toast = Some(("字体目录已复制到剪贴板".to_string(), ctx.input(|i| i.time)));
                     }
                 });
                 changed |= slider_row(
@@ -8748,6 +8813,239 @@ fn date_text(secs: u64) -> String {
     )
 }
 
+/// 勾选框状态取反：勾上就取消，没勾就加入。
+fn toggle_set(set: &mut std::collections::HashSet<std::path::PathBuf>, p: &std::path::Path) {
+    if !set.remove(p) {
+        set.insert(p.to_path_buf());
+    }
+}
+
+/// 导入界面左栏：智能扫描出来的候选书，勾选后一次性导入（不分组）。
+fn import_left(ui: &mut egui::Ui, imp: &mut crate::importer::ImportUi) {
+    use crate::importer::ImportSort;
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("智能导入").size(14.0).strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if imp.scanning {
+                ui.spinner();
+            } else if ui.button("重新扫描").clicked() {
+                imp.rescan();
+            }
+        });
+    });
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("排序").size(12.0).weak());
+        let mut sort = imp.sort;
+        egui::ComboBox::from_id_salt("import_sort")
+            .selected_text(sort.name())
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                for s in ImportSort::ALL {
+                    ui.selectable_value(&mut sort, s, s.name());
+                }
+            });
+        if sort != imp.sort {
+            imp.set_sort(sort);
+        }
+        ui.label(
+            RichText::new(format!("{} 本", imp.found.len()))
+                .size(12.0)
+                .weak(),
+        );
+    });
+    ui.separator();
+    let h = (ui.available_height() - 44.0).max(120.0);
+    let mut toggles: Vec<std::path::PathBuf> = Vec::new();
+    egui::ScrollArea::vertical()
+        .id_salt("import_left_list")
+        .auto_shrink([false, false])
+        .max_height(h)
+        .show(ui, |ui| {
+            if imp.found.is_empty() && !imp.scanning {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("常见目录里没找到 EPUB：用右侧目录浏览翻一翻")
+                        .size(12.0)
+                        .weak(),
+                );
+            }
+            for f in &imp.found {
+                let mut checked = imp.sel.contains(&f.path);
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut checked, "").changed() {
+                        toggles.push(f.path.clone());
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(f.name()).size(13.0));
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {:.1} MB · {}",
+                                f.from_name(),
+                                f.size as f64 / 1_048_576.0,
+                                date_text(f.mtime)
+                            ))
+                            .size(11.0)
+                            .weak(),
+                        );
+                    });
+                });
+            }
+        });
+    for p in toggles {
+        toggle_set(&mut imp.sel, &p);
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        if ui.button("全选").clicked() {
+            for f in &imp.found {
+                imp.sel.insert(f.path.clone());
+            }
+        }
+        if ui.button("清空").clicked() {
+            imp.sel.clear();
+        }
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let n = imp.sel.len();
+            let importing = imp.importing;
+            let text = if importing {
+                format!("导入中 {}/{}", imp.done, imp.total)
+            } else {
+                format!("导入选中（{n}）")
+            };
+            if ui
+                .add_enabled(
+                    n > 0 && !importing,
+                    egui::Button::new(RichText::new(text).size(13.0)),
+                )
+                .clicked()
+            {
+                let books: Vec<std::path::PathBuf> = imp
+                    .found
+                    .iter()
+                    .filter(|f| imp.sel.contains(&f.path))
+                    .map(|f| f.path.clone())
+                    .collect();
+                imp.start_import_files(books);
+            }
+        });
+    });
+}
+
+/// 导入界面右栏：一层层翻目录，既能勾散书导入，也能把整个文件夹作为分组导入。
+fn import_right(ui: &mut egui::Ui, imp: &mut crate::importer::ImportUi) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("目录浏览").size(14.0).strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("上一级").clicked() {
+                if let Some(p) = imp.view.parent.clone() {
+                    imp.navigate(p);
+                }
+            }
+        });
+    });
+    let path_txt = imp.dir.to_string_lossy().to_string();
+    ui.label(RichText::new(truncate_chars(&path_txt, 42)).size(11.0).weak())
+        .on_hover_text(path_txt);
+    if let Some(err) = &imp.view.error {
+        ui.label(
+            RichText::new(err.clone())
+                .size(11.0)
+                .color(Color32::from_rgb(0xb0, 0x3a, 0x2a)),
+        );
+    }
+    let h = (ui.available_height() - 92.0).max(100.0);
+    let mut nav: Option<std::path::PathBuf> = None;
+    let mut toggles: Vec<std::path::PathBuf> = Vec::new();
+    egui::ScrollArea::vertical()
+        .id_salt("import_right_list")
+        .auto_shrink([false, false])
+        .max_height(h)
+        .show(ui, |ui| {
+            for (name, p) in &imp.view.dirs {
+                if ui
+                    .selectable_label(false, RichText::new(format!("▸ {name}")).size(12.5))
+                    .clicked()
+                {
+                    nav = Some(p.clone());
+                }
+            }
+            if !imp.view.dirs.is_empty() && !imp.view.files.is_empty() {
+                ui.separator();
+            }
+            for f in &imp.view.files {
+                let mut checked = imp.dir_sel.contains(&f.path);
+                ui.horizontal(|ui| {
+                    if ui.checkbox(&mut checked, "").changed() {
+                        toggles.push(f.path.clone());
+                    }
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(f.name()).size(12.5));
+                        ui.label(
+                            RichText::new(format!(
+                                "{:.1} MB · {}",
+                                f.size as f64 / 1_048_576.0,
+                                date_text(f.mtime)
+                            ))
+                            .size(11.0)
+                            .weak(),
+                        );
+                    });
+                });
+            }
+            if imp.view.dirs.is_empty() && imp.view.files.is_empty() && imp.view.error.is_none() {
+                ui.add_space(6.0);
+                ui.label(
+                    RichText::new("这个目录里没有子目录或 EPUB")
+                        .size(12.0)
+                        .weak(),
+                );
+            }
+        });
+    if let Some(p) = nav {
+        imp.navigate(p);
+    }
+    for p in toggles {
+        toggle_set(&mut imp.dir_sel, &p);
+    }
+    ui.separator();
+    ui.horizontal(|ui| {
+        ui.label(RichText::new("分组名").size(12.0).weak());
+        ui.add(egui::TextEdit::singleline(&mut imp.group).desired_width(110.0));
+    });
+    ui.horizontal(|ui| {
+        let importing = imp.importing;
+        if ui
+            .add_enabled(
+                !importing,
+                egui::Button::new(RichText::new("导入整个文件夹").size(12.5)),
+            )
+            .on_hover_text("连同子目录一起导入，作为一个分组")
+            .clicked()
+        {
+            let dir = imp.dir.clone();
+            let group = imp.group.clone();
+            imp.start_import_dir(dir, group);
+        }
+        let n = imp.dir_sel.len();
+        if ui
+            .add_enabled(
+                n > 0 && !importing,
+                egui::Button::new(RichText::new(format!("导入选中（{n}）")).size(12.5)),
+            )
+            .clicked()
+        {
+            let books: Vec<std::path::PathBuf> = imp
+                .view
+                .files
+                .iter()
+                .filter(|f| imp.dir_sel.contains(&f.path))
+                .map(|f| f.path.clone())
+                .collect();
+            imp.start_import_files(books);
+        }
+    });
+}
+
 fn page_label(cur: Option<usize>, total: Option<usize>) -> String {
     match (cur, total) {
         (Some(c), Some(t)) => format!("{c}/{t}"),
@@ -8824,7 +9122,7 @@ mod tests {
     #[test]
     fn page_cache_evicts_by_count_and_bytes() {
         let over = App::cache_over;
-        let (pages, bytes) = (App::CACHE_PAGES, App::CACHE_BYTES);
+        let (pages, bytes) = (App::cache_pages(), App::cache_bytes());
         assert!(!over(1, bytes), "只有一页时不淘汰");
         assert!(!over(1, bytes * 2), "单页超字节也必须留着");
         assert!(!over(pages, bytes), "页数与字节都没超");
@@ -8864,4 +9162,5 @@ mod tests {
             Some((11, 17))
         );
     }
+
 }

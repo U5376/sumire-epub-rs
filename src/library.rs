@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::epub::Book;
-use crate::settings::{books_dir, copy_into_library, data_dir};
+use crate::settings::{books_dir, data_dir};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortMode {
@@ -67,6 +67,7 @@ struct Meta {
     order: usize,
 }
 
+#[derive(Clone)]
 pub struct Library {
     pub entries: Vec<Entry>,
     pub sort: SortMode,
@@ -102,7 +103,69 @@ fn file_key(p: &Path) -> String {
 
 /// 自定义封面文件位置：放在数据目录的 covers 下，按书名文件命名。
 pub fn cover_file(p: &Path) -> PathBuf {
-    data_dir().join("covers").join(file_key(p))
+    crate::settings::covers_dir().join(file_key(p))
+}
+
+/// 把一本书的封面转成母版尺寸的 WebP 存进 covers 目录；真的写入了新文件才返回 true。
+/// 已有封面（用户自定义的优先）就跳过：重复转码只会白白多读一次盘。
+pub fn ensure_cover(p: &Path) -> bool {
+    let dst = cover_file(p);
+    if dst.exists() {
+        return false;
+    }
+    let bytes = match Book::open(p).ok().and_then(|b| b.cover_bytes()) {
+        Some(b) => b,
+        None => return false,
+    };
+    let webp = match crate::importer::encode_cover(&bytes) {
+        Some(v) => v,
+        None => return false,
+    };
+    if let Some(dir) = dst.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    fs::write(&dst, &webp).is_ok()
+}
+
+/// 导入一本书：拷进书库（`group` 非空时放进同名分组子目录），顺带生成封面缩略图。
+/// 返回书库内的目标路径；文件本身不是 EPUB 或拷贝失败时返回 None。
+pub fn import_file(src: &Path, group: Option<&str>) -> Option<PathBuf> {
+    if !is_epub(src) {
+        return None;
+    }
+    let name = src.file_name()?.to_os_string();
+    let group = group.map(str::trim).filter(|g| !g.is_empty());
+    let dst = match group {
+        Some(g) => {
+            let dir = books_dir().join(safe_dir_name(g));
+            fs::create_dir_all(&dir).ok()?;
+            dir.join(name)
+        }
+        None => books_dir().join(name),
+    };
+    if dst != src && fs::copy(src, &dst).is_err() {
+        return None;
+    }
+    ensure_cover(&dst);
+    Some(dst)
+}
+
+/// 分组目录名清洗：去掉路径分隔符与 Windows 保留字符，避免拼出非法路径。
+fn safe_dir_name(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c.is_control() {
+            out.push('_');
+        } else {
+            out.push(c);
+        }
+    }
+    let t = out.trim_matches(['.', ' ']).to_string();
+    if t.is_empty() {
+        "导入".to_string()
+    } else {
+        t
+    }
 }
 
 /// 用一张图片替换书的封面；成功返回 true。
@@ -111,15 +174,17 @@ pub fn set_cover(p: &Path, src: &Path) -> bool {
         Ok(b) => b,
         Err(_) => return false,
     };
-    // 先试解码，避免把非图片文件写进封面缓存
-    if crate::render::decode_rgba(&bytes).is_none() {
-        return false;
-    }
+    // 统一转成 WebP 缩略图：自定义封面同样进 covers 目录，
+    // 书架不必为了显示一格封面去解一张几 MB 的原图。
+    let webp = match crate::importer::encode_cover(&bytes) {
+        Some(v) => v,
+        None => return false,
+    };
     let dst = cover_file(p);
     if let Some(dir) = dst.parent() {
         let _ = fs::create_dir_all(dir);
     }
-    fs::write(&dst, &bytes).is_ok()
+    fs::write(&dst, &webp).is_ok()
 }
 
 impl Library {
@@ -220,10 +285,7 @@ impl Library {
     }
 
     pub fn add(&mut self, src: &Path) -> Option<PathBuf> {
-        if !is_epub(src) {
-            return None;
-        }
-        let dst = copy_into_library(src)?;
+        let dst = import_file(src, None)?;
         let fresh = Library::scan();
         self.entries = fresh.entries;
         self.meta = fresh.meta;

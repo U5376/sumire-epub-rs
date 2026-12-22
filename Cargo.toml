@@ -4,17 +4,18 @@ version = "0.1.0"
 edition = "2021"
 description = "Sumire EPUB reader (Windows single exe)"
 
+[lib]
+name = "sumire"
+crate-type = ["cdylib", "rlib"]
+
 [[bin]]
 name = "sumire"
 path = "src/main.rs"
 
 [dependencies]
-winit = "0.30"
+winit = { version = "0.30", features = ["android-native-activity"] }
 egui = { version = "0.38", default-features = false }
 egui-winit = { version = "0.38", default-features = false, features = ["clipboard"] }
-egui_glow = { version = "0.38", default-features = false }
-glutin = "0.32"
-glutin-winit = "0.5"
 tiny-skia = { version = "0.12", default-features = false, features = ["std"] }
 ab_glyph = "0.2"
 ab_glyph_rasterizer = "0.1"
@@ -25,19 +26,14 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 libwebp-sys = "0.14.5"
 
 [profile.release]
-opt-level = "z"
+# 不用 opt-level="z"：它会关掉向量化与循环展开，而光栅化内核（raster.rs）
+# 是逐像素热点，实测同一份代码 z 下仿真翻页整帧 31.1ms、O3 下 22.1ms。
+# 体积交给 LTO + strip + UPX，代码段本来就会被压掉大半，用慢一倍换几 KB 不划算。
+opt-level = 3
 lto = true
 codegen-units = 1
 panic = "abort"
 strip = true
-
-# 图片解码 / 光栅化是翻页卡顿的根源：image 与 tiny-skia 单独开到 O3，
-# 全局 opt-level=z 会让这两块慢好几倍（一张整页插图解码 + 缩放要 800ms 以上）。
-[profile.release.package.image]
-opt-level = 3
-
-[profile.release.package.tiny-skia]
-opt-level = 3
 
 # debug 构建默认所有依赖都是 -O0：插图解码 + 光栅化 + zlib 解压会慢 5~10 倍，
 # 翻页卡到没法测观感。只把这几块重计算的依赖开到 O3。
@@ -61,3 +57,6 @@ opt-level = 3
 
 [profile.dev.package.flate2]
 opt-level = 3
+
+[target.'cfg(not(target_os = "android"))'.dependencies]
+softbuffer = { version = "0.4", default-features = false }

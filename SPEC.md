@@ -379,8 +379,10 @@ tiny_skia::Pixmap (视口尺寸, 不透明)
 
 | 常量 | 值 | 来源/理由 |
 |---|---|---|
-| `PAD_Y` | **14.0 px** | 页首/页底安全边距，防 ascent/注音/傍点带贴边被裁（`class_list.py:784`） |
-| `PAD_X` | **15.0 px** | **必须等于滚动条宽**，使滚动条能盖在右缘留白里、不压字（`class_list.py:5418`） |
+| `PAGE_BAND` | **24.0 px** | 页眉页脚文字带占位高度：章节名 13px 贴页顶 2px、页码与时间电量 11px 贴页底 6px，墨迹各占约 15 / 17px，再留 7px 呼吸间距 |
+| `PAD_Y` | **30.0 px**（默认档 = 标准） | 上下页边距。文本到页边的距离是排版属性，取固定逻辑像素、不随窗口缩放；生效值下限恒为 `PAGE_BAND`（24px），正文与插图不会压到页眉页脚 |
+| `PAD_X` | **26.0 px**（默认档 = 标准） | 左右页边距，固定逻辑像素。iReader 的 `Padding + Margin` 是按设备屏宽归一化的（phone35 0.18、pad70 0.27、pad100 0.32），照搬到桌面窗口会越宽越窄，故改用固定值；远大于 `SCROLLBAR_W`，滚动条落在右缘留白里、不压字 |
+| `HEAD_PAD` | **18.0 px** | 页眉页脚文字带的左右贴边距离，固定值不跟正文边距联动，调排版边距时章节名/页码位置不动 |
 | `SCROLLBAR_W` | **15.0 px** | `FlatScrollbar::WIDTH` |
 | 边缘热区 | `clamp(视口宽 * 0.10, 40, 72)` px | 窄条只贴边，正文区不参与翻页（`page_hot_zone`） |
 | 短按阈值 | **< 0.35 s 且位移 ≤ 4 px** | 超过即判长按/拖拽 → 归选区，不翻页 |
@@ -480,7 +482,16 @@ release→ 位移 ≤ 4px 且 (now - t0) < 0.35s：翻页 + cancel_press() 清�
 
 字体栈：用户选定 CJK 字体 → 系统回退链（Windows: 宋体/微软雅黑/游明朝/メイリオ；Android: Noto Sans CJK）。**西文单独字体族**（衬线 CJK → Cambria/Georgia/Times，无衬线 CJK → Segoe UI/Arial），因为中文衬线体的拉丁字形是等宽 8px、比例全丢。
 
-字号 8~24（默认 12），行距 1.0~3.0 步 0.1（默认 1.0），图高 0.3~1.0 步 0.1（默认 0.8）。
+字号 8~24（默认 12），行距 1.0~3.0（默认 1.4，即「标准」预设），图高 0.3~1.0 步 0.1（默认 0.8）。
+三档排版预设（紧凑 / 标准 / 宽松）的行距 / 缩进 / 段距取自 iReader 排版资源
+（`LineSpace` / `SectSpace` / `IndentChar`），边距不照搬其 `Padding` + `Margin` 的比例值
+（见 8.1，改用固定逻辑像素，只保留「紧凑 < 标准 < 宽松」的相对关系）：左右 18 / 26 / 34 px，
+上下从 `PAGE_BAND` 起算 24 / 30 / 38 px，三档都留出与页眉页脚文字带的呼吸间距，见
+`settings::TYPO_PRESETS`。字号不随预设变化，与 iReader 一致（其样式资源里没有字号项，
+字号是独立滑条）。
+插图尺寸上限（`boxes_for` 的 `spec_w` / `spec_h`）就是正文栏可用范围：宽 = `视口宽 - 2*PAD_X`、
+高 = `视口高 - 2*生效PAD_Y - 半行额外行距`（图片行行顶会先吃掉半个行距，不预留图底会越过正文栏），
+两者都向下对齐到 32px 网格且不做最小值抬升，长条插图不会越出正文栏压到页脚。
 
 ---
 
@@ -526,12 +537,19 @@ release→ 位移 ≤ 4px 且 (now - t0) < 0.35s：翻页 + cancel_press() 清�
 
 ### 9.5 设置面板
 
-- 主题：浅色 / 深色
-- 字号 8~24、行距 1.0~3.0、图高 0.3~1.0（滑块，值就地显示）
-- 字体：系统 CJK 字体列表（`fontdb` 扫描，按 `family` 去重）
-- 翻页模式：滚动文本 / 章内翻页 / 全局翻页（下拉，与阅读区即时联动）
-- 置顶窗口、阅读区停靠/浮动（桌面端）
-- 快捷键说明
+阅读页中央呼出的底部面板，按 iReader 7.4 的样式分三页（左右拖动切页，底部「图标 + 文字」页标签既能点也能当指示器）：
+
+| 页 | 内容 | 行 |
+|---|---|---|
+| 0 亮度主题 | 亮度（最左按钮切「系统亮度 / 滑条亮度」，右侧滑条）、日间/夜间分段控件 + 正方形主题色卡（含自定义卡）、显示信息占位 | 3 |
+| 1 字号排版 | 字号滑条 + 字体下拉框（同一行）、排版预设（紧凑/标准/宽松/自定义）、已保存的自定义方案名 | 3 |
+| 2 翻页操作 | 翻页动画（滑动/仿真/无动作分段控件）、翻页热区、上滑返回书架开关、界面大小步进 | 4 |
+
+排版细项（行距 / 段距 / 首行缩进 / 上下边距 / 左右边距）全部收进「自定义排版」弹窗，面板上只留一个入口按钮：原来第二页六行滑条挤在一起，翻页起手经常蹭到，误触调乱排版。弹窗内可把当前五项参数存为命名方案，最多 3 套，落盘到 `settings.txt` 的 `tslot0..2`；方案名按名字列出在第二页底部，点一下即套用，参数与某套方案完全一致时高亮该方案。
+
+面板高度三页一致（行高 44），行数少的页整体垂直居中，切页时控件不会上下跳；最后打开的那一页记在 `panel_page`，下次呼出直接落回原页（拖动落定与标签点击都会记）。选中态统一用蓝色描边（`BarCols::sel`），不跟面板暖橙强调色混用——橙框画在羊皮纸 / 护眼底色上分不清。主题色卡把「浅色」「深色」各自排在本类最前，两套主题表的下标顺序随之变更，旧配置按 v7→v8 映射换算，用户原选主题保持不变。
+
+设置窗口（`ui.rs` 的窗口版）沿用同一份参数与量化步长，分组顺序与面板一致：字号 → 排版预设 → 行距 → 段距 → 首行缩进 → 上下边距 → 左右边距，另有翻页热区、界面缩放、上滑返回等。
 
 ### 9.6 输入映射
 
@@ -588,9 +606,9 @@ cache\<book_id>\cover.png
 
 ### 12.1 路径
 
-- 入口：`#[no_mangle] fn android_main(app: AndroidApp)`，内部用 `android-activity` + `egui-winit` + `egui_glow`（与桌面共享 `App` 状态机）
-- 构建：`cargo-ndk` 交叉编译 `.so` + Gradle 出 APK（需 Android SDK + NDK）
-- 呈现：egui_glow 直接走 GLES，**不需要 softbuffer**
+- 入口：`#[no_mangle] fn android_main(app: AndroidApp)`（`extern "Rust"`，`android-activity` 按此符号 dlsym），内部用 `android-activity` 建 `EventLoop`，与桌面共享 `App` 状态机
+- 构建：GitHub Actions 线上跑 `cargo-ndk` 交叉编译 `.so` + `aapt2`/`zipalign`/`apksigner` 出 APK（本地不装 SDK/NDK/JDK）
+- 呈现：P1 仍走 egui_glow + GLES；P2 切到 `ANativeWindow_lock` 直写 Surface（不碰 GL/EGL，GLES2 老机也通）
 
 ### 12.2 体积
 
@@ -605,18 +623,26 @@ cache\<book_id>\cover.png
 | 同步策略 | 只同步"章节 + 百分比"，**不按页号同步** |
 | 输入法 | egui 在 Android 的中文 IME 候选框定位有历史坑，搜索框/书签命名要实测 |
 | 触摸 | §9.6 的手势参数可直接复用（0.35 s / 4 px） |
+| 系统字体 | `fontdb::Database::load_system_fonts()` 在 Android 上是空实现，必须走 `platform::font_db()` 的 `/system/fonts` 兜底，否则一个字都画不出来 |
 
-### 12.4 平台抽象
+### 12.4 平台抽象（P1 已落地）
 
 ```rust
 pub trait Presenter {
-    fn create_surface(&mut self, window: &Window) -> Result<()>;
-    fn resize(&mut self, w: u32, h: u32);
-    fn paint(&mut self, egui_output: &egui::FullOutput);
+    fn size(&self) -> (u32, u32);
+    fn present(&mut self, surface: &cpu::CpuSurface, dirty: cpu::Rect) -> bool;
 }
 ```
 
-桌面 = `glow` on `glutin`；Android = `glow` on `EGL`。上层（`app.rs` / `reader/` / `render/`）**不认识平台**。
+| 模块 | 内容 |
+|---|---|
+| `platform::cpu` | `CpuSurface`（预乘 RGBA8888 整帧缓冲）+ `Rect` 脏区累积/并集/裁剪；上屏只提交脏区 |
+| `platform::android` | `ANativeWindow_lock` / `unlockAndPost` 直写，自带 stride 对齐与 lock 放大后的重绘 |
+| `platform::desktop` | softbuffer 直写窗口（`0RGB`，预乘丢 alpha 等价于与黑底合成） |
+| `budget` | 档位化内存上限（桌面 / 安卓高端 / 安卓低端），桌面档与旧常量一致 |
+| `paths` | 数据目录：桌面 = exe 目录，安卓 = `internal_data_path()` |
+
+上层（`app.rs` / `reader/` / `render/`）**不认识平台**。P2 的接线顺序：先桌面 softbuffer（本机可验），再安卓 ANativeWindow。
 
 ---
 

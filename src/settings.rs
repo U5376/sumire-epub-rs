@@ -369,14 +369,11 @@ impl Settings {
     }
 }
 
-/// 便携式数据目录：固定放在 exe 所在目录（首次运行从旧的 %APPDATA%\sumire 迁移）。
+/// 便携式数据目录：桌面固定放在 exe 所在目录（首次运行从旧的 %APPDATA%\sumire 迁移）；
+/// Android 用应用私有目录。具体路径由 [`crate::paths::data_root`] 决定。
 pub fn data_dir() -> PathBuf {
     static MIGRATE: std::sync::Once = std::sync::Once::new();
-    let dir = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let _ = fs::create_dir_all(&dir);
+    let dir = crate::paths::data_root();
     let d = dir.clone();
     MIGRATE.call_once(|| migrate_legacy(&d));
     dir
@@ -421,6 +418,21 @@ fn migrate_legacy(dir: &Path) {
 
 pub fn books_dir() -> PathBuf {
     let dir = data_dir().join("books");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// 封面缓存目录：导入时把书里的封面压成 webp 存这儿，书架不再每次开书解压原图。
+pub fn covers_dir() -> PathBuf {
+    let dir = data_dir().join("covers");
+    let _ = fs::create_dir_all(&dir);
+    dir
+}
+
+/// 用户字体目录：把 .ttf / .otf / .ttc 放进来即可在设置里选用，
+/// 选中后只使用这一款字体，不做系统字体回退。
+pub fn fonts_dir() -> PathBuf {
+    let dir = data_dir().join("fonts");
     let _ = fs::create_dir_all(&dir);
     dir
 }

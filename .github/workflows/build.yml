@@ -1,0 +1,128 @@
+name: build
+
+# 线上构建：桌面 Windows 单 exe + 安卓 APK。
+# 本地不需要装 NDK / SDK / JDK，全部由 GitHub 的 runner 现装现编。
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  ANDROID_API: "23"
+  ANDROID_TARGET_API: "33"
+  ANDROID_BUILD_TOOLS: "34.0.0"
+  NDK_VERSION: "27.0.12077973"
+
+jobs:
+  desktop:
+    name: Windows exe
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: desktop
+
+      - name: 单元测试
+        run: cargo test --all-targets --locked
+
+      - name: 构建 release
+        run: cargo build --release --locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sumire-windows-x64
+          path: target/release/sumire.exe
+          if-no-files-found: error
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      # SDK：只要 platform 的 android.jar 与 build-tools（aapt2 / zipalign / apksigner）
+      - uses: android-actions/setup-android@v3
+
+      - name: 安装 Android SDK 组件与 NDK
+        run: |
+          yes | sdkmanager --licenses > /dev/null
+          sdkmanager --install \
+            "platforms;android-${{ env.ANDROID_TARGET_API }}" \
+            "build-tools;${{ env.ANDROID_BUILD_TOOLS }}" \
+            "ndk;${{ env.NDK_VERSION }}"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/${{ env.NDK_VERSION }}" >> "$GITHUB_ENV"
+
+      - name: 安装 cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      # 只编 lib（cdylib）：安卓侧的入口是 android_main，桌面 bin 用不上。
+      # API 23 对应安卓 6，armeabi-v7a 覆盖 32 位老机，arm64-v8a 覆盖新机。
+      - name: 交叉编译 libsumire.so
+        run: |
+          cargo ndk \
+            -p "${{ env.ANDROID_API }}" \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -o android/lib \
+            build --release --lib --locked
+          find android/lib -name '*.so' -exec ls -lh {} \;
+
+      - name: 打包 APK（aapt2 + zip + zipalign + apksigner）
+        run: |
+          set -eux
+          BUILD=android/build
+          rm -rf "$BUILD"
+          mkdir -p "$BUILD"
+
+          BT="$ANDROID_HOME/build-tools/${{ env.ANDROID_BUILD_TOOLS }}"
+          JAR="$ANDROID_HOME/platforms/android-${{ env.ANDROID_TARGET_API }}/android.jar"
+
+          # 1) 编译资源，2) 生成二进制清单 + resources.arsc
+          "$BT/aapt2" compile --dir android/res -o "$BUILD/res.zip"
+          "$BT/aapt2" link \
+            -o "$BUILD/base.apk" \
+            -I "$JAR" \
+            --manifest android/AndroidManifest.xml \
+            --min-sdk-version "${{ env.ANDROID_API }}" \
+            --target-sdk-version "${{ env.ANDROID_TARGET_API }}" \
+            --auto-add-overlay \
+            "$BUILD/res.zip"
+
+          # 3) 把两种 ABI 的 .so 塞进 APK（不压缩：安装后直接从 APK 映射，省一次解压）
+          mkdir -p "$BUILD/lib/arm64-v8a" "$BUILD/lib/armeabi-v7a"
+          cp android/lib/arm64-v8a/libsumire.so "$BUILD/lib/arm64-v8a/"
+          cp android/lib/armeabi-v7a/libsumire.so "$BUILD/lib/armeabi-v7a/"
+          cp "$BUILD/base.apk" "$BUILD/app.apk"
+          (cd "$BUILD" && zip -0 -r app.apk lib)
+
+          # 4) 对齐（.so 按页对齐，-p）后签名
+          "$BT/zipalign" -f -p 4 "$BUILD/app.apk" "$BUILD/aligned.apk"
+          keytool -genkeypair -keystore "$BUILD/sumire.jks" -storepass sumire -keypass sumire \
+            -alias sumire -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Sumire"
+          "$BT/apksigner" sign \
+            --ks "$BUILD/sumire.jks" \
+            --ks-pass pass:sumire \
+            --key-pass pass:sumire \
+            --out "$BUILD/sumire.apk" \
+            "$BUILD/aligned.apk"
+          "$BT/apksigner" verify --print-certs "$BUILD/sumire.apk"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sumire-android
+          path: android/build/sumire.apk
+          if-no-files-found: error

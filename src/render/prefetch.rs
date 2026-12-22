@@ -344,8 +344,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -440,8 +439,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -508,8 +506,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -615,8 +612,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -760,8 +756,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,

@@ -489,7 +489,17 @@ pub fn load(
     if let Some(id) = emoji_id {
         skip.push(id);
     }
-    let ids = candidate_ids(&db, &skip);
+    // 用户指定了字体、且它自带汉字字形：只认这一款，不再挂回退栈。
+    // 这是「指定该字体就只使用这个字体」的落点——回退栈里任何一款系统字体
+    // 都会让版面出现两三种笔形混排，观感就不统一了。
+    // 字体本身没有汉字字形时（用户塞了个拉丁字体）仍然保留回退，
+    // 否则整页正文会变成空白豆腐块。
+    let strict = cjk_family.is_some() && cjk.glyph_id('中').0 != 0;
+    let ids = if strict {
+        Vec::new()
+    } else {
+        candidate_ids(&db, &skip)
+    };
     Some(Fonts {
         cjk,
         latin,
@@ -629,7 +639,7 @@ impl Fonts {
         let mut g = self.masks.lock().unwrap_or_else(|e| e.into_inner());
         // 位图按字形 × 字号 × 4 档亚像素缓存，单页工作集不过一两千条，整本也就几千条；
         // 真超限就整表清空——清空后重算一页的字形约 20ms，比重算每个字的淘汰顺序便宜。
-        if g.len() > 16384 {
+        if g.len() > crate::budget::current().glyph_masks {
             g.clear();
         }
         g.insert(key, m.clone());

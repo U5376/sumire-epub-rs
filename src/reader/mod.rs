@@ -1617,8 +1617,7 @@ mod tests {
             Some(r) => r,
             None => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -1682,8 +1681,7 @@ mod tests {
             return None;
         }
         let book = Book::open(&p).ok()?;
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)?;
         let mut r = crate::render::Renderer::new(fonts);
         let styles = r.build_styles(19.0);
@@ -2011,8 +2009,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -2065,8 +2062,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -2145,8 +2141,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -2452,8 +2447,7 @@ mod tests {
     /// 否则阅读窗里会显示成空白或方块。
     #[test]
     fn rare_and_emoji_chars_have_glyphs() {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -2538,8 +2532,7 @@ mod tests {
             Some(r) => r,
             None => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)
             .expect("fonts");
         let mut rend = crate::render::Renderer::new(fonts);
@@ -2692,8 +2685,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -2837,8 +2829,7 @@ mod tests {
             Ok(b) => b,
             Err(_) => return,
         };
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
             Some(f) => f,
             None => return,
@@ -3051,8 +3042,7 @@ mod tests {
                 .and_then(|s| s.to_str())
                 .unwrap_or(path);
             println!("=== {name} ===");
-            let mut db = fontdb::Database::new();
-            db.load_system_fonts();
+            let db = crate::platform::font_db();
             let fonts =
                 match glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None) {
                     Some(f) => f,
@@ -3404,8 +3394,7 @@ mod tests {
     /// 有《》的行与没有的行不许差半格（两端对齐 + 行尾标点右挂的实际效果）。
     #[test]
     fn justified_lines_align_right_in_pixels() {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)
             .expect("fonts");
         let mut rend = crate::render::Renderer::new(fonts);
@@ -3497,8 +3486,7 @@ mod tests {
     #[test]
     #[ignore]
     fn probe_line_end_ink() {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)
             .expect("fonts");
         let mut rend = crate::render::Renderer::new(fonts);

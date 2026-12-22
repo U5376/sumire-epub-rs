@@ -1,0 +1,725 @@
+//! 书架导入：智能扫描、目录浏览、封面缩略图转码。
+//!
+//! 手机存储动辄几万个文件，全盘遍历既慢又费电（分区存储下大部分目录还读不到），
+//! 所以这里的扫描一律走白名单目录 + 深度/条数硬上限，宁可有漏也不做全盘扫。
+
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::UNIX_EPOCH;
+
+use crate::library::Library;
+
+/// 封面母版尺寸：2:3，书架格子按这个比例画。
+///
+/// 书架格子在常见屏幕上只有 160~500 物理像素宽（桌面 900 宽窗口约 160，
+/// 手机竖屏约 490），512 已经覆盖绝大多数情况；上屏时再按格子实际像素
+/// 缩放（见 `decode_cover`），所以这里不必按原图或 600x900 那种分辨率存。
+pub const COVER_W: u32 = 512;
+pub const COVER_H: u32 = 768;
+/// WebP 质量：512x768 下 80 大约 40~80KB。
+const COVER_QUALITY: f32 = 80.0;
+
+/// 智能扫描深度上限（来源目录本身算 0）。
+const MAX_DEPTH: usize = 2;
+/// 单次扫描最多进入的目录数 / 收集的文件数。
+const MAX_DIRS: usize = 400;
+const MAX_FILES: usize = 2000;
+/// 目录浏览一屏最多列多少项。
+const MAX_BROWSE: usize = 600;
+
+/// 智能扫描排序。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportSort {
+    Recent,
+    Name,
+    Size,
+}
+
+impl ImportSort {
+    pub const ALL: [ImportSort; 3] = [ImportSort::Recent, ImportSort::Name, ImportSort::Size];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            ImportSort::Recent => "时间倒序",
+            ImportSort::Name => "文件名",
+            ImportSort::Size => "文件大小",
+        }
+    }
+}
+
+/// 扫描到的一本候选书。
+#[derive(Clone, Debug)]
+pub struct Found {
+    pub path: PathBuf,
+    /// 来源目录（Download / Books ...），列表里显示书的出处。
+    pub from: PathBuf,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+impl Found {
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default()
+    }
+
+    /// 来源目录的显示名（来源根目录的最后一节）。
+    pub fn from_name(&self) -> String {
+        self.from
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| self.from.to_string_lossy().to_string())
+    }
+}
+
+fn is_epub(p: &Path) -> bool {
+    p.extension()
+        .map(|e| e.to_string_lossy().eq_ignore_ascii_case("epub"))
+        .unwrap_or(false)
+}
+
+fn meta_of(p: &Path) -> (u64, u64) {
+    let md = match fs::metadata(p) {
+        Ok(m) => m,
+        Err(_) => return (0, 0),
+    };
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    (md.len(), mtime)
+}
+
+/// 智能扫描的候选来源目录（手机 / 桌面上常见的放书位置）。
+pub fn smart_roots() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    let mut push = |p: PathBuf| {
+        if p.is_dir() && !v.contains(&p) {
+            v.push(p);
+        }
+    };
+    #[cfg(target_os = "android")]
+    {
+        let base = Path::new("/storage/emulated/0");
+        for n in [
+            "Download",
+            "Documents",
+            "Books",
+            "book",
+            "eBooks",
+            "Kindle",
+            "WPS",
+            "BaiduNetdisk",
+        ] {
+            push(base.join(n));
+        }
+        // 没有存储权限时也能把书推进来：应用自己的外部目录（USB / MTP 可访问）。
+        if let Some(d) = crate::paths::android_external_root() {
+            push(d);
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        for key in ["USERPROFILE", "HOME"] {
+            if let Some(home) = std::env::var_os(key).map(PathBuf::from) {
+                for n in ["Downloads", "Documents", "Books", "Desktop"] {
+                    push(home.join(n));
+                }
+            }
+        }
+        push(crate::settings::books_dir());
+    }
+    v
+}
+
+/// 目录浏览的起点。
+pub fn browse_root() -> PathBuf {
+    #[cfg(target_os = "android")]
+    {
+        for p in ["/storage/emulated/0", "/sdcard"] {
+            if Path::new(p).is_dir() {
+                return PathBuf::from(p);
+            }
+        }
+        if let Some(d) = crate::paths::android_external_root() {
+            return d;
+        }
+        crate::settings::data_dir()
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        if let Some(home) = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+        {
+            let dl = home.join("Downloads");
+            if dl.is_dir() {
+                return dl;
+            }
+            return home;
+        }
+        crate::settings::data_dir()
+    }
+}
+
+struct ScanBudget {
+    dirs: usize,
+    files: usize,
+}
+
+fn skip_dir(name: &str) -> bool {
+    // 相册 / 视频 / 音乐 / 应用数据里不会有书，进这些目录纯属白读盘。
+    const SKIP: [&str; 16] = [
+        "Android",
+        "DCIM",
+        "Pictures",
+        "Movies",
+        "Music",
+        "Ringtones",
+        "Alarms",
+        "Notifications",
+        "Podcasts",
+        "recordings",
+        "Recordings",
+        "Cache",
+        "cache",
+        "backups",
+        "Backups",
+        "Telegram",
+    ];
+    SKIP.iter().any(|s| s.eq_ignore_ascii_case(name))
+}
+
+fn walk(
+    dir: &Path,
+    from: &Path,
+    depth: usize,
+    out: &mut Vec<Found>,
+    seen: &mut HashSet<PathBuf>,
+    b: &mut ScanBudget,
+) {
+    if depth > MAX_DEPTH || b.dirs >= MAX_DIRS || b.files >= MAX_FILES {
+        return;
+    }
+    b.dirs += 1;
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return,
+    };
+    let mut subdirs: Vec<PathBuf> = Vec::new();
+    for e in rd.flatten() {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let md = match e.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if md.is_dir() {
+            if !skip_dir(&name) {
+                subdirs.push(p);
+            }
+            continue;
+        }
+        if !is_epub(&p) {
+            continue;
+        }
+        b.files += 1;
+        if b.files > MAX_FILES {
+            return;
+        }
+        if seen.insert(p.clone()) {
+            let mtime = md
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            out.push(Found {
+                path: p,
+                from: from.to_path_buf(),
+                size: md.len(),
+                mtime,
+            });
+        }
+    }
+    for d in subdirs {
+        walk(&d, from, depth + 1, out, seen, b);
+    }
+}
+
+/// 按指定规则排序候选书。
+pub fn sort_found(v: &mut [Found], sort: ImportSort) {
+    match sort {
+        ImportSort::Recent => v.sort_by(|a, b| {
+            b.mtime
+                .cmp(&a.mtime)
+                .then_with(|| b.size.cmp(&a.size))
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        ImportSort::Name => v.sort_by(|a, b| {
+            a.name()
+                .to_lowercase()
+                .cmp(&b.name().to_lowercase())
+                .then_with(|| a.path.cmp(&b.path))
+        }),
+        ImportSort::Size => v.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path))),
+    }
+}
+
+/// 智能扫描（阻塞，调用方放到后台线程）。
+pub fn scan_smart() -> Vec<Found> {
+    let mut out: Vec<Found> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut b = ScanBudget { dirs: 0, files: 0 };
+    for root in smart_roots() {
+        walk(&root, &root, 0, &mut out, &mut seen, &mut b);
+        if b.dirs >= MAX_DIRS || b.files >= MAX_FILES {
+            break;
+        }
+    }
+    out
+}
+
+/// 一层目录的内容。
+pub struct DirView {
+    pub path: PathBuf,
+    pub parent: Option<PathBuf>,
+    pub dirs: Vec<(String, PathBuf)>,
+    pub files: Vec<Found>,
+    pub error: Option<String>,
+}
+
+/// 列出单层目录（不递归），供右栏目录浏览用。
+pub fn browse(path: &Path) -> DirView {
+    let mut v = DirView {
+        path: path.to_path_buf(),
+        parent: path.parent().map(|p| p.to_path_buf()),
+        dirs: Vec::new(),
+        files: Vec::new(),
+        error: None,
+    };
+    let rd = match fs::read_dir(path) {
+        Ok(rd) => rd,
+        Err(e) => {
+            v.error = Some(if e.kind() == std::io::ErrorKind::PermissionDenied {
+                "没有权限读取这个目录（安卓需在系统设置里授予「所有文件访问」）".to_string()
+            } else {
+                format!("读取失败：{e}")
+            });
+            return v;
+        }
+    };
+    let mut dirs: Vec<(String, PathBuf)> = Vec::new();
+    let mut files: Vec<Found> = Vec::new();
+    for e in rd.flatten().take(MAX_BROWSE) {
+        let p = e.path();
+        let name = e.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let md = match e.metadata() {
+            Ok(m) => m,
+            Err(_) => continue,
+        };
+        if md.is_dir() {
+            dirs.push((name, p));
+        } else if is_epub(&p) {
+            let (size, mtime) = meta_of(&p);
+            files.push(Found {
+                path: p,
+                from: path.to_path_buf(),
+                size,
+                mtime,
+            });
+        }
+    }
+    dirs.sort_by_cached_key(|d| d.0.to_lowercase());
+    files.sort_by_cached_key(|f| f.name().to_lowercase());
+    v.dirs = dirs;
+    v.files = files;
+    v
+}
+
+/// 递归收集某个目录下的全部 EPUB（导入整个文件夹时用）。
+pub fn collect_dir(path: &Path) -> Vec<Found> {
+    let mut out: Vec<Found> = Vec::new();
+    let mut seen: HashSet<PathBuf> = HashSet::new();
+    let mut b = ScanBudget { dirs: 0, files: 0 };
+    walk(path, path, 0, &mut out, &mut seen, &mut b);
+    out
+}
+
+/// 把任意图片转成书架用的封面母版（512x768 WebP，居中裁切保持 2:3）。
+pub fn encode_cover(bytes: &[u8]) -> Option<Vec<u8>> {
+    // WebP 源直接按目标尺寸解码（libwebp 在 YUV→RGB 那步顺带缩放），
+    // 省掉整张原图解码 + 大图重采样这两笔开销。
+    if let Some((w, h)) = crate::render::webp_size(bytes) {
+        if w > 0 && h > 0 {
+            let (tw, th) = cover_fit(w, h);
+            if let Some((data, dw, dh)) = crate::render::webp_decode_scaled(bytes, tw, th) {
+                return finish_cover(data, dw, dh);
+            }
+        }
+    }
+    let (data, w, h) = crate::render::decode_rgba(bytes)?;
+    finish_cover(data, w, h)
+}
+
+/// 按 2:3 解码封面到显示尺寸，供书架格子当纹理用。
+///
+/// 书架格子常见的物理像素宽度只有一两百到五百，直接上传 512x768 的母版
+/// 每本书要占 1.5MB 显存，而且缩小到 160 点时是 3 倍下采样，边缘容易出锯齿。
+/// 这里按格子实际像素解码：上屏基本 1:1，既清楚也不浪费。
+pub fn decode_cover(bytes: &[u8], w: u32, h: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    // 书库里的封面都是 WebP：让 libwebp 直接按目标尺寸解码，缩放融进 YUV→RGB 那一步。
+    if let Some(v) = crate::render::webp_decode_scaled(bytes, w, h) {
+        return Some(v);
+    }
+    // 兜底：书库里还没有 covers 文件、直接读的 EPUB 内嵌图。先按 2:3 裁切再缩，
+    // 免得把 3:4 的插画硬拉成 2:3 变形。
+    let (data, sw, sh) = crate::render::decode_rgba(bytes)?;
+    let img = image::RgbaImage::from_raw(sw, sh, data)?;
+    let (cw, ch) = cover_fit(sw, sh);
+    let crop = image::imageops::crop_imm(&img, (sw - cw) / 2, (sh - ch) / 2, cw, ch).to_image();
+    let scaled = if (cw, ch) == (w, h) {
+        crop
+    } else {
+        image::imageops::resize(&crop, w, h, image::imageops::FilterType::Lanczos3)
+    };
+    Some((scaled.into_raw(), w, h))
+}
+
+/// 解码结果 → 裁成 2:3 → 缩放到母版尺寸 → 编 WebP。
+fn finish_cover(data: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let img = image::RgbaImage::from_raw(w, h, data)?;
+    let (cw, ch) = cover_fit(w, h);
+    let x = (w - cw) / 2;
+    let y = (h - ch) / 2;
+    let crop = image::imageops::crop_imm(&img, x, y, cw, ch).to_image();
+    // 目标尺寸已经对齐就不用再重采样：封面多数本来就是 2:3，解码即成品。
+    let scaled = if (cw, ch) == (COVER_W, COVER_H) {
+        crop
+    } else {
+        image::imageops::resize(&crop, COVER_W, COVER_H, image::imageops::FilterType::Triangle)
+    };
+    webp_encode(&scaled)
+}
+
+/// 按 2:3 覆盖裁切算出的裁切尺寸（以母版尺寸为目标，最大不超过原图）。
+fn cover_fit(w: u32, h: u32) -> (u32, u32) {
+    // 宽高比 2:3：图比目标「宽」就按高裁，比目标「高」就按宽裁。
+    if w * COVER_H >= h * COVER_W {
+        let ch = h.min(COVER_H);
+        let cw = ((ch as u64 * COVER_W as u64) / COVER_H as u64).max(1) as u32;
+        (cw.min(w), ch)
+    } else {
+        let cw = w.min(COVER_W);
+        let ch = ((cw as u64 * COVER_H as u64) / COVER_W as u64).max(1) as u32;
+        (cw, ch.min(h))
+    }
+}
+
+fn webp_encode(img: &image::RgbaImage) -> Option<Vec<u8>> {
+    let (w, h) = img.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut out: *mut u8 = std::ptr::null_mut();
+    let n = unsafe {
+        libwebp_sys::WebPEncodeRGBA(
+            img.as_raw().as_ptr(),
+            w as i32,
+            h as i32,
+            (w * 4) as i32,
+            COVER_QUALITY,
+            &mut out,
+        )
+    };
+    if n == 0 || out.is_null() {
+        return None;
+    }
+    let v = unsafe { std::slice::from_raw_parts(out, n as usize).to_vec() };
+    unsafe { libwebp_sys::WebPFree(out.cast()) };
+    Some(v)
+}
+
+/// 后台导入的进度消息。
+enum ImportMsg {
+    /// 后台线程先算出实际要导入多少本（整夹导入要扫完才知道）。
+    Total(usize),
+    Step(usize, String),
+    Done(usize, usize, Library),
+}
+
+/// 一次导入任务。
+enum Job {
+    /// 指定的散书（不分组）。
+    Files(Vec<PathBuf>),
+    /// 整个文件夹（连同子目录），作为同名分组导入。
+    Dir(PathBuf, String),
+}
+
+/// 导入界面状态：两栏（左智能导入 / 右目录浏览）+ 进度。
+pub struct ImportUi {
+    pub sort: ImportSort,
+    pub found: Vec<Found>,
+    pub sel: HashSet<PathBuf>,
+    pub scanning: bool,
+    pub dir: PathBuf,
+    pub view: DirView,
+    pub dir_sel: HashSet<PathBuf>,
+    pub importing: bool,
+    pub done: usize,
+    pub total: usize,
+    pub current: String,
+    /// 最近一次导入结果的提示（文本, 显示到什么时候）。
+    pub note: Option<(String, f64)>,
+    /// 导入整个文件夹时的分组名（可改，默认文件夹名）。
+    pub group: String,
+    /// 窄屏（手机竖屏）下两栏退化成标签页，这里记当前页：0 = 智能导入，1 = 目录浏览。
+    pub tab: usize,
+    scan_rx: Option<Receiver<Vec<Found>>>,
+    imp_rx: Option<Receiver<ImportMsg>>,
+}
+
+impl Default for ImportUi {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ImportUi {
+    pub fn new() -> ImportUi {
+        let dir = browse_root();
+        let group = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let mut ui = ImportUi {
+            sort: ImportSort::Recent,
+            found: Vec::new(),
+            sel: HashSet::new(),
+            scanning: true,
+            view: browse(&dir),
+            dir,
+            dir_sel: HashSet::new(),
+            importing: false,
+            done: 0,
+            total: 0,
+            current: String::new(),
+            note: None,
+            group,
+            tab: 0,
+            scan_rx: None,
+            imp_rx: None,
+        };
+        ui.rescan();
+        ui
+    }
+
+    /// 重新智能扫描（后台线程，结果回来前界面照常可点）。
+    pub fn rescan(&mut self) {
+        if self.scanning && self.scan_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = channel();
+        self.scan_rx = Some(rx);
+        self.scanning = true;
+        std::thread::spawn(move || {
+            let v = scan_smart();
+            let _ = tx.send(v);
+        });
+    }
+
+    pub fn set_sort(&mut self, s: ImportSort) {
+        self.sort = s;
+        sort_found(&mut self.found, s);
+    }
+
+    /// 切换到另一个目录（右栏目录浏览）。
+    pub fn navigate(&mut self, p: PathBuf) {
+        self.view = browse(&p);
+        self.dir = p;
+        self.dir_sel.clear();
+        self.group = self
+            .dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+    }
+
+    /// 收集当前选中项（左栏勾选的散书）。
+    pub fn selected_books(&self) -> Vec<PathBuf> {
+        self.found
+            .iter()
+            .filter(|f| self.sel.contains(&f.path))
+            .map(|f| f.path.clone())
+            .collect()
+    }
+
+    /// 把某个目录（连同子目录）整体作为分组导入。
+    /// 目录收集放在后台线程里做：手机上一个大文件夹递归几百层目录，
+    /// 在 UI 线程里扫会把界面卡住一整秒。
+    pub fn start_import_dir(&mut self, dir: PathBuf, group: String) {
+        if self.importing {
+            return;
+        }
+        self.spawn_import(Job::Dir(dir, group));
+    }
+
+    /// 把选中的散书导入（不分组）。
+    pub fn start_import_files(&mut self, books: Vec<PathBuf>) {
+        if books.is_empty() || self.importing {
+            return;
+        }
+        self.spawn_import(Job::Files(books));
+    }
+
+    fn spawn_import(&mut self, job: Job) {
+        let (tx, rx) = channel();
+        self.imp_rx = Some(rx);
+        self.importing = true;
+        self.done = 0;
+        self.total = 0;
+        self.current.clear();
+        std::thread::spawn(move || {
+            let items: Vec<(PathBuf, Option<String>)> = match job {
+                Job::Files(v) => v.into_iter().map(|p| (p, None)).collect(),
+                Job::Dir(d, g) => {
+                    let g = if g.trim().is_empty() {
+                        d.file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_default()
+                    } else {
+                        g
+                    };
+                    collect_dir(&d)
+                        .into_iter()
+                        .map(|f| (f.path, Some(g.clone())))
+                        .collect()
+                }
+            };
+            let _ = tx.send(ImportMsg::Total(items.len()));
+            let mut added = 0usize;
+            let mut failed = 0usize;
+            for (i, (src, group)) in items.iter().enumerate() {
+                let name = src
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let _ = tx.send(ImportMsg::Step(i, name));
+                if crate::library::import_file(src, group.as_deref()).is_some() {
+                    added += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            // 导入完成后再扫一次书库：一次扫描比每本书都重扫便宜得多。
+            let lib = Library::scan();
+            let _ = tx.send(ImportMsg::Done(added, failed, lib));
+        });
+    }
+
+    /// 推进后台任务；有新书库时返回它（调用方负责替换 `App::lib`）。
+    pub fn poll(&mut self, now: f64) -> Option<Library> {
+        if self.scanning {
+            let r = self.scan_rx.as_ref().map(|rx| rx.try_recv());
+            match r {
+                Some(Ok(mut v)) => {
+                    self.scanning = false;
+                    self.scan_rx = None;
+                    sort_found(&mut v, self.sort);
+                    // 选中的书如果已经不在候选里（被移动 / 删除）就清掉勾选。
+                    self.sel.retain(|p| v.iter().any(|f| &f.path == p));
+                    self.found = v;
+                }
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => {
+                    self.scanning = false;
+                    self.scan_rx = None;
+                }
+                _ => {}
+            }
+        }
+        let mut lib = None;
+        if self.importing {
+            let mut msgs: Vec<ImportMsg> = Vec::new();
+            if let Some(rx) = self.imp_rx.as_ref() {
+                while let Ok(m) = rx.try_recv() {
+                    msgs.push(m);
+                }
+            }
+            for m in msgs {
+                match m {
+                    ImportMsg::Total(n) => {
+                        self.total = n;
+                        if n == 0 {
+                            self.importing = false;
+                            self.imp_rx = None;
+                            self.note = Some(("这个文件夹里没有 EPUB".to_string(), now + 4.0));
+                        }
+                    }
+                    ImportMsg::Step(i, name) => {
+                        self.done = i;
+                        self.current = name;
+                    }
+                    ImportMsg::Done(added, failed, l) => {
+                        self.importing = false;
+                        self.done = self.total;
+                        self.current.clear();
+                        self.imp_rx = None;
+                        self.note = Some((
+                            if failed == 0 {
+                                format!("已导入 {added} 本")
+                            } else {
+                                format!("已导入 {added} 本，{failed} 本失败")
+                            },
+                            now + 4.0,
+                        ));
+                        // 导入后候选列表里的书已经在书库里了，去掉避免重复勾选。
+                        self.found.retain(|f| !f.path.starts_with(crate::settings::books_dir()));
+                        self.sel.retain(|p| !p.starts_with(crate::settings::books_dir()));
+                        lib = Some(l);
+                    }
+                }
+            }
+        }
+        lib
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_cover, webp_encode};
+
+    fn solid(w: u32, h: u32) -> image::RgbaImage {
+        image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([(x % 256) as u8, (y % 256) as u8, 128, 255])
+        })
+    }
+
+    #[test]
+    fn decode_cover_matches_requested_pixels() {
+        // 书架格子的纹理必须正好是格子像素数：小于它上屏会糊，大于它就是白占显存。
+        let bytes = webp_encode(&solid(512, 768)).expect("encode");
+        for (w, h) in [(192u32, 288u32), (512, 768), (640, 960)] {
+            let (data, dw, dh) = decode_cover(&bytes, w, h).expect("decode");
+            assert_eq!((dw, dh), (w, h));
+            assert_eq!(data.len(), (w * h * 4) as usize);
+        }
+    }
+}

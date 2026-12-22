@@ -1,47 +1,48 @@
-//! 桌面外壳：winit + glutin + egui_glow，阅读区画布由 tiny-skia 合成。
+//! 应用外壳：winit 收事件 + egui 排版交互 + CPU 光栅化上屏。
+//!
+//! 路线 A：不再依赖 GL/EGL。egui 只负责「排版、命中测试、生成三角形图元」，
+//! 图元由 [`crate::platform::raster`] 扫描线光栅化进 [`CpuSurface`]，
+//! 再由 [`Presenter`] 把脏区推到窗口（桌面 softbuffer / 安卓 ANativeWindow）。
+//! 好处是整条链路可无窗口跑单测，老机器也不必背一整个驱动栈。
 
 pub mod ui;
 
-use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui_glow::glow;
-use glutin::config::ConfigTemplateBuilder;
-use glutin::context::{
-    ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext,
-};
-use glutin::display::{Display, GetGlDisplay, GlDisplay};
-use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
-use glutin_winit::DisplayBuilder;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
-use winit::raw_window_handle::HasWindowHandle;
 use winit::window::{Window, WindowId};
 
 use crate::epub::Book;
 use crate::library::Library;
+use crate::platform::cpu::{CpuSurface, Rect};
+use crate::platform::raster::{raster_frame, TextureStore};
+use crate::platform::Presenter;
 use crate::reader::Reader;
 use crate::render::{glyph, Renderer};
 use crate::settings::{books_dir, Bookmarks, Highlights, Progress, Settings};
 
+/// 窗口 + 上屏后端 + 软件帧缓冲 + egui 纹理存储。
+///
+/// 四者绑定在同一次生命周期里：窗口重建（安卓切后台回来）时整组一起换，
+/// 但阅读状态、排版结果、插图缓存留在 [`App`] 上，恢复后不必重排重解码。
 pub struct Gfx {
-    pub window: Window,
-    pub gl: Arc<glow::Context>,
-    pub context: PossiblyCurrentContext,
-    pub surface: Surface<WindowSurface>,
-    pub _display: Display,
+    pub window: Rc<Window>,
+    pub presenter: Box<dyn Presenter>,
+    pub surface: CpuSurface,
+    pub tex: TextureStore,
 }
 
 pub struct App {
     pub gfx: Option<Gfx>,
     pub ctx: egui::Context,
     pub state: Option<egui_winit::State>,
-    pub painter: Option<egui_glow::Painter>,
     pub settings: Settings,
     pub lib: Library,
     pub progress: Progress,
@@ -118,7 +119,9 @@ pub struct App {
     pub sidebar: bool,
     pub drag_hover: bool,
     pub menu: Option<egui::Pos2>,
-    pub covers: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    /// 书架封面纹理：key → (纹理像素宽度, 纹理)。纹理按格子实际像素解码，
+    /// 窗口尺寸跨过档位时才重传，见 `ui::cover_tex`。
+    pub covers: std::collections::HashMap<String, (u32, Option<egui::TextureHandle>)>,
     /// 主题色卡缩略图纹理（下标 0..16 为日间主题，16.. 为夜间主题）。
     pub theme_tex: Vec<Option<egui::TextureHandle>>,
     pub shelf_recent: bool,
@@ -194,6 +197,8 @@ pub struct App {
     pub shelf_anim: std::collections::HashMap<String, (egui::Pos2, f64)>,
     /// 正在查看详情的书。
     pub shelf_info: Option<PathBuf>,
+    /// 导入界面（`Some` 即打开）：两栏式智能导入 + 目录浏览。
+    pub import: Option<crate::importer::ImportUi>,
     /// 等待拖入图片替换封面的书。
     pub cover_target: Option<PathBuf>,
     /// 内存诊断开关（`SUMIRE_MEM=1`）：每 2 秒打印一次各缓存占用。
@@ -202,14 +207,33 @@ pub struct App {
 
 impl App {
     pub fn new() -> App {
-        let mut db = fontdb::Database::new();
-        db.load_system_fonts();
+        let db = crate::platform::font_db();
         crate::mem_stage("系统字体库");
         let db = Arc::new(db);
         let settings = Settings::load();
         let (tx, rx) = channel();
         std::thread::spawn(move || {
-            let _ = tx.send(Library::scan());
+            let lib = Library::scan();
+            let _ = tx.send(lib.clone());
+            // 老书库（这次改造之前导入的）还没有独立封面：covers 目录还空着时，
+            // 在后台把整库封面补一遍，补完再发一次书库让书架换用新封面。
+            // 只补这一轮：目录里已经有封面就说明迁移过了，之后新书由导入流程自己生成，
+            // 免得每次启动都把没有内嵌封面的书重新解压一遍。
+            let empty = crate::settings::covers_dir()
+                .read_dir()
+                .map(|d| d.count() == 0)
+                .unwrap_or(false);
+            if empty && !lib.entries.is_empty() {
+                let mut changed = false;
+                for e in &lib.entries {
+                    if crate::library::ensure_cover(&e.path) {
+                        changed = true;
+                    }
+                }
+                if changed {
+                    let _ = tx.send(Library::scan());
+                }
+            }
         });
         let ctx = egui::Context::default();
         let ui_pref = if settings.font.is_empty() {
@@ -226,7 +250,6 @@ impl App {
             gfx: None,
             ctx,
             state: None,
-            painter: None,
             settings,
             mem_diag: std::env::var_os("SUMIRE_MEM").is_some(),
             lib: Library::default(),
@@ -314,6 +337,7 @@ impl App {
             shelf_rects: Vec::new(),
             shelf_anim: std::collections::HashMap::new(),
             shelf_info: None,
+            import: None,
             cover_target: None,
         }
     }
@@ -330,13 +354,44 @@ impl App {
     }
 
     fn poll_library(&mut self) {
+        // 启动线程会发两次书库：先发扫描结果让书架立刻可用，补完封面后再发一次。
+        // 所以这里要一直收到通道断开为止，中途不能把接收端丢掉。
+        let mut got = false;
         if let Some(rx) = &self.lib_rx {
-            if let Ok(lib) = rx.try_recv() {
-                self.lib = lib;
-                self.lib_rx = None;
-                crate::mem_stage("书架就绪");
-                self.redraw();
+            loop {
+                match rx.try_recv() {
+                    Ok(lib) => {
+                        self.lib = lib;
+                        got = true;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.lib_rx = None;
+                        break;
+                    }
+                }
             }
+        }
+        if got {
+            // 封面文件可能有新增（老书库补转码）：旧纹理作废，下一帧重新加载。
+            self.covers.clear();
+            crate::mem_stage("书架就绪");
+            self.redraw();
+        }
+    }
+
+    /// 推进导入界面的后台扫描 / 导入进度；导入完成时整体换上新书库。
+    fn poll_import(&mut self) {
+        let now = self.ctx.input(|i| i.time);
+        let lib = match self.import.as_mut() {
+            Some(ui) => ui.poll(now),
+            None => None,
+        };
+        if let Some(lib) = lib {
+            self.lib = lib;
+            // 封面文件刚生成 / 被替换：旧纹理全部作废，下一帧重新加载。
+            self.covers.clear();
+            self.redraw();
         }
     }
 
@@ -395,76 +450,39 @@ impl App {
     }
 
     fn create_window(&mut self, el: &ActiveEventLoop) {
-        let mut attrs = Window::default_attributes()
-            .with_title("Sumire")
-            .with_inner_size(LogicalSize::new(900.0, 780.0))
-            .with_min_inner_size(LogicalSize::new(480.0, 420.0));
-        if let Some([x, y, w, h]) = self.settings.win {
+        let mut attrs = Window::default_attributes().with_title("Sumire");
+        // 安卓窗口尺寸由 Activity 决定（本来就是全屏），设内尺寸反而会和 Surface 打架。
+        #[cfg(not(target_os = "android"))]
+        {
             attrs = attrs
-                .with_inner_size(LogicalSize::new(w as f32, h as f32))
-                .with_position(LogicalPosition::new(x as f32, y as f32));
+                .with_inner_size(LogicalSize::new(900.0, 780.0))
+                .with_min_inner_size(LogicalSize::new(480.0, 420.0));
+            if let Some([x, y, w, h]) = self.settings.win {
+                attrs = attrs
+                    .with_inner_size(LogicalSize::new(w as f32, h as f32))
+                    .with_position(LogicalPosition::new(x as f32, y as f32));
+            }
         }
 
-        let template = ConfigTemplateBuilder::new().with_alpha_size(8);
-        let picked = DisplayBuilder::new()
-            .with_window_attributes(Some(attrs))
-            .build(el, template, |mut cfgs| cfgs.next().unwrap());
-        let (window, gl_config) = match picked {
-            Ok(v) => v,
+        let window = match el.create_window(attrs) {
+            Ok(w) => Rc::new(w),
             Err(e) => {
-                self.error = Some(format!("无法初始化 OpenGL: {e}"));
-                return;
-            }
-        };
-        let window = match window {
-            Some(w) => w,
-            None => {
-                self.error = Some("无法创建窗口".to_string());
+                self.error = Some(format!("无法创建窗口: {e}"));
                 return;
             }
         };
 
-        let raw = match window.window_handle() {
-            Ok(h) => h.as_raw(),
+        let presenter = match make_presenter(&window) {
+            Ok(p) => p,
             Err(e) => {
-                self.error = Some(format!("窗口句柄不可用: {e}"));
-                return;
-            }
-        };
-        let display = gl_config.display();
-
-        let ctx_attrs = ContextAttributesBuilder::new().build(Some(raw));
-        let not_current = match unsafe { display.create_context(&gl_config, &ctx_attrs) } {
-            Ok(c) => c,
-            Err(e) => {
-                self.error = Some(format!("创建 GL 上下文失败: {e}"));
+                self.error = Some(e);
                 return;
             }
         };
 
         let size = window.inner_size();
-        let sw = NonZeroU32::new(size.width.max(1)).unwrap();
-        let sh = NonZeroU32::new(size.height.max(1)).unwrap();
-        let surf_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(raw, sw, sh);
-        let surface = match unsafe { display.create_window_surface(&gl_config, &surf_attrs) } {
-            Ok(s) => s,
-            Err(e) => {
-                self.error = Some(format!("创建 GL 表面失败: {e}"));
-                return;
-            }
-        };
-        let context = match not_current.make_current(&surface) {
-            Ok(c) => c,
-            Err(e) => {
-                self.error = Some(format!("GL 上下文置为当前失败: {e}"));
-                return;
-            }
-        };
-        let _ = surface.set_swap_interval(&context, SwapInterval::Wait(NonZeroU32::new(1).unwrap()));
-
-        let gl = Arc::new(unsafe {
-            glow::Context::from_loader_function_cstr(|s| display.get_proc_address(s))
-        });
+        let surface = CpuSurface::new(size.width.max(1), size.height.max(1));
+        let tex = TextureStore::new();
 
         let egui_state = egui_winit::State::new(
             self.ctx.clone(),
@@ -475,46 +493,73 @@ impl App {
             None,
         );
 
-        let painter = match egui_glow::Painter::new(gl.clone(), "", None, false) {
-            Ok(p) => p,
-            Err(e) => {
-                self.error = Some(format!("egui 渲染器初始化失败: {e}"));
-                return;
-            }
-        };
-
-        let base_px = self.settings.size * (96.0 / 72.0);
-        let fam = if self.settings.font.is_empty() {
-            None
-        } else {
-            Some(self.settings.font.as_str())
-        };
-        // 英文也优先用所选字体自带的拉丁字形，缺字时才回退系统字体。
-        let fonts = glyph::load(self.font_db.clone(), base_px, fam, fam);
-        crate::mem_stage("正文渲染字体");
-        let fonts = match fonts {
-            Some(f) => f,
-            None => {
-                self.error = Some("找不到可用字体".to_string());
-                return;
-            }
-        };
-        self.renderer = Some(Renderer::new(fonts));
-        // 预载线程与 UI 线程共用插图缓存：同一张大图只解码一次，
-        // 预载慢一帧时 UI 现场画也能直接命中已解好的图。
-        self.prefetcher = self.renderer.as_ref().map(|r| {
-            crate::render::prefetch::PagePrefetcher::new(r.fonts.clone(), r.store.clone())
-        });
-        self.painter = Some(painter);
+        // 渲染器与预载线程不依赖窗口：安卓切后台再回来会重建 Surface，
+        // 这时沿用已有的字体与插图缓存，别把已解码的图整批丢掉。
+        if self.renderer.is_none() {
+            let base_px = self.settings.size * (96.0 / 72.0);
+            let fam = if self.settings.font.is_empty() {
+                None
+            } else {
+                Some(self.settings.font.as_str())
+            };
+            // 英文也优先用所选字体自带的拉丁字形，缺字时才回退系统字体。
+            let fonts = glyph::load(self.font_db.clone(), base_px, fam, fam);
+            crate::mem_stage("正文渲染字体");
+            let fonts = match fonts {
+                Some(f) => f,
+                None => {
+                    self.error = Some("找不到可用字体".to_string());
+                    return;
+                }
+            };
+            self.renderer = Some(Renderer::new(fonts));
+            // 预载线程与 UI 线程共用插图缓存：同一张大图只解码一次，
+            // 预载慢一帧时 UI 现场画也能直接命中已解好的图。
+            self.prefetcher = self.renderer.as_ref().map(|r| {
+                crate::render::prefetch::PagePrefetcher::new(r.fonts.clone(), r.store.clone())
+            });
+        }
         self.state = Some(egui_state);
         self.gfx = Some(Gfx {
             window,
-            gl,
-            context,
+            presenter,
             surface,
-            _display: display.clone(),
+            tex,
         });
         self.apply_top();
+    }
+
+    /// 丢掉与窗口 / 上屏绑定的全部资源，保留阅读状态与 CPU 侧的排版结果。
+    ///
+    /// 安卓切后台、旋转屏幕时系统会收回 Surface：`ANativeWindow*` 随之失效，
+    /// 这时必须整组丢弃（恢复时由 `resumed` 重建窗口与表面），
+    /// 否则下一次 `ANativeWindow_lock` 会失败在已销毁的窗口上。
+    ///
+    /// 桌面端不会走到这里（窗口不会中途失效）。
+    fn drop_gpu(&mut self) {
+        // egui 纹理句柄全部失效：不清掉的话恢复后画的是上一轮纹理存储里
+        // 不存在的 id，页画布 / 封面 / 主题缩略图会变成黑块。
+        self.page_cache.clear();
+        self.covers.clear();
+        self.theme_tex.clear();
+        self.canvas = None;
+        if let Some(z) = &mut self.zoom {
+            z.tex = None;
+        }
+        if let Some(f) = &mut self.flip {
+            f.tex = None;
+            f.alt = None;
+        }
+        self.state = None;
+        self.gfx = None;
+        // 字体图集也是 egui 侧的纹理：重设字体强制 egui 重建图集，
+        // 下一帧会把整张图集重新上传进新的 TextureStore（否则界面文字全部消失）。
+        let ui_pref = if self.settings.font.is_empty() {
+            None
+        } else {
+            Some(self.settings.font.clone())
+        };
+        ui::install_fonts(&self.ctx, &self.font_db, ui_pref.as_deref());
     }
 
     pub fn open_path(&mut self, path: &Path) {
@@ -590,20 +635,12 @@ impl App {
     }
 
     fn resize_surface(&mut self) {
-        let gfx = match &self.gfx {
-            Some(g) => g,
-            None => return,
-        };
+        let Some(gfx) = &mut self.gfx else { return };
         let size = gfx.window.inner_size();
-        let w = match NonZeroU32::new(size.width) {
-            Some(v) => v,
-            None => return,
-        };
-        let h = match NonZeroU32::new(size.height) {
-            Some(v) => v,
-            None => return,
-        };
-        gfx.surface.resize(&gfx.context, w, h);
+        let (w, h) = (size.width.max(1), size.height.max(1));
+        // 帧缓冲与上屏缓冲必须同尺寸：尺寸对不上时 present 会裁掉一部分。
+        gfx.surface.resize(w, h);
+        gfx.presenter.resize(w, h);
     }
 
     fn paint(&mut self) {
@@ -639,31 +676,20 @@ impl App {
         }
 
         let prims = ctx.tessellate(shapes, pixels_per_point);
-        let (size, gl) = match &self.gfx {
-            Some(g) => (g.window.inner_size(), g.gl.clone()),
-            None => return,
-        };
-        let painter = match &mut self.painter {
-            Some(p) => p,
-            None => return,
-        };
+        let Some(gfx) = &mut self.gfx else { return };
 
-        unsafe {
-            use glow::HasContext;
-            gl.clear_color(0.10, 0.10, 0.11, 1.0);
-            gl.clear(glow::COLOR_BUFFER_BIT);
-        }
-        let mut textures_delta = textures_delta;
-        painter.paint_and_update_textures(
-            [size.width, size.height],
-            pixels_per_point,
-            &prims,
-            &mut textures_delta,
-        );
-        if let Some(gfx) = &self.gfx {
-            if let Err(e) = gfx.surface.swap_buffers(&gfx.context) {
-                self.error = Some(format!("交换缓冲失败: {e}"));
-            }
+        // egui 是全量重绘模型：每帧都从背景铺起，所以整屏先刷成与旧 GL 清屏
+        // 一致的底色，再把图元叠上去。铺满全屏的 memset 是纯带宽操作，
+        // 相比后面逐三角形的纹理采样可以忽略。
+        let (sw, sh) = gfx.surface.size();
+        gfx.surface.fill_rect(Rect::new(0, 0, sw, sh), [26, 26, 28, 255]);
+        let mut td = textures_delta;
+        gfx.tex.apply(&mut td);
+        raster_frame(&mut gfx.surface, &prims, &gfx.tex, pixels_per_point, None);
+        // 整屏提交：软渲染的帧缓冲没有「交换链」，present 就是一次带宽拷贝，
+        // 再按图元包围盒切脏区省不了多少，却要额外维护脏区并集。
+        if !gfx.presenter.present(&gfx.surface, Rect::new(0, 0, sw, sh)) {
+            self.error = Some("上屏失败".to_string());
         }
         let t_gl = t_ui0.elapsed() - t_ui;
 
@@ -683,7 +709,7 @@ impl App {
             let total = t_ui0.elapsed();
             if total.as_millis() >= 20 {
                 eprintln!(
-                    "帧 breakdown: ui={:.1}ms gl={:.1}ms pre={:.1}ms total={:.1}ms",
+                    "帧 breakdown: ui={:.1}ms present={:.1}ms pre={:.1}ms total={:.1}ms",
                     t_ui.as_secs_f64() * 1000.0,
                     t_gl.as_secs_f64() * 1000.0,
                     t_pre.as_secs_f64() * 1000.0,
@@ -730,6 +756,13 @@ impl ApplicationHandler for App {
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
+    }
+
+    /// 安卓切后台 / 旋转：Surface 已被系统收回，先把 GPU 侧资源整体丢掉，
+    /// 下次 `resumed` 重建窗口与表面。桌面端不会走到这里。
+    fn suspended(&mut self, _el: &ActiveEventLoop) {
+        self.persist();
+        self.drop_gpu();
     }
 
     fn window_event(&mut self, el: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
@@ -817,8 +850,62 @@ impl ApplicationHandler for App {
     }
 }
 
+/// 按当前平台建上屏后端。
+///
+/// 桌面用 softbuffer（`Rc<Window>` 同时充当 display 与 window 句柄）；
+/// 安卓从 winit 的 `RawWindowHandle::AndroidNdk` 拿到 `ANativeWindow*`，
+/// 直写 Surface，不碰 GL/EGL。
+#[cfg(not(target_os = "android"))]
+fn make_presenter(window: &Rc<Window>) -> Result<Box<dyn Presenter>, String> {
+    Ok(Box::new(crate::platform::desktop::WindowPresenter::new(
+        window.clone(),
+    )?))
+}
+
+#[cfg(target_os = "android")]
+fn make_presenter(window: &Rc<Window>) -> Result<Box<dyn Presenter>, String> {
+    use std::ffi::c_void;
+    use std::ptr::NonNull;
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let raw = window
+        .window_handle()
+        .map_err(|e| format!("窗口句柄不可用: {e}"))?
+        .as_raw();
+    let RawWindowHandle::AndroidNdk(h) = raw else {
+        return Err("窗口句柄不是 AndroidNdk".to_string());
+    };
+    let ptr = NonNull::new(h.a_native_window.as_ptr() as *mut c_void)
+        .ok_or_else(|| "ANativeWindow 指针为空".to_string())?;
+    let mut ws = crate::platform::android::WindowSurface::new(ptr);
+    let size = window.inner_size();
+    ws.resize(size.width.max(1), size.height.max(1));
+    Ok(Box::new(ws))
+}
+
+#[cfg(not(target_os = "android"))]
 pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::new()?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+    let mut app = App::new();
+    app.pending_open = path;
+    event_loop.run_app(&mut app)?;
+    Ok(())
+}
+
+/// Android 上 `EventLoop` 必须绑定 `AndroidApp` 才能建（没有全局单例）。
+#[cfg(target_os = "android")]
+pub fn run(path: Option<PathBuf>) -> Result<(), Box<dyn std::error::Error>> {
+    let _ = path;
+    Err("Android 入口是 android_main，请走 app::run_android".into())
+}
+
+#[cfg(target_os = "android")]
+pub fn run_android(
+    android_app: winit::platform::android::activity::AndroidApp,
+    path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use winit::platform::android::EventLoopBuilderExtAndroid;
+    let event_loop = EventLoop::builder().with_android_app(android_app).build()?;
     event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = App::new();
     app.pending_open = path;
