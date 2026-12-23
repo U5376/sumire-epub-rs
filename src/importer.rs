@@ -133,6 +133,12 @@ pub fn smart_roots() -> Vec<PathBuf> {
         if let Some(d) = crate::paths::android_external_root() {
             push(d);
         }
+        // 用户可见的公共根目录 `/storage/emulated/0/sumire-epub-rs`（和 iReaderOversea 一样）：
+        // 往它的 books/ 里放书也能被扫描到。没授权时这个目录不存在，push 会自动跳过。
+        if let Some(d) = crate::paths::android_public_root() {
+            push(d.join("books"));
+            push(d);
+        }
     }
     #[cfg(not(target_os = "android"))]
     {
@@ -552,6 +558,7 @@ enum ImportMsg {
     /// 后台线程先算出实际要导入多少本（整夹导入要扫完才知道）。
     Total(usize),
     Step(usize, String),
+    /// (成功数, 失败数, 新书库)
     Done(usize, usize, Library),
 }
 
@@ -624,6 +631,7 @@ impl ImportUi {
             scan_rx: None,
             imp_rx: None,
         };
+        // 先把上次的扫描结果铺上：打开导入界面立刻就有书可选。
         ui.rescan();
         ui
     }

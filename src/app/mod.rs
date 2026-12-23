@@ -144,6 +144,8 @@ pub struct App {
     pub search_idx: usize,
     pub search_ch: Option<usize>,
     pub search_dirty: bool,
+    /// 搜索框长按 / 右键菜单的弹出位置（屏幕坐标）。安卓没有 Ctrl+V，粘贴 / 复制靠这个菜单。
+    pub search_menu: Option<egui::Pos2>,
     pub error: Option<String>,
     /// 轻提示浮窗：(提示文字, 起始时间)。到时自动淡出，不打断阅读。
     pub toast: Option<(String, f64)>,
@@ -210,6 +212,8 @@ pub struct App {
     pub cover_target: Option<PathBuf>,
     /// 内存诊断开关（`SUMIRE_MEM=1`）：每 2 秒打印一次各缓存占用。
     pub mem_diag: bool,
+    /// 本进程是否已经自动弹过一次存储权限申请（用户从系统授权页返回后不再自动重复弹，避免死循环）。
+    pub perm_asked: bool,
 }
 
 impl App {
@@ -314,6 +318,7 @@ impl App {
             search_idx: 0,
             search_ch: None,
             search_dirty: false,
+            search_menu: None,
             error: None,
             toast: None,
             pending_open: None,
@@ -348,6 +353,7 @@ impl App {
             shelf_del_file: false,
             backups: None,
             import: None,
+            perm_asked: false,
             cover_target: None,
         }
     }
@@ -759,6 +765,17 @@ impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.gfx.is_none() {
             self.create_window(el);
+        }
+        // 安卓：没有存储权限就自动弹系统授权页（每个进程只自动弹一次，回来还没授权的话
+        // 留给用户手动在导入弹窗 / 设置里点「去授权」）；已经有权限就把用户可见的
+        // `/storage/emulated/0/sumire-epub-rs` 根目录及 fonts/ backup/ 补建出来。
+        if !crate::platform::perm::has_storage_permission() {
+            if !self.perm_asked {
+                self.perm_asked = true;
+                crate::platform::perm::request_storage_permission();
+            }
+        } else if crate::paths::android_public_root().is_some() {
+            crate::settings::ensure_user_layout();
         }
         if let Some(p) = self.pending_open.take() {
             self.open_path(&p);

@@ -382,12 +382,13 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
-/// 用户可见目录：能自己往里放字体、也能把备份拷出来的地方。
+/// 用户可见目录：能自己往里放字体、也能把备份拷出来 / 拷回去的地方。
 ///
 /// 桌面就是数据目录本身；Android 的数据目录是应用私有的
-/// （`/data/data/<包名>/files`，不 root 根本进不去），所以改用应用的外部私有目录
-/// `/storage/emulated/0/Android/data/<包名>/files`——插上 USB 或走 MTP 就能看见，
-/// 而且不需要任何存储权限。
+/// （`/data/data/<包名>/files`，不 root 根本进不去），所以改用 SD 卡根目录下的
+/// `/storage/emulated/0/sumire-epub-rs`（和 iReaderOversea 一样的位置，文件管理器里直接能打开）。
+/// 这需要「所有文件访问」权限；还没授权时退回应用的外部私有目录
+/// `/storage/emulated/0/Android/data/<包名>/files`，保证功能不崩。
 pub fn user_dir() -> PathBuf {
     let dir = user_root(&data_dir());
     let _ = fs::create_dir_all(&dir);
@@ -399,6 +400,9 @@ pub fn user_dir() -> PathBuf {
 fn user_root(data: &Path) -> PathBuf {
     #[cfg(target_os = "android")]
     {
+        if let Some(d) = crate::paths::android_public_root() {
+            return d;
+        }
         if let Some(d) = crate::paths::android_external_root() {
             return d;
         }
@@ -406,18 +410,9 @@ fn user_root(data: &Path) -> PathBuf {
     data.to_path_buf()
 }
 
-/// 启动时把目录结构一次性建好，并写一份说明。
-///
-/// 懒加载（用到才建目录）在桌面上没问题，但在安卓上会让用户「打开文件管理器
-/// 什么都看不到」：数据目录是私有的，只有外部私有目录能看见，而它平时不建。
-/// 这里主动建 `fonts/`、`backup/`、`books/`、`covers/`，再放一份 README 说明用法。
-fn ensure_layout(dir: &Path) {
-    let _ = fs::create_dir_all(dir);
-    for name in ["books", "covers", "fonts"] {
-        let _ = fs::create_dir_all(dir.join(name));
-    }
-    let user = user_root(dir);
-    let _ = fs::create_dir_all(&user);
+/// 建用户可见目录里的子目录与说明文件（`fonts/`、`backup/`、`books/`）。
+fn ensure_user_dirs(user: &Path) {
+    let _ = fs::create_dir_all(user);
     for name in ["fonts", "backup", "books"] {
         let _ = fs::create_dir_all(user.join(name));
     }
@@ -437,21 +432,61 @@ fn ensure_layout(dir: &Path) {
     }
 }
 
-/// 用户字体目录（可见的那个）：安卓上是外部私有目录，桌面就是数据目录。
+/// 启动时把目录结构一次性建好，并写一份说明。
+///
+/// 懒加载（用到才建目录）在桌面上没问题，但在安卓上会让用户「打开文件管理器
+/// 什么都看不到」：数据目录是私有的，只有用户可见目录能看见，而它平时不建。
+/// 这里主动建 `fonts/`、`backup/`、`books/`，再放一份 README 说明用法。
+fn ensure_layout(dir: &Path) {
+    let _ = fs::create_dir_all(dir);
+    for name in ["books", "covers", "fonts"] {
+        let _ = fs::create_dir_all(dir.join(name));
+    }
+    let user = user_root(dir);
+    ensure_user_dirs(&user);
+    // 安卓上旧版把字体 / 备份放在外部私有目录，那里也继续建着，
+    // 用户之前放进去的文件不会「消失」（这个目录不需要存储权限，总能建）。
+    #[cfg(target_os = "android")]
+    if let Some(ext) = crate::paths::android_external_root() {
+        if ext != user {
+            ensure_user_dirs(&ext);
+        }
+    }
+}
+
+/// 授权「所有文件访问」之后再补建一次用户可见目录。
+///
+/// 启动瞬间往往还没授权，`/storage/emulated/0/sumire-epub-rs` 那时建不出来；
+/// 等用户在系统授权页点完返回（`resumed`）后调这里，把公共根目录和 `fonts/`、`backup/` 建出来。
+pub fn ensure_user_layout() {
+    let data = data_dir();
+    let user = user_root(&data);
+    ensure_user_dirs(&user);
+}
+
+/// 用户字体目录（可见的那个）：安卓上是 `/storage/emulated/0/sumire-epub-rs/fonts`
+/// （没授权时退回外部私有目录的 fonts），桌面就是数据目录下的 fonts。
 pub fn user_fonts_dir() -> PathBuf {
     let dir = user_dir().join("fonts");
     let _ = fs::create_dir_all(&dir);
     dir
 }
 
-/// 需要加载的用户字体目录。内部与可见目录都登记：老版本把字体放在数据目录里，
-/// 直接换路径会让这些字体「消失」。
+/// 需要加载的用户字体目录。内部与可见目录都登记：老版本把字体放在数据目录里、
+/// 或放在外部私有目录里，直接换路径会让这些字体「消失」。
 pub fn fonts_dirs() -> Vec<PathBuf> {
     let mut v: Vec<PathBuf> = Vec::new();
-    for d in [fonts_dir(), user_fonts_dir()] {
+    let mut add = |d: PathBuf| {
         if !v.contains(&d) {
             v.push(d);
         }
+    };
+    for d in [fonts_dir(), user_fonts_dir()] {
+        add(d);
+    }
+    #[cfg(target_os = "android")]
+    if let Some(ext) = crate::paths::android_external_root() {
+        add(ext.join("fonts"));
     }
     v
 }
@@ -490,14 +525,24 @@ pub fn backup_now() -> Result<PathBuf, String> {
         }
     }
     for name in BACKUP_DIRS {
-        let from = src.join(name);
-        if from.is_dir() {
-            copy_tree(&from, &dir.join(name))?;
-        }
-        // 安卓上字体可能在外部私有目录里，两边都收。
-        let from = user_dir().join(name);
-        if from.is_dir() && from != src.join(name) {
-            copy_tree(&from, &dir.join(name))?;
+        if name == "fonts" {
+            // 字体可能在内部数据目录 / 公共根目录 / 旧的外部私有目录，逐个收进来。
+            let mut dirs = vec![src.join(name)];
+            for d in fonts_dirs() {
+                if !dirs.contains(&d) {
+                    dirs.push(d);
+                }
+            }
+            for from in dirs {
+                if from.is_dir() {
+                    copy_tree(&from, &dir.join(name))?;
+                }
+            }
+        } else {
+            let from = src.join(name);
+            if from.is_dir() {
+                copy_tree(&from, &dir.join(name))?;
+            }
         }
     }
     Ok(dir)

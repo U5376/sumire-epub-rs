@@ -70,3 +70,9 @@ rfd = { version = "0.18", default-features = false }
 # jni / ndk-context 本来就是 android-activity 的传递依赖，这里只是提到直接依赖。
 jni = "0.22"
 ndk-context = "0.1"
+
+# 安卓系统字体 NotoSansCJKsc-Regular.ttf 的 maxp.numGlyphs = 65535，
+# 上游 ttf-parser 0.25.1 在 loca.rs 里 u16::try_from(65536) 失败导致整张 loca 表被丢弃、
+# 该字体所有字形都没有轮廓（界面/正文全部空白）。这里打上本地补丁。
+[patch.crates-io]
+ttf-parser = { path = "vendor/ttf-parser" }

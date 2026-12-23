@@ -14,15 +14,19 @@
     -->
 
     <!--
-      导入书籍要读手机里的公共目录（Download / Documents / Books ...）。
-      NativeActivity 没有 Java 层，弹不出运行时权限对话框，所以走「所有文件访问」：
-      用户在系统设置里给一次权限即可，没给也能用（导入界面会提示，
-      并且仍可从应用自己的外部目录 Android/data/rs.sumire.reader/files 放书进来）。
+      导入书籍 / 数据备份 / 字体目录要读写手机公共存储（/storage/emulated/0/...）。
+      Android 11+ 用「所有文件访问」（MANAGE_EXTERNAL_STORAGE，应用启动时由
+      src/platform/perm.rs 通过 JNI 自动拉起系统授权页）；
+      Android 6~10 用运行时读写权限（同样由 perm.rs 弹窗申请）；
+      没给权限也能用，只是会退回应用自己的外部目录 Android/data/rs.sumire.reader/files。
     -->
     <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
+    <uses-permission
+        android:name="android.permission.WRITE_EXTERNAL_STORAGE"
+        android:maxSdkVersion="29" />
 
     <application
         android:label="@string/app_name"

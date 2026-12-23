@@ -16,6 +16,27 @@ pub mod desktop;
 #[cfg(target_os = "android")]
 pub mod android;
 
+/// Android 存储权限（启动自动弹窗、设置里手动去授权）。桌面没有这个概念，一律视为已授权。
+#[cfg(target_os = "android")]
+pub mod perm;
+
+/// Android 系统剪贴板（egui-winit 在安卓只有应用内兜底，长按菜单要读写系统剪贴板得走 JNI）。
+#[cfg(target_os = "android")]
+pub mod clip;
+
+#[cfg(not(target_os = "android"))]
+pub mod perm {
+    /// 桌面恒为已授权。
+    pub fn has_storage_permission() -> bool {
+        true
+    }
+
+    /// 桌面无需申请，返回 false 表示没有拉起任何系统界面。
+    pub fn request_storage_permission() -> bool {
+        false
+    }
+}
+
 /// 一帧上屏的抽象：把软件帧缓冲的脏区推到真实窗口。
 pub trait Presenter {
     /// 当前可绘制区域（像素）。
