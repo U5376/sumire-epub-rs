@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
+#[cfg(not(target_os = "android"))]
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::WindowEvent;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
@@ -466,11 +467,11 @@ impl App {
     }
 
     fn create_window(&mut self, el: &ActiveEventLoop) {
-        let mut attrs = Window::default_attributes().with_title("Sumire");
         // 安卓窗口尺寸由 Activity 决定（本来就是全屏），设内尺寸反而会和 Surface 打架。
+        let attrs = Window::default_attributes().with_title("Sumire");
         #[cfg(not(target_os = "android"))]
-        {
-            attrs = attrs
+        let attrs = {
+            let mut attrs = attrs
                 .with_inner_size(LogicalSize::new(900.0, 780.0))
                 .with_min_inner_size(LogicalSize::new(480.0, 420.0));
             if let Some([x, y, w, h]) = self.settings.win {
@@ -478,7 +479,8 @@ impl App {
                     .with_inner_size(LogicalSize::new(w as f32, h as f32))
                     .with_position(LogicalPosition::new(x as f32, y as f32));
             }
-        }
+            attrs
+        };
 
         let window = match el.create_window(attrs) {
             Ok(w) => Rc::new(w),
@@ -703,8 +705,11 @@ impl App {
         let (sw, sh) = gfx.surface.size();
         gfx.surface.fill_rect(Rect::new(0, 0, sw, sh), [26, 26, 28, 255]);
         let mut td = textures_delta;
-        gfx.tex.apply(&mut td);
+        // 新纹理先写入；不再引用的纹理等本帧画完再释放（egui 的 free 语义是「画完再删」），
+        // 否则本帧仍在引用的整页画布会被提前摘掉，闪一帧纯白。
+        gfx.tex.apply_set(&mut td);
         raster_frame(&mut gfx.surface, &prims, &gfx.tex, pixels_per_point, None);
+        gfx.tex.apply_free(&mut td);
         // 整屏提交：软渲染的帧缓冲没有「交换链」，present 就是一次带宽拷贝，
         // 再按图元包围盒切脏区省不了多少，却要额外维护脏区并集。
         if !gfx.presenter.present(&gfx.surface, Rect::new(0, 0, sw, sh)) {

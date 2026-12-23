@@ -123,21 +123,37 @@ impl TextureStore {
         self.map.get(&id)
     }
 
-    /// 应用一帧的纹理增量并**消费**它：先释放，再写入。
-    /// 顺序不能反：同一个 id 可能在 `free` 里被回收后又被 `set` 复用。
+    /// 应用一帧的纹理增量并**消费**它：先写入，再释放。
+    ///
+    /// egui 约定 `free` 的本义是「本帧画完之后再释放」（见 epaint `TexturesDelta::free`
+    /// 的注释）。之前这里把 free 放在 raster 之前执行：当某张贴图在本帧被画进图元、
+    /// 同时又在本帧里丢掉最后一个 `TextureHandle`（翻页落位时 `put_cache` 淘汰掉
+    /// 邻页纹理正好发生）时，贴图会在光栅化前被摘掉，整页退化成缺纹理的纯白——
+    /// 这就是「翻到第 10 页以后每次翻页闪一帧白」的根因。
     ///
     /// 取 `&mut` 而不是 `&`：`TexturesDelta` 带「必须被消费」的 Drop 检查，
     /// 只读不清理会在析构时 panic（egui 用这个保护防止后端漏掉纹理更新）。
     pub fn apply(&mut self, delta: &mut TexturesDelta) {
-        for id in &delta.free {
-            self.map.remove(id);
-        }
+        self.apply_set(delta);
+        self.apply_free(delta);
+    }
+
+    /// 本帧要画的纹理更新：在光栅化之前调用。
+    pub fn apply_set(&mut self, delta: &mut TexturesDelta) {
         for (id, patches) in &delta.set {
             for patch in patches {
                 self.upsert(*id, patch);
             }
         }
-        delta.clear();
+        delta.set.clear();
+    }
+
+    /// 本帧不再被引用的纹理：必须在光栅化之后再释放，避免误伤本帧还在画的图元。
+    pub fn apply_free(&mut self, delta: &mut TexturesDelta) {
+        for id in &delta.free {
+            self.map.remove(id);
+        }
+        delta.free.clear();
     }
 
     fn upsert(&mut self, id: TextureId, patch: &egui::epaint::ImageDelta) {

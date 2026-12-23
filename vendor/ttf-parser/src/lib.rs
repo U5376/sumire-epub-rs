@@ -34,6 +34,9 @@ Font parsing starts with a [`Face`].
 
 #![no_std]
 #![forbid(unsafe_code)]
+// 本地 vendor 补丁：新版 rustc 对省略生命周期报 mismatched_lifetime_syntaxes，
+// 上游未改，这里统一静音，免得 CI 构建日志被几十条无关警告刷屏。
+#![allow(mismatched_lifetime_syntaxes)]
 #![warn(missing_docs)]
 #![warn(missing_copy_implementations)]
 #![warn(missing_debug_implementations)]

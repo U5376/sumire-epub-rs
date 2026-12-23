@@ -128,10 +128,17 @@ pub fn epub_files() -> Option<Vec<Found>> {
             if raw.is_null() {
                 continue;
             }
+            // 必须手动删掉这一行的局部引用：getString 每行都会新建一个 JString local ref，
+            // ART 单个 JNI 局部引用帧上限是 512 个，书多的手机（几百本 EPUB）循环到一半
+            // 就会 "local reference table overflow (max=512)" 直接闪退（Android 7 实机 569 本复现）。
             let path = match unsafe { JString::from_raw(env, raw.as_raw()) }.try_to_string(env) {
                 Ok(s) => PathBuf::from(s),
-                Err(_) => continue,
+                Err(_) => {
+                    env.delete_local_ref(raw);
+                    continue;
+                }
             };
+            env.delete_local_ref(raw);
             if !seen.insert(path.clone()) {
                 continue;
             }
