@@ -43,6 +43,13 @@ fn build_string_array<'l>(
 
 /// 一次查询返回索引里的全部 EPUB。失败（没 JNI 环境 / 没权限 / provider 报错）返回 `None`。
 pub fn epub_files() -> Option<Vec<Found>> {
+    // 没有存储权限就别进 MediaStore：旧安卓（Android 7 等）没读权限时 query 直接抛
+    // SecurityException，走 JNI 出错路径既拿不到数据又平添风险，直接退回目录扫描。
+    if !crate::platform::perm::has_storage_permission() {
+        crate::debug_log("media: skip (no storage permission)");
+        return None;
+    }
+    crate::debug_log("media: attach begin");
     let ctx = ndk_context::android_context();
     // SAFETY: 这两个指针由 android-activity 在 NativeActivity 启动时写进 ndk-context，
     // Activity 活着期间一直有效；我们只借用，不负责释放。
@@ -90,10 +97,16 @@ pub fn epub_files() -> Option<Vec<Found>> {
                 ],
             )?
             .l()?;
+        if cursor.is_null() {
+            crate::debug_log("media: query returned null cursor");
+            return Ok(None);
+        }
+        crate::debug_log("media: query ok");
 
         let count = env
             .call_method(&cursor, jni_str!("getCount"), jni_sig!("()I"), &[])?
             .i()?;
+        crate::debug_log(&format!("media: count={count}"));
         let mut out: Vec<Found> = Vec::new();
         let mut seen: HashSet<PathBuf> = HashSet::new();
         for _ in 0..count {
@@ -152,6 +165,7 @@ pub fn epub_files() -> Option<Vec<Found>> {
             });
         }
         let _ = env.call_method(&cursor, jni_str!("close"), jni_sig!("()V"), &[]);
+        crate::debug_log(&format!("media: done out={}", out.len()));
         Ok(Some(out))
     })
     .ok()

@@ -24,6 +24,10 @@ pub mod perm;
 #[cfg(target_os = "android")]
 pub mod clip;
 
+/// Android 状态信息：阅读页页脚的时间与电量（走 JNI，带缓存）。
+#[cfg(target_os = "android")]
+pub mod status;
+
 #[cfg(not(target_os = "android"))]
 pub mod perm {
     /// 桌面恒为已授权。

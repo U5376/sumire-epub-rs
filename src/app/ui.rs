@@ -166,6 +166,12 @@ fn add_ui_family(
 }
 
 pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Option<&str>) {
+    // 每次安装都给字体表起一组新的内部键名：egui 的 `set_fonts` 在发现新旧定义
+    // 完全相等时会直接跳过、不重建字体。安卓切后台回来会丢掉旧的 TextureStore
+    // 并新建一个空的，字体若没重建，新存储里就永远没有字体图集纹理（egui 也不会
+    // 再发整张图集），界面文字全变成色块乱码。换了键名就保证定义必不相等。
+    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut defs = FontDefinitions::default();
     let mut seen: Vec<(fontdb::ID, String)> = Vec::new();
     let mut at = 0usize;
@@ -179,7 +185,7 @@ pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Opti
             ..Default::default()
         });
         cjk_ready = id.is_some_and(|id| crate::render::glyph::has_cjk(db, id));
-        if let Some(key) = add_ui_family(&mut defs, db, f, "ui-pref", Some(0), &mut seen) {
+        if let Some(key) = add_ui_family(&mut defs, db, f, &format!("ui-pref-{gen}"), Some(0), &mut seen) {
             defs.families
                 .entry(FontFamily::Monospace)
                 .or_default()
@@ -195,7 +201,7 @@ pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Opti
             })
             .is_some()
         }) {
-            if let Some(key) = add_ui_family(&mut defs, db, fam, "ui-cjk", Some(at), &mut seen) {
+            if let Some(key) = add_ui_family(&mut defs, db, fam, &format!("ui-cjk-{gen}"), Some(at), &mut seen) {
                 defs.families
                     .entry(FontFamily::Monospace)
                     .or_default()
@@ -205,7 +211,7 @@ pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Opti
         }
     }
     for (i, emoji) in EMOJI_STACK.iter().enumerate() {
-        let key = format!("ui-emoji-{i}");
+        let key = format!("ui-emoji-{i}-{gen}");
         if add_ui_family(&mut defs, db, emoji, &key, Some(at), &mut seen).is_some() {
             at += 1;
         }
@@ -375,21 +381,35 @@ fn fold_x(rect: Rect, dir: i8, p: f32) -> f32 {
 }
 
 
-/// 系统字体族列表（按 family 去重，优先含中日文字形的族）。
+/// 字体族列表（按 family 去重；用户 fonts 文件夹里的字体排最上面，其余按字母序）。
 pub fn font_families(db: &fontdb::Database) -> Vec<String> {
-    let mut v: Vec<String> = Vec::new();
+    // 用户字体目录（sumire-epub-rs/fonts 等）里加载进来的字体：来源文件路径落在这些目录下。
+    let dirs = crate::settings::fonts_dirs();
+    let is_user = |f: &fontdb::FaceInfo| -> bool {
+        match &f.source {
+            fontdb::Source::File(p) => dirs.iter().any(|d| p.starts_with(d)),
+            _ => false,
+        }
+    };
+    let mut user: Vec<String> = Vec::new();
+    let mut sys: Vec<String> = Vec::new();
     for f in db.faces() {
+        let target = if is_user(f) { &mut user } else { &mut sys };
         for (n, _lang) in &f.families {
             if n.is_empty() || n.starts_with('.') {
                 continue;
             }
-            if !v.iter().any(|x| x == n) {
-                v.push(n.clone());
+            if !target.iter().any(|x| x == n) {
+                target.push(n.clone());
             }
         }
     }
-    v.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-    v
+    // 同名的族两边都有时只留用户字体这一项（用户放进去的就是想优先用/看到的那款）。
+    sys.retain(|n| !user.iter().any(|u| u == n));
+    user.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    sys.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    user.extend(sys);
+    user
 }
 
 fn canvas_key(
@@ -878,10 +898,16 @@ impl App {
                             .clicked()
                         {
                             // 没有存储权限时导什么都是空的：先把系统授权页拉起来。
-                            if !crate::platform::perm::has_storage_permission() {
+                            let has = crate::platform::perm::has_storage_permission();
+                            crate::debug_log(&format!("click + has_perm={has}"));
+                            if !has {
+                                crate::debug_log("request permission begin");
                                 crate::platform::perm::request_storage_permission();
+                                crate::debug_log("request permission end");
                             }
+                            crate::debug_log("ImportUi::new begin");
                             self.import = Some(crate::importer::ImportUi::new());
+                            crate::debug_log("ImportUi::new done");
                         }
                         if !narrow {
                             ui.add_space(6.0);
@@ -1516,8 +1542,18 @@ impl App {
         // 宽度不够就退化成「标签页 + 单栏」，一屏只放一栏。
         let screen = ctx.content_rect().size();
         let two_col = screen.x >= 620.0;
-        let w = (screen.x - 16.0).clamp(280.0, 820.0);
-        let h = (screen.y - 16.0).clamp(260.0, 560.0);
+        // 真机竖屏逻辑宽度常见只有 320~400 点：上下限按屏幕现算，别让窗口比屏幕还宽。
+        let w = (screen.x - 16.0).clamp(220.0, 820.0);
+        let h = (screen.y - 16.0).clamp(180.0, 560.0);
+        {
+            static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+            if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
+                crate::debug_log(&format!(
+                    "import_window first draw screen={}x{} two_col={two_col}",
+                    screen.x, screen.y
+                ));
+            }
+        }
         let mut open = true;
         let mut busy = false;
         let mut want_pick = false;
@@ -1529,6 +1565,7 @@ impl App {
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
+                .constrain_to(ctx.content_rect())
                 .default_size(vec2(w, h))
                 .show(ctx, |ui| {
                     if imp.importing {
@@ -1576,6 +1613,13 @@ impl App {
                         }
                     }
                 });
+            {
+                static DREW: std::sync::atomic::AtomicBool =
+                    std::sync::atomic::AtomicBool::new(false);
+                if !DREW.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    crate::debug_log("import_window first frame drawn");
+                }
+            }
             busy = imp.scanning || imp.importing;
         }
         // PC：系统文件对话框是阻塞调用，只在点了按钮的那一帧里跑。
@@ -1907,6 +1951,9 @@ impl App {
             None => lanes.push((0.0, title, 1.0, pages, 1.0, marked_cur)),
         }
         let clock = clock_text();
+        // 页脚时间 / 电量是状态信息：静态阅读时 egui 不会自己出帧，这里每 10 秒
+        // 约一帧唤醒（与状态缓存同周期），分钟跳变和电量变化才会跟着刷新。
+        ctx.request_repaint_after(std::time::Duration::from_secs(10));
         let foot = match battery_text() {
             Some(b) => format!("{clock} | {b}"),
             None => clock,
@@ -6192,6 +6239,7 @@ impl App {
         w_px: f32,
         h_px: f32,
         scale: f32,
+        lazy_imgs: bool,
     ) -> Option<egui::TextureHandle> {
         let th = self.settings.theme();
         let (pre_view, pre_layout, book) = {
@@ -6220,7 +6268,7 @@ impl App {
             scale,
             highlights: &info.hl,
         };
-        renderer.async_imgs = true;
+        renderer.async_imgs = lazy_imgs;
         let pm = renderer.render(&fr, &|src| book.read_relative(info.ch, src));
         renderer.async_imgs = false;
         if renderer.take_img_missed() {
@@ -6241,13 +6289,13 @@ impl App {
     /// 优先取预渲染缓存；缓存没命中才现场渲染，并且渲染用异步插图模式，
     /// 不让一整页插图解码卡住拖动的那一帧。
     fn ensure_flip_tex(&mut self, ctx: &egui::Context, w_px: f32, h_px: f32, scale: f32) {
-        let dir = match &self.flip {
-            Some(f) => f.dir,
+        let (dir, lazy) = match &self.flip {
+            Some(f) => (f.dir, f.release.is_none()),
             None => return,
         };
         // 跳章动画：邻页就是目标章的首页（不是邻章的末页），按目标章单独取版面。
         if let Some(tc) = self.flip.as_ref().and_then(|f| f.target) {
-            self.ensure_chapter_flip_tex(ctx, tc, false, w_px, h_px, scale);
+            self.ensure_chapter_flip_tex(ctx, tc, false, w_px, h_px, scale, lazy);
             return;
         }
         let (top, range, key, hl) = {
@@ -6259,7 +6307,7 @@ impl App {
             if target < 0 || target as usize >= reader.page_count() {
                 // 本章到头了：邻页就是下一章首页 / 上一章末页，交给邻章预载版面。
                 let tc = (reader.chapter as i32 + dir as i32).max(0) as usize;
-                self.ensure_chapter_flip_tex(ctx, tc, dir < 0, w_px, h_px, scale);
+                self.ensure_chapter_flip_tex(ctx, tc, dir < 0, w_px, h_px, scale, lazy);
                 return;
             }
             let (top, range) = match reader.page_frame(target as usize) {
@@ -6317,7 +6365,10 @@ impl App {
             "flip_{}",
             FLIP_TEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        let tex = match self.render_page_tex(ctx, top, range, w_px, h_px, scale, &hl, name, true) {
+        // `lazy` 为真（手指还压着拖动）：插图交给后台解码，缺图先返回 None 不阻塞手感。
+        // 为假（点按 / 键盘翻页已进入补完动画）：同步把插图一起画完，保证动画第一帧
+        // 邻页纹理就在手里，不会因为缺图让整屏露纸色闪白。
+        let tex = match self.render_page_tex(ctx, top, range, w_px, h_px, scale, &hl, name, lazy) {
             Some(t) => t,
             None => {
                 // 插图在后台解码：这一帧先露纸面，图好了下一帧自动补上。
@@ -6394,6 +6445,7 @@ impl App {
         w_px: f32,
         h_px: f32,
         scale: f32,
+        lazy: bool,
     ) {
         let info = match self.chapter_page_info(target, last, scale) {
             Some(i) => i,
@@ -6415,7 +6467,7 @@ impl App {
                 return;
             }
         }
-        let tex = match self.render_chapter_page_tex(ctx, &info, w_px, h_px, scale) {
+        let tex = match self.render_chapter_page_tex(ctx, &info, w_px, h_px, scale, lazy) {
             Some(t) => t,
             None => {
                 let gen = self.renderer.as_ref().map(|r| r.img_gen()).unwrap_or(0);
@@ -6881,10 +6933,18 @@ impl App {
         };
         let neighbor = self.flip.as_ref().and_then(|f| f.tex.as_ref());
         let th = self.settings.theme();
-        let blank = Color32::from_rgb(th.bg[0], th.bg[1], th.bg[2]);
         let clip = rect.intersect(ui.clip_rect());
         let p = ui.painter().with_clip_rect(clip);
         let w = rect.width().max(1.0);
+        // 邻页纹理还没画好（后台解码插图未落地等）：先原地铺当前页，别露空白纸色。
+        // 之前缺邻页时用纸色填底，翻页动画期间整屏闪白，现在等纹理到位下一帧再翻。
+        let neighbor = match neighbor {
+            Some(t) => t,
+            None => {
+                p.image(cur.id(), rect, uv, tint);
+                return;
+            }
+        };
         // 邻页纹理尺寸与当前页可能差一两个像素（页脚行数、边距不同）：各自按自身
         // 纹素尺寸反算显示矩形。差得多才退回拉伸；差一像素也拉伸的话，光栅化
         // 认不出 1:1 映射，整页退化成逐像素双线性采样，一帧要多花上百毫秒。
@@ -6905,15 +6965,12 @@ impl App {
             // 而且动画全程文字都被半像素采样糊掉。一像素的量化在滑动中看不出来。
             let fx = (fx / unit).round() * unit;
             let nx = if dir > 0 { fx + w } else { fx - w };
-            match neighbor {
-                Some(t) => p.image(
-                    t.id(),
-                    fit_rect(t).translate(vec2(nx, 0.0)),
-                    uv,
-                    Color32::WHITE,
-                ),
-                None => p.rect_filled(rect.translate(vec2(nx, 0.0)), 0.0, blank),
-            };
+            p.image(
+                neighbor.id(),
+                fit_rect(neighbor).translate(vec2(nx, 0.0)),
+                uv,
+                Color32::WHITE,
+            );
             p.image(cur.id(), rect.translate(vec2(fx, 0.0)), uv, tint);
             return;
         }
@@ -6925,32 +6982,19 @@ impl App {
         let prog = ((-(dir as f32) * fx) / w).clamp(0.0, 1.0);
         let apex = self.flip.as_ref().map_or(0.5, |f| f.apex);
         let h = rect.height().max(1.0);
-        // 往回翻时卷的是上一页，邻页纹理没就绪就没有可卷的纸：直接铺当前页。
-        if dir < 0 && neighbor.is_none() {
-            p.image(cur.id(), rect, uv, tint);
-            return;
-        }
         // 底下那张平铺的页：往后翻时露出来的是下一页，往回翻时卷的是上一页、
         // 底下铺的是当前页（与原库 startCurl 的网格分配一致）。
         let (ctex, ctint) = if dir > 0 {
-            match neighbor {
-                Some(t) => {
-                    p.add(egui::Shape::mesh(crate::flip::flat_page(
-                        t.id(),
-                        fit_rect(t),
-                        uv,
-                        Color32::WHITE,
-                    )));
-                    (cur.id(), tint)
-                }
-                None => {
-                    p.rect_filled(rect, 0.0, blank);
-                    (cur.id(), tint)
-                }
-            }
+            p.add(egui::Shape::mesh(crate::flip::flat_page(
+                neighbor.id(),
+                fit_rect(neighbor),
+                uv,
+                Color32::WHITE,
+            )));
+            (cur.id(), tint)
         } else {
             p.image(cur.id(), rect, uv, tint);
-            (neighbor.map_or(cur.id(), |t| t.id()), Color32::WHITE)
+            (neighbor.id(), Color32::WHITE)
         };
         // 纸背背着光，夜间压得更狠一点。
         let back_tint = if th.dark {
@@ -7412,7 +7456,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut v = self.settings.ui_scale;
                 let resp = ui.add_sized(
-                    [190.0, 22.0],
+                    [ui.available_width().clamp(90.0, 190.0), 22.0],
                     egui::Slider::new(&mut v, UI_SCALE_MIN..=UI_SCALE_MAX).step_by(0.05),
                 );
                 if resp.dragged() || resp.is_pointer_button_down_on() {
@@ -7445,13 +7489,28 @@ impl App {
         let cur_theme = self.settings.theme;
         let cur_night = self.settings.night;
         let cur_night_mode = self.settings.night_mode;
+        // 手机竖屏逻辑尺寸常见只有 320~400 × 530~700 点：原来固定 380 宽（比屏幕还宽）
+        // 且整列设置项没有滚动，真机上横向纵向都会顶出屏幕。宽度按屏幕收缩，
+        // 内容放进限高的纵向滚动区，窗口也不会被拖出屏幕。
+        let screen = ctx.content_rect().size();
+        let content_w = (screen.x - 48.0).clamp(232.0, 380.0);
+        let max_h = (screen.y - 64.0).max(160.0);
         egui::Window::new("设置")
             .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .constrain_to(ctx.content_rect())
             .show(ctx, |ui| {
-                ui.set_min_width(380.0);
+                ui.set_min_width(content_w);
+                ui.set_max_width(content_w);
+                egui::ScrollArea::vertical()
+                    .id_salt("settings_scroll")
+                    .auto_shrink([false, true])
+                    .max_height(max_h)
+                    .show(ui, |ui| {
+                ui.set_min_width(content_w);
+                ui.set_max_width(content_w);
                 // 安卓：没授予「所有文件访问」时，导入 / 备份 / 字体目录都用不了，给个入口手动去授权。
                 if !crate::platform::perm::has_storage_permission() {
                     ui.horizontal_wrapped(|ui| {
@@ -7485,7 +7544,7 @@ impl App {
                         };
                         egui::ComboBox::from_id_salt("day_theme_pick")
                             .selected_text(day_name)
-                            .width(140.0)
+                            .width((ui.available_width() - 4.0).clamp(88.0, 140.0))
                             .show_ui(ui, |ui| {
                                 for (i, t) in theme::DAY.iter().enumerate() {
                                     let on = cur_theme as usize == i;
@@ -7506,7 +7565,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("night_theme_pick")
                             .selected_text(theme::night(cur_night).name)
-                            .width(140.0)
+                            .width((ui.available_width() - 4.0).clamp(88.0, 140.0))
                             .show_ui(ui, |ui| {
                                 for (i, t) in theme::NIGHT.iter().enumerate() {
                                     let on = cur_night as usize == i;
@@ -7548,7 +7607,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("font_pick")
                             .selected_text(cur)
-                            .width(200.0)
+                            .width((ui.available_width() - 4.0).clamp(108.0, 200.0))
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(self.settings.font.is_empty(), "自动")
@@ -7767,6 +7826,7 @@ impl App {
                         });
                     }
                 });
+                    });
             });
         self.show_settings = open;
 
@@ -7880,13 +7940,16 @@ impl App {
         let mut apply: Option<usize> = None;
         let mut clear: Option<usize> = None;
         let mut reset = false;
+        let popup_w = (ctx.content_rect().size().x - 48.0).clamp(232.0, 380.0);
         egui::Window::new("自定义排版")
             .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
+            .constrain_to(ctx.content_rect())
             .show(ctx, |ui| {
-                ui.set_min_width(380.0);
+                ui.set_min_width(popup_w);
+                ui.set_max_width(popup_w);
                 changed |= typo_slider_row(
                     ui,
                     "行距",
@@ -8814,7 +8877,11 @@ fn clock_text() -> String {
         }
         format!("{:02}:{:02}", t.hour, t.minute)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        crate::platform::status::clock_text()
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         String::new()
     }
@@ -8856,7 +8923,11 @@ fn battery_text() -> Option<String> {
         }
         None
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "android")]
+    {
+        crate::platform::status::battery_text()
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
     {
         None
     }

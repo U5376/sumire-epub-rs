@@ -410,10 +410,10 @@ fn user_root(data: &Path) -> PathBuf {
     data.to_path_buf()
 }
 
-/// 建用户可见目录里的子目录与说明文件（`fonts/`、`backup/`、`books/`）。
+/// 建用户可见目录里的子目录与说明文件（`fonts/`、`backup/`、`books/`、`log/`）。
 fn ensure_user_dirs(user: &Path) {
     let _ = fs::create_dir_all(user);
-    for name in ["fonts", "backup", "books"] {
+    for name in ["fonts", "backup", "books", "log"] {
         let _ = fs::create_dir_all(user.join(name));
     }
     let readme = user.join("README.txt");
@@ -425,6 +425,7 @@ fn ensure_user_dirs(user: &Path) {
              fonts/    把 .ttf / .otf / .ttc 放进来，重启后在「设置 → 字体」里选用。\n\
              backup/   「设置 → 数据备份」生成的备份目录，也可以把它拷到别的设备。\n\
              books/    旧版本导入时拷贝进来的书（现在导入不再拷贝，只登记原路径）。\n\
+             log/      真机排障日志（sumire_debug.log），反馈问题时可把这个文件发出来。\n\
              \n\
              书放在哪个目录都行：在书架里点右上角 ＋ 按路径导入，或从扫描列表里勾选。\n\
              导入只登记路径，不会复制文件，也不会改动你的原始文件。\n",

@@ -570,6 +570,9 @@ impl App {
         self.gfx = None;
         // 字体图集也是 egui 侧的纹理：重设字体强制 egui 重建图集，
         // 下一帧会把整张图集重新上传进新的 TextureStore（否则界面文字全部消失）。
+        // install_fonts 每次都会换一组不同的内部字体键名，保证 set_fonts 不会因为
+        // 「定义与之前相等」被 egui 跳过（跳过的话新 TextureStore 里没有图集，
+        // 文字会变成一堆色块）。
         let ui_pref = if self.settings.font.is_empty() {
             None
         } else {
@@ -763,18 +766,16 @@ impl App {
 
 impl ApplicationHandler for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
+        crate::debug_log("resumed enter");
         if self.gfx.is_none() {
             self.create_window(el);
         }
-        // 安卓：没有存储权限就自动弹系统授权页（每个进程只自动弹一次，回来还没授权的话
-        // 留给用户手动在导入弹窗 / 设置里点「去授权」）；已经有权限就把用户可见的
-        // `/storage/emulated/0/sumire-epub-rs` 根目录及 fonts/ backup/ 补建出来。
-        if !crate::platform::perm::has_storage_permission() {
-            if !self.perm_asked {
-                self.perm_asked = true;
-                crate::platform::perm::request_storage_permission();
-            }
-        } else if crate::paths::android_public_root().is_some() {
+        // 已有存储权限就把用户可见的 `/storage/emulated/0/sumire-epub-rs` 根目录及
+        // fonts/ backup/ 补建出来；没权限的自动申请放到 `about_to_wait` 首帧后做
+        // （Android 7 上在 resumed 同一拍里调 requestPermissions 偶尔拉不起授权框）。
+        if crate::platform::perm::has_storage_permission()
+            && crate::paths::android_public_root().is_some()
+        {
             crate::settings::ensure_user_layout();
         }
         if let Some(p) = self.pending_open.take() {
@@ -783,11 +784,13 @@ impl ApplicationHandler for App {
         if let Some(g) = &self.gfx {
             g.window.request_redraw();
         }
+        crate::debug_log("resumed done");
     }
 
     /// 安卓切后台 / 旋转：Surface 已被系统收回，先把 GPU 侧资源整体丢掉，
     /// 下次 `resumed` 重建窗口与表面。桌面端不会走到这里。
     fn suspended(&mut self, _el: &ActiveEventLoop) {
+        crate::debug_log("suspended");
         self.persist();
         self.drop_gpu();
     }
@@ -869,6 +872,19 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, _el: &ActiveEventLoop) {
+        // 安卓：首帧之后再申请存储权限（每个进程只自动弹一次，回来还没授权的话
+        // 留给用户手动在导入弹窗 / 设置里点「去授权」）。
+        #[cfg(target_os = "android")]
+        if !self.perm_asked && self.gfx.is_some() {
+            self.perm_asked = true;
+            let has = crate::platform::perm::has_storage_permission();
+            crate::debug_log(&format!("auto permission check has={has}"));
+            if !has {
+                crate::platform::perm::request_storage_permission();
+            } else if crate::paths::android_public_root().is_some() {
+                crate::settings::ensure_user_layout();
+            }
+        }
         if self.ctx.has_requested_repaint() {
             if let Some(g) = &self.gfx {
                 g.window.request_redraw();

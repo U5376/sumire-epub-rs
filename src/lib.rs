@@ -95,6 +95,30 @@ pub fn mem_init_from_env() {
     }
 }
 
+/// 真机排障日志：安卓上把关键步骤 / panic 信息追加写到用户可见的公共根目录
+/// `/storage/emulated/0/sumire-epub-rs/log/sumire_debug.log`（和 fonts/backup/books 同一层，
+/// 文件管理器里直接能打开；没授权时退回 `Android/data/<包名>/files/log/`）。
+/// 桌面构建为空操作。
+pub fn debug_log(msg: &str) {
+    #[cfg(target_os = "android")]
+    {
+        use std::io::Write;
+        let dir = paths::android_public_root()
+            .map(|r| r.join("log"))
+            .or_else(|| paths::android_external_root().map(|e| e.join("log")))
+            .unwrap_or_else(|| paths::data_root().join("log"));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = dir.join("sumire_debug.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&p) {
+            let _ = writeln!(f, "{msg}");
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = msg;
+    }
+}
+
 /// Android 入口：由 `android.app.NativeActivity` 加载 `libsumire.so` 后调用。
 ///
 /// 没有命令行参数，书库路径走 `paths::books_dir()`（应用私有目录）。
@@ -106,7 +130,27 @@ pub fn android_main(app: winit::platform::android::activity::AndroidApp) {
     mem_init_from_env();
     budget::init();
     paths::init_android(&app);
+    // release 是 panic=abort：panic hook 会在 abort 前执行，把 panic 位置写进
+    // 外部私有目录的日志里，真机上闪退后能直接看到是哪一行。
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info
+            .location()
+            .map(|l| format!("{}:{}", l.file(), l.line()))
+            .unwrap_or_default();
+        let msg = if let Some(s) = info.payload().downcast_ref::<&str>() {
+            (*s).to_string()
+        } else if let Some(s) = info.payload().downcast_ref::<String>() {
+            s.clone()
+        } else {
+            "(non-string panic)".to_string()
+        };
+        let t = std::thread::current();
+        let name = t.name().unwrap_or("?").to_string();
+        debug_log(&format!("PANIC [{name}] {msg} @ {loc}"));
+    }));
+    debug_log("---- android_main start ----");
     if let Err(e) = app::run_android(app, None) {
+        debug_log(&format!("run_android failed: {e}"));
         eprintln!("启动失败: {e}");
     }
 }

@@ -84,8 +84,9 @@ pub fn has_storage_permission() -> bool {
 
 /// 弹出系统授权界面。返回是否真的把界面拉起来了（拿不到 JNI 环境 / 系统不支持时返回 `false`）。
 pub fn request_storage_permission() -> bool {
-    with_env(|env, context| {
+    let ok = with_env(|env, context| {
         let sdk = sdk_int(env)?;
+        crate::debug_log(&format!("request_storage_permission sdk={sdk}"));
         if sdk >= 30 {
             // 优先跳到本应用的「所有文件访问」授权页；个别 ROM 没这一页（抛异常）再退到总列表。
             if start_manage_all_files(env, context, true)? {
@@ -100,17 +101,34 @@ pub fn request_storage_permission() -> bool {
             let arr: JObjectArray = env.new_object_array(2, &cls, JObject::null())?;
             arr.set_element(env, 0, &read)?;
             arr.set_element(env, 1, &write)?;
-            env.call_method(
+            let r = env.call_method(
                 context,
                 jni_str!("requestPermissions"),
                 jni_sig!("([Ljava/lang/String;I)V"),
                 &[JValue::Object(&arr), JValue::Int(REQ_READ_STORAGE)],
-            )?;
-            return Ok(true);
+            );
+            match r {
+                Ok(_) => return Ok(true),
+                Err(e) => {
+                    // 运行时授权框拉不起来（ROM 限制 / 异常）：退回本应用详情页让用户手动开存储权限。
+                    crate::debug_log(&format!("requestPermissions failed: {e}, open app details"));
+                    if env.exception_check() {
+                        env.exception_clear();
+                    }
+                    return start_settings_page(
+                        env,
+                        context,
+                        "android.settings.APPLICATION_DETAILS_SETTINGS",
+                        true,
+                    );
+                }
+            }
         }
         Ok(false)
     })
-    .unwrap_or(false)
+    .unwrap_or(false);
+    crate::debug_log(&format!("request_storage_permission -> {ok}"));
+    ok
 }
 
 /// 起系统设置里的「所有文件访问」页。`app_scoped` 为真时带 `package:<包名>` 直接定位到本应用。
@@ -125,6 +143,16 @@ fn start_manage_all_files(
     } else {
         "android.settings.MANAGE_ALL_FILES_ACCESS_PERMISSION"
     };
+    start_settings_page(env, context, action, app_scoped)
+}
+
+/// 拉起一个系统设置页；`app_scoped` 时附带 `package:<包名>` 的 data 定位到本应用。
+fn start_settings_page(
+    env: &mut jni::Env,
+    context: &JObject,
+    action: &str,
+    app_scoped: bool,
+) -> jni::errors::Result<bool> {
     let intent_cls = env.find_class(jni_str!("android/content/Intent"))?;
     let action_s = env.new_string(action)?;
     let intent = env.new_object(

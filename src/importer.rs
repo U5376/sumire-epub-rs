@@ -604,6 +604,7 @@ impl Default for ImportUi {
 impl ImportUi {
     pub fn new() -> ImportUi {
         let dir = browse_root();
+        crate::debug_log(&format!("ImportUi: browse_root={}", dir.display()));
         let group = dir
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
@@ -611,13 +612,21 @@ impl ImportUi {
         // 先把上次的扫描结果铺上：打开导入界面立刻就有书可选，
         // 后台这次扫描（媒体索引 / 兜底扫盘）回来后再替换成最新的。
         let mut cached = load_cache();
+        crate::debug_log(&format!("ImportUi: cached={}", cached.len()));
         sort_found(&mut cached, ImportSort::Recent);
+        let view = browse(&dir);
+        crate::debug_log(&format!(
+            "ImportUi: browse dirs={} files={} err={:?}",
+            view.dirs.len(),
+            view.files.len(),
+            view.error
+        ));
         let mut ui = ImportUi {
             sort: ImportSort::Recent,
             found: cached,
             sel: HashSet::new(),
             scanning: true,
-            view: browse(&dir),
+            view,
             dir,
             dir_sel: HashSet::new(),
             importing: false,
@@ -645,8 +654,11 @@ impl ImportUi {
         self.scan_rx = Some(rx);
         self.scanning = true;
         std::thread::spawn(move || {
+            crate::debug_log("scan thread start");
             let v = scan_smart();
+            crate::debug_log(&format!("scan thread done found={}", v.len()));
             let _ = tx.send(v);
+            crate::debug_log("scan thread sent");
         });
     }
 
