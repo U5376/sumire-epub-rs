@@ -1,0 +1,2250 @@
+//! 阅读页的浮层与整屏页：总绘制入口、底部设置面板（按 iReader 三页：亮度主题 /
+//! 字号排版 / 翻页操作，展开时盖住底栏两行）、目录抽屉（目录/书签/笔记，目录带层级
+//! 折叠）、整屏搜索、划线笔记浮窗。
+
+use super::super::{chapter_name, ease_out, hl_color, pg_label, wid, ACCENT, HL_PRESETS};
+use super::{bar_layout, PANEL_CONTENT_H, PANEL_PAGES, PANEL_TABS_H};
+use crate::app::App;
+use crate::epub::{Book, TocNode};
+use crate::render::theme::Theme;
+use crate::settings::{
+    FONT_SIZE_MAX, FONT_SIZE_MIN, INDENT_MAX, INDENT_MIN, PAD_X_MAX, PAD_X_MIN, PAD_Y_MAX, PAD_Y_MIN, PARA_GAP_MAX, PARA_GAP_MIN,
+    SPACING_MAX, SPACING_MIN, TYPO_PRESETS, TYPO_SLOTS, UI_SCALE_MAX, UI_SCALE_MIN, ZONE_MAX, ZONE_MIN,
+};
+use crate::ui::{Color, Icon, Pos, Rect, Style, Ui};
+
+/// 面板展开时的一行设置项：标签 + 中间滑条（粗调） + 深色步进器（精确微调），返回新值（未改动为 None）。
+/// `step` 即步进器精度：显示两位小数用 0.01、一位小数用 0.1、整数用 1；滑条拖动结果也按 step 量化。
+#[allow(clippy::too_many_arguments)]
+fn dark_item(
+    ui: &mut Ui,
+    y: f32,
+    left: f32,
+    right: f32,
+    label: &str,
+    id: u64,
+    value: f32,
+    min: f32,
+    max: f32,
+    step: f32,
+    fmt: u8,
+    live: bool,
+    fg: Color,
+    faint: Color,
+    hover: Color,
+) -> Option<f32> {
+    let vstr = match fmt {
+        0 => format!("{:.0}", value),
+        1 => format!("{:.1}", value),
+        2 => format!("{:.2}", value),
+        _ => format!("{}%", (value * 100.0).round() as i32),
+    };
+    let can_dec = value > min + step * 0.4;
+    let can_inc = value < max - step * 0.4;
+    let stepper_w = 132.0f32.min((right - left - 104.0).max(112.0));
+    let sr = Rect::new(right - stepper_w, y + 7.0, stepper_w, 36.0);
+    ui.text_left(label, left, y + 25.0, 14.5, fg, false);
+    // 中间滑条：与亮度条同款（轨道 + 圆形把手），拖动即时改值并按 step 吸附
+    let sl_x = left + 72.0;
+    let sl_w = (sr.x - 12.0 - sl_x).max(20.0);
+    let sl = Rect::new(sl_x, y + 12.0, sl_w, 26.0);
+    let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
+    let raw = ui.slider(
+        id ^ 0x5200,
+        if live && sl_w > 20.0 { sl } else { dead },
+        value.clamp(min, max),
+        min,
+        max,
+        ACCENT,
+        Color::rgba(255, 255, 255, 60),
+        Color::white(),
+        live,
+    );
+    let quant = min + ((raw - min) / step.max(1e-6)).round() * step;
+    let quant = ((quant.clamp(min, max)) * 1000.0).round() / 1000.0;
+    let act = dark_stepper(ui, id, sr, &vstr, can_dec, can_inc, fg, faint, hover, live);
+    if act != 0 {
+        let nv = (value + act as f32 * step).clamp(min, max);
+        Some((nv * 1000.0).round() / 1000.0)
+    } else if (quant - value).abs() > 1e-5 {
+        Some(quant)
+    } else {
+        None
+    }
+}
+
+/// 深色栏上的步进器：`[ − ] 数值 [ + ]`（阅读面板底色固定深灰，不跟主题变）。
+#[allow(clippy::too_many_arguments)]
+fn dark_stepper(ui: &mut Ui, id: u64, r: Rect, val: &str, can_dec: bool, can_inc: bool, fg: Color, faint: Color, hover: Color, live: bool) -> i8 {
+    let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
+    ui.fill_round_rect(r, 8.0, hover);
+    let bw = (r.h * 1.15).min(52.0).max(40.0);
+    let lr = Rect::new(r.x, r.y, bw, r.h);
+    let rr = Rect::new(r.right() - bw, r.y, bw, r.h);
+    let rl = ui.hit(id ^ 0x5100, if live { lr } else { dead });
+    let rs = ui.hit(id ^ 0x5101, if live { rr } else { dead });
+    if rl.down {
+        ui.fill_round_rect(lr.inset(2.0), 6.0, Color::rgba(255, 255, 255, 46));
+    }
+    if rs.down {
+        ui.fill_round_rect(rr.inset(2.0), 6.0, Color::rgba(255, 255, 255, 46));
+    }
+    ui.fill_rect(Rect::new(lr.right(), r.y + 8.0, 1.0, r.h - 16.0), faint);
+    ui.fill_rect(Rect::new(rr.x - 1.0, r.y + 8.0, 1.0, r.h - 16.0), faint);
+    ui.icon(Icon::Minus, lr.cx(), lr.cy(), r.h * 0.36, if can_dec { fg } else { faint }, 2.0);
+    ui.icon(Icon::Plus, rr.cx(), rr.cy(), r.h * 0.36, if can_inc { fg } else { faint }, 2.0);
+    ui.text_center(val, r.cx(), r.cy(), (r.h * 0.40).clamp(13.0, 16.0), fg, true);
+    if rl.clicked && can_dec {
+        -1
+    } else if rs.clicked && can_inc {
+        1
+    } else {
+        0
+    }
+}
+
+/// 深色栏上的胶囊分段按钮（选中：蓝底淡蓝框 + 蓝字）。
+#[allow(clippy::too_many_arguments)]
+fn pill(ui: &mut Ui, id: u64, r: Rect, label: &str, on: bool, fg: Color, dim: Color, faint: Color, hover: Color, live: bool) -> bool {
+    let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
+    let resp = ui.hit(id, if live { r } else { dead });
+    ui.fill_round_rect(r, 6.0, if on { Color::rgba(101, 167, 255, 46) } else { hover });
+    ui.stroke_round_rect(r, 6.0, 1.0, if on { ACCENT } else { faint });
+    let col = if on { ACCENT } else { if live { fg } else { dim } };
+    let shown = ui.fit_text(label, r.w - 8.0, 13.0, on);
+    ui.text_center(&shown, r.cx(), r.cy(), 13.0, col, on);
+    resp.clicked
+}
+
+/// 设置面板底部的分页图标：0 太阳（亮度主题）/ 1 大写 A（字号排版）/ 2 左右箭头（翻页操作）。
+fn panel_tab_icon(ui: &mut Ui, i: usize, cx: f32, cy: f32, col: Color) {
+    let lw = 1.7;
+    match i {
+        0 => {
+            ui.stroke_circle(cx, cy, 5.0, lw, col);
+            for k in 0..8 {
+                let a = std::f32::consts::FRAC_PI_4 * k as f32;
+                let (s, c) = a.sin_cos();
+                ui.line(cx + c * 7.4, cy + s * 7.4, cx + c * 9.6, cy + s * 9.6, lw, col);
+            }
+        }
+        1 => {
+            ui.line(cx - 5.6, cy + 6.8, cx, cy - 7.2, lw, col);
+            ui.line(cx, cy - 7.2, cx + 5.6, cy + 6.8, lw, col);
+            ui.line(cx - 2.9, cy + 1.6, cx + 2.9, cy + 1.6, lw, col);
+        }
+        _ => {
+            ui.line(cx - 8.0, cy, cx - 1.2, cy, lw, col);
+            ui.line(cx - 1.2, cy, cx - 4.4, cy - 3.8, lw, col);
+            ui.line(cx - 1.2, cy, cx - 4.4, cy + 3.8, lw, col);
+            ui.line(cx + 1.2, cy, cx + 8.0, cy, lw, col);
+            ui.line(cx + 8.0, cy, cx + 4.4, cy - 3.8, lw, col);
+            ui.line(cx + 8.0, cy, cx + 4.4, cy + 3.8, lw, col);
+        }
+    }
+}
+
+/// 目录树里的一行（扁平化后的显示行）。
+struct TocRow {
+    depth: usize,
+    title: String,
+    ch: Option<usize>,
+    anchor: String,
+    key: String,
+    has_kids: bool,
+    open: bool,
+}
+
+/// 把目录树按折叠表展开成显示行（旧 egui 版同款 key：`book.id::href`，空 href 退化成路径）。
+fn collect_toc(book: &Book, nodes: &[TocNode], depth: usize, collapsed: &std::collections::HashSet<String>, out: &mut Vec<TocRow>) {
+    for (i, n) in nodes.iter().enumerate() {
+        let idx = book.chapter_by_href(&n.href);
+        let anchor = n.href.split_once('#').map(|(_, a)| a.to_string()).unwrap_or_default();
+        let title = if n.title.is_empty() { "（无标题）".to_string() } else { n.title.clone() };
+        let raw = if n.href.is_empty() {
+            format!("{}#{}#{}", depth, i, title)
+        } else {
+            n.href.clone()
+        };
+        let key = format!("{}::{}", book.id, raw);
+        let has_kids = !n.children.is_empty();
+        let open = has_kids && !collapsed.contains(&key);
+        out.push(TocRow {
+            depth,
+            title,
+            ch: idx,
+            anchor,
+            key,
+            has_kids,
+            open,
+        });
+        if has_kids && open {
+            collect_toc(book, &n.children, depth + 1, collapsed, out);
+        }
+    }
+}
+
+/// 侧边目录绘制时的一套配色（由 draw_drawer 按当前主题算好传进来）。
+struct DrawerLook {
+    /// 条目正文 / 未选中 tab 文字。
+    text: Color,
+    /// 章节名 / 日期（#666666 / 夜间弱化文字色）。
+    meta: Color,
+    /// 时间 / 次要提示（#999999）。
+    hint: Color,
+    /// 分隔线（#EEEEEE / 夜间 12% 文字色）。
+    div: Color,
+    /// 按压态 #17565656。
+    press: Color,
+    /// 强调色（日 #65A7FF / 夜 #B24997）。
+    accent: Color,
+    /// 10% 文字色发丝线。
+    hairline: Color,
+}
+
+/// 4×1 点状虚线（`repeat_line.png` 平铺效果）：每 2dp 画 1dp 的点。
+fn dotted_line(ui: &mut Ui, x0: f32, x1: f32, y: f32, col: Color) {
+    let mut x = x0;
+    while x < x1 {
+        ui.fill_rect(Rect::new(x, y, 1.0, 1.0), col);
+        x += 2.0;
+    }
+}
+
+/// HSV(色相 0..360, 饱和 0..1, 明度 0..1) → RGB。
+fn hsv_to_rgb(h: f32, s: f32, v: f32) -> [u8; 3] {
+    let h = ((h % 360.0) + 360.0) % 360.0;
+    let s = s.clamp(0.0, 1.0);
+    let v = v.clamp(0.0, 1.0);
+    let c = v * s;
+    let hp = h / 60.0;
+    let x = c * (1.0 - ((hp % 2.0) - 1.0).abs());
+    let (r, g, b) = match hp as i32 {
+        0 => (c, x, 0.0),
+        1 => (x, c, 0.0),
+        2 => (0.0, c, x),
+        3 => (0.0, x, c),
+        4 => (x, 0.0, c),
+        _ => (c, 0.0, x),
+    };
+    let m = v - c;
+    [
+        ((r + m) * 255.0 + 0.5) as u8,
+        ((g + m) * 255.0 + 0.5) as u8,
+        ((b + m) * 255.0 + 0.5) as u8,
+    ]
+}
+
+/// RGB → HSV(色相 0..360, 饱和 0..1, 明度 0..1)。
+fn rgb_to_hsv(c: [u8; 3]) -> (f32, f32, f32) {
+    let (r, g, b) = (c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0);
+    let mx = r.max(g).max(b);
+    let mn = r.min(g).min(b);
+    let d = mx - mn;
+    let h = if d < 1e-6 {
+        0.0
+    } else if mx == r {
+        60.0 * (((g - b) / d) % 6.0)
+    } else if mx == g {
+        60.0 * ((b - r) / d + 2.0)
+    } else {
+        60.0 * ((r - g) / d + 4.0)
+    };
+    let h = ((h % 360.0) + 360.0) % 360.0;
+    let s = if mx < 1e-6 { 0.0 } else { d / mx };
+    (h, s, mx)
+}
+
+impl App {
+    // ========================================================================
+    // 总入口
+    // ========================================================================
+
+    pub fn draw_reader(&mut self, ui: &mut Ui, th: &Theme, st: &Style) {
+        let z = self.settings.ui_scale.clamp(0.5, 3.0);
+        let (lw, lh) = (ui.w * z, ui.h * z);
+        if let Some(r) = &mut self.reader {
+            if (r.zone - self.settings.zone).abs() > 1e-4 {
+                r.zone = self.settings.zone;
+            }
+            r.set_viewport(lw, lh);
+        }
+        if self.reader.is_none() {
+            return;
+        }
+        // 画布是最底层控件：先登记，浮层 / 工具栏后画会自然盖在上面。
+        let _ = ui.hit(super::CANVAS_ID, Rect::new(0.0, 0.0, ui.w, ui.h));
+        {
+            let inp: &crate::ui::Input = ui.input;
+            self.reader_gesture(inp, ui.w, ui.h);
+        }
+        let _ = self.ensure_canvas(th);
+        self.paint_pages(ui, th);
+        self.draw_selection(ui, th, st);
+        self.draw_page_text(ui, th);
+        // 阅读亮度（只压暗/提亮正文层，不压暗浮层）：<1 叠黑压暗，>1 叠白提亮
+        let b = self.settings.effective_bright();
+        if b < 0.999 {
+            ui.fill_rect(Rect::new(0.0, 0.0, ui.w, ui.h), Color::rgba(0, 0, 0, ((1.0 - b) * 200.0) as u8));
+        } else if b > 1.001 {
+            let a = ((b - 1.0) * 180.0).clamp(0.0, 96.0) as u8;
+            ui.fill_rect(Rect::new(0.0, 0.0, ui.w, ui.h), Color::rgba(255, 255, 255, a));
+        }
+        // 纵向过伸手势提示：画在页面平移后露出的浅灰区域里（不是浮窗胶囊）
+        if let Some(d) = self.drag_down {
+            if d >= 26.0 {
+                let k = ((d - 20.0) / 28.0).clamp(0.0, 1.0);
+                let key = self.cur_key.clone();
+                let marks = self.marks.list(&key).to_vec();
+                let marked = self.reader.as_ref().is_some_and(|r| r.page_marked(&marks));
+                let txt = if marked { "↓  取消书签" } else { "↓  添加书签" };
+                self.drag_hint(ui, txt, k, (d * 0.5).max(18.0));
+            }
+        } else if let Some(v) = self.v_drag {
+            let band = -v;
+            if band >= 26.0 {
+                let k = ((band - 20.0) / 28.0).clamp(0.0, 1.0);
+                self.drag_hint(ui, "↑  返回书架", k, ui.h - (band * 0.5).max(18.0));
+            }
+        } else if self.exit_anim.is_some() {
+            self.drag_hint(ui, "↑  返回书架", 1.0, ui.h - 30.0);
+        }
+        if self.show_search {
+            self.draw_search(ui, st);
+            return;
+        }
+        self.draw_bars(ui, th, st);
+        // 底栏收起时：链接 / 进度跳转后的章节页码浮窗单独画在底部
+        if !self.bars_shown && self.bars_t <= 0.02 && self.seek_from.is_some() {
+            self.draw_seek_popup(ui);
+        }
+        if self.panel_t > 0.002 {
+            self.draw_panel(ui, th, st);
+        }
+        if self.sidebar_t > 0.002 {
+            if !self.sidebar {
+                // 收起动画中：抽屉只剩残影，不再吃掉底下底栏按钮的点击
+                ui.freeze_hits();
+            }
+            self.draw_drawer(ui, th, st);
+        }
+        if self.note_edit.is_some() {
+            self.draw_note_edit(ui, th, st);
+        }
+        if self.note_peek.is_some() {
+            self.draw_note_peek(ui);
+        }
+    }
+
+    /// 简易笔记弹窗（对照旧 egui 版 note_peek_popup）：暖黄便签底 + 深橄榄字，
+    /// 点笔记小标记时弹出，只显示笔记正文（空笔记退回显示划线原文），再点一下关闭。
+    fn draw_note_peek(&mut self, ui: &mut Ui) {
+        let Some((a, b, note, at)) = self.note_peek.clone() else { return };
+        const FONT: f32 = 14.0;
+        let bg = Color::rgb(0xFF, 0xF7, 0xC2);
+        let ink = Color::rgb(0x6B, 0x64, 0x44);
+        let edge = Color::rgb(0xE8, 0xDC, 0x93);
+        let z = self.settings.ui_scale.clamp(0.5, 3.0);
+        let pad_ui = self.reader.as_ref().map(|r| r.pad_x_px() / z).unwrap_or(24.0);
+        let body = if note.trim().is_empty() {
+            let quote = match &self.reader {
+                Some(r) => crate::reader::selection::selection_text(&r.view, (a, b)),
+                None => String::new(),
+            };
+            quote.split_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            note.trim().to_string()
+        };
+        // 估算单行内容宽度（CJK 全角、西文半角）决定便签宽度
+        let ink_w: f32 = body
+            .lines()
+            .map(|l| {
+                l.chars()
+                    .map(|c| if crate::text::is_wide(c) { FONT } else { FONT * 0.55 })
+                    .sum::<f32>()
+            })
+            .fold(0.0_f32, f32::max);
+        let max_w = (ui.w - 2.0 * pad_ui).clamp(160.0, 420.0);
+        let want = (ink_w + 26.0).clamp(96.0, max_w);
+        let inner_w = (want - 20.0).max(40.0);
+        let lines = ui.wrap_text(&body, inner_w, FONT, false);
+        let lh = FONT * 1.45;
+        let est_h = lines.len().max(1) as f32 * lh + 18.0;
+        let px = at.x.clamp(8.0, (ui.w - want - 8.0).max(8.0));
+        let py = (at.y + 18.0).clamp(8.0, (ui.h - est_h - 8.0).max(8.0));
+        let win = Rect::new(px, py, want, est_h);
+        // 轻微投影 + 便签底 + 1px 描边（#E8DC93）
+        ui.fill_round_rect(Rect::new(win.x, win.y + 3.0, win.w, win.h), 6.0, Color::rgba(0, 0, 0, 36));
+        ui.fill_round_rect(win, 6.0, bg);
+        ui.stroke_round_rect(win, 6.0, 1.0, edge);
+        for (i, l) in lines.iter().enumerate() {
+            ui.text_left(l, win.x + 10.0, win.y + 9.0 + lh * (i as f32 + 0.5), FONT, ink, false);
+        }
+        self.note_rect = Some(win);
+    }
+
+    /// 过伸区域内的内联手势提示（偏黑灰底上的浅色字，不用浮窗胶囊）。
+    fn drag_hint(&self, ui: &mut Ui, txt: &str, k: f32, cy: f32) {
+        let a = (236.0 * k.clamp(0.0, 1.0)) as u8;
+        ui.text_center(txt, ui.w * 0.5, cy, 15.0, Color::rgba(0xEC, 0xEC, 0xEF, a), false);
+    }
+
+    // ========================================================================
+    // 底部设置面板（三页：亮度主题 / 字号排版 / 翻页操作）
+    // ========================================================================
+
+    fn draw_panel(&mut self, ui: &mut Ui, _th: &Theme, _st: &Style) {
+        let t = self.panel_t;
+        if t <= 0.002 {
+            return;
+        }
+        let w = ui.w;
+        let h = ui.h;
+        let slide = ease_out(self.bars_t);
+        let (y_bot, panel_px, _prog_h, _tool_h) = bar_layout(h, t, slide);
+        let panel_px = panel_px.min((h - y_bot).max(0.0));
+        if panel_px < 2.0 {
+            return;
+        }
+        // 面板底色与底栏同色（#2C2C2C），由 draw_bars 已铺；这里只画内容。
+        let fg = Color::rgba(255, 255, 255, 255);
+        let dim = Color::rgba(255, 255, 255, 228);
+        let faint = Color::rgba(255, 255, 255, 78);
+        let hover = Color::rgba(255, 255, 255, 24);
+        let sel = ACCENT;
+        let clip_r = Rect::new(0.0, y_bot, w, panel_px);
+        let _ = ui.blocker(wid("panel_bg", 0), clip_r);
+        ui.fill_rect(Rect::new(0.0, y_bot, w, 0.5), faint);
+        let mut page = self.panel_page.min(PANEL_PAGES - 1);
+        // 设置面板三页支持左右拖动切换（子面板展开时禁用，避免和取色 / 滚动冲突）
+        let sub_open = (page == 1 && self.typo_edit) || (page == 0 && self.theme_edit);
+        let dt = if ui.input.dt > 0.0 { ui.input.dt } else { 0.016 };
+        // ---- 松手吸附动画：平滑滑到相邻页 / 弹回原页 ----
+        if self.panel_slide_anim {
+            let k = 1.0 - (-dt * 20.0).exp();
+            self.panel_slide += (self.panel_slide_target - self.panel_slide) * k;
+            if (self.panel_slide_target - self.panel_slide).abs() < 0.8 {
+                let tgt = self.panel_slide_target;
+                self.panel_slide = 0.0;
+                self.panel_slide_target = 0.0;
+                self.panel_slide_anim = false;
+                let np = if tgt < 0.0 && page + 1 < PANEL_PAGES {
+                    Some(page + 1)
+                } else if tgt > 0.0 && page > 0 {
+                    Some(page - 1)
+                } else {
+                    None
+                };
+                if let Some(np) = np {
+                    page = np;
+                    self.panel_page = np;
+                    self.settings.panel_page = np as u8;
+                    self.settings.save();
+                    self.typo_edit = false;
+                    self.theme_edit = false;
+                    self.panel_scroll = 0.0;
+                }
+            }
+        } else if !(t > 0.99 && slide > 0.99) || sub_open {
+            self.panel_swipe_on = false;
+            self.panel_swipe_axis = 0;
+            self.panel_swipe_dx = 0.0;
+            self.panel_slide = 0.0;
+            self.panel_slide_target = 0.0;
+        } else {
+            // 整个内容区跟手横拖切页：只有横向位移占优才开始；亮度滑块 / 主题条等横向控件除外。
+            let inh = &*ui.input;
+            let content_r = Rect::new(0.0, y_bot, w, PANEL_CONTENT_H);
+            if !self.panel_swipe_on {
+                if inh.press_started && content_r.contains(inh.press_pos) {
+                    self.panel_swipe_on = true;
+                    self.panel_swipe_axis = 0;
+                    self.panel_swipe_dx = 0.0;
+                }
+            } else if !inh.down {
+                let dx = self.panel_swipe_dx;
+                self.panel_swipe_on = false;
+                self.panel_swipe_axis = 0;
+                self.panel_swipe_dx = 0.0;
+                let can_next = dx < 0.0 && page + 1 < PANEL_PAGES;
+                let can_prev = dx > 0.0 && page > 0;
+                self.panel_slide = dx;
+                if (can_next || can_prev) && dx.abs() > w * 0.18 {
+                    self.panel_slide_target = if dx < 0.0 { -w } else { w };
+                    self.panel_slide_anim = true;
+                } else if dx.abs() > 0.01 {
+                    self.panel_slide_target = 0.0;
+                    self.panel_slide_anim = true;
+                } else {
+                    // 普通点按（没有横向位移）：不触发吸附动画，否则抬手帧 live=false 会吞掉按钮点击
+                    self.panel_slide = 0.0;
+                    self.panel_slide_target = 0.0;
+                }
+            } else if self.panel_swipe_axis == 0 {
+                let dx = inh.ptr.x - inh.press_pos.x;
+                let dy = inh.ptr.y - inh.press_pos.y;
+                let a = inh.active;
+                let excl = a == Some(wid("pb_bright", 0))
+                    || a == Some(wid("pb_strip", 0))
+                    || a == Some(wid("ptr_zone", 0) ^ 0x5200);
+                if excl {
+                    self.panel_swipe_axis = 3;
+                } else if dx.abs() > 8.0 && dx.abs() > dy.abs() * 1.15 {
+                    self.panel_swipe_axis = 2;
+                    self.panel_swipe_dx = dx.clamp(-w, w);
+                } else if dy.abs() > 10.0 && dy.abs() > dx.abs() * 1.15 {
+                    self.panel_swipe_axis = 3;
+                }
+            } else if self.panel_swipe_axis == 2 {
+                let mut dx = inh.ptr.x - inh.press_pos.x;
+                let at_edge = (dx > 0.0 && page == 0) || (dx < 0.0 && page + 1 >= PANEL_PAGES);
+                if at_edge {
+                    dx *= 0.22;
+                }
+                self.panel_swipe_dx = dx.clamp(-w, w);
+            }
+        }
+        let animating = self.panel_slide_anim || (self.panel_swipe_on && self.panel_swipe_axis == 2);
+        let ox = if self.panel_slide_anim {
+            self.panel_slide
+        } else if self.panel_swipe_on && self.panel_swipe_axis == 2 {
+            self.panel_swipe_dx
+        } else {
+            0.0
+        };
+        let live = t > 0.99 && slide > 0.99 && !animating;
+        ui.push_clip(clip_r);
+        // 内容只裁到「内容区」高度（240*pt），子面板滚动内容不会从底部页签后面露出来
+        let content_clip = Rect::new(0.0, y_bot, w, (PANEL_CONTENT_H * t).min(panel_px));
+        ui.push_clip(content_clip);
+        // 相邻页跟手滑入：跟当前页并排画，观感是整条横向页面带在移动
+        if animating && !sub_open {
+            let nb = if ox < 0.0 { page + 1 } else if page > 0 { page - 1 } else { PANEL_PAGES };
+            if nb < PANEL_PAGES {
+                let n_ox = ox + (nb as f32 - page as f32) * w;
+                let nb_rect = Rect::new(n_ox, y_bot, w, PANEL_CONTENT_H);
+                match nb {
+                    0 => self.panel_bright_page(ui, nb_rect, false, fg, dim, faint, hover),
+                    1 => self.panel_font_page(ui, nb_rect, false, fg, dim, faint, hover),
+                    _ => self.panel_turn_page(ui, nb_rect, false, fg, dim, faint, hover),
+                }
+            }
+        }
+        let base = Rect::new(ox, y_bot, w, PANEL_CONTENT_H);
+        match page {
+            0 => self.panel_bright_page(ui, base, live, fg, dim, faint, hover),
+            1 => self.panel_font_page(ui, base, live, fg, dim, faint, hover),
+            _ => self.panel_turn_page(ui, base, live, fg, dim, faint, hover),
+        }
+        ui.pop_clip();
+        let tabs_y = y_bot + PANEL_CONTENT_H;
+        let tabs_h = (PANEL_TABS_H * t).min((y_bot + panel_px - tabs_y).max(0.0));
+        if tabs_h > 8.0 {
+            if self.typo_edit && page == 1 {
+                // 自定义排版子面板：整条底栏当「返回」按钮
+                let rb = Rect::new(16.0, tabs_y + 6.0, w - 32.0, tabs_h - 12.0);
+                let resp = ui.hit(wid("typo_back", 0), rb);
+                ui.fill_round_rect(rb, 8.0, hover);
+                ui.text_center("‹ 返回字号排版", w * 0.5, rb.cy(), 14.5, fg, false);
+                if resp.clicked {
+                    self.typo_edit = false;
+                    self.panel_scroll = 0.0;
+                }
+            } else if self.theme_edit && page == 0 {
+                // 自定义主题子面板：整条底栏当「返回」按钮
+                let rb = Rect::new(16.0, tabs_y + 6.0, w - 32.0, tabs_h - 12.0);
+                let resp = ui.hit(wid("theme_back", 0), rb);
+                ui.fill_round_rect(rb, 8.0, hover);
+                ui.text_center("‹ 返回亮度主题", w * 0.5, rb.cy(), 14.5, fg, false);
+                if resp.clicked {
+                    self.theme_edit = false;
+                    self.panel_scroll = 0.0;
+                }
+            } else {
+                let labels = ["亮度主题", "字号排版", "翻页操作"];
+                let tw = ((w - 32.0) / PANEL_PAGES as f32).clamp(72.0, 150.0);
+                let total = tw * PANEL_PAGES as f32;
+                let tx0 = w * 0.5 - total * 0.5;
+                for i in 0..PANEL_PAGES {
+                    let r = Rect::new(tx0 + tw * i as f32, tabs_y, tw, tabs_h);
+                    let on = i == page;
+                    let resp = ui.hit(wid("panel_tab", i as i64), r);
+                    if on {
+                        ui.fill_round_rect(Rect::new(r.x + 6.0, r.y + 4.0, r.w - 12.0, r.h - 8.0), 6.0, hover);
+                    }
+                    let col = if on { sel } else { dim };
+                    panel_tab_icon(ui, i, r.cx(), r.y + r.h * 0.34, col);
+                    ui.text_center(labels[i], r.cx(), r.y + r.h * 0.73, 13.0, col, on);
+                    if resp.clicked && !on {
+                        self.panel_page = i;
+                        self.settings.panel_page = i as u8;
+                        self.settings.save();
+                        self.typo_edit = false;
+                        self.theme_edit = false;
+                        self.panel_scroll = 0.0;
+                    }
+                }
+            }
+        }
+        ui.pop_clip();
+    }
+
+    /// 第 1 页：亮度主题。
+    /// * 第一行：「系统 / 滑条」按钮 + 亮度滑条；
+    /// * 第二行：日间 / 夜间切换 + 主题条（最多显示 5 个，其余横向拖动，末位「自定义」按钮）；
+    /// * 第三行：显示信息（预留位）。
+    /// 点「自定义」进入子面板：背景 / 字体色板 + 3 个保存槽（日间 / 夜间分开保存）。
+    fn panel_bright_page(&mut self, ui: &mut Ui, base: Rect, live: bool, fg: Color, dim: Color, faint: Color, hover: Color) {
+        let row_h = 52.0;
+        let w = (base.w - 48.0).clamp(220.0, 420.0);
+        let left = base.cx() - w * 0.5;
+        let right = left + w;
+        let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
+
+        if self.theme_edit {
+            self.panel_theme_edit(ui, base, live, fg, dim, faint, hover, w, left, right);
+            return;
+        }
+
+        // 第一行：左「系统 / 滑条」模式按钮 + 右侧亮度滑条；滑条上方只加一行小字号百分比。
+        // 行高与位置保持原样（三行均分 240dp），不动其它行，避免和底部分隔线 / Tab 重叠。
+        let r0 = Rect::new(left, base.y + (PANEL_CONTENT_H - row_h * 3.0) * 0.5, w, row_h);
+        let cy0 = r0.y + row_h * 0.5;
+        let sys_on = self.settings.sys_bright;
+        let btn_r = Rect::new(r0.x, cy0 - 16.0, 86.0, 32.0);
+        let br = ui.hit(wid("pb_sys", 0), if live { btn_r } else { dead });
+        ui.fill_round_rect(btn_r, 6.0, if sys_on { Color::rgba(101, 167, 255, 40) } else { hover });
+        ui.stroke_round_rect(btn_r, 6.0, 1.0, if sys_on { ACCENT } else { faint });
+        let icx = btn_r.x + 17.0;
+        if sys_on {
+            super::bar_icon(ui, 5, icx, cy0, ACCENT);
+        } else {
+            ui.line(icx - 8.0, cy0, icx + 8.0, cy0, 1.6, dim);
+            ui.fill_circle(icx + 2.0, cy0, 3.4, dim);
+        }
+        ui.text_left(if sys_on { "系统" } else { "滑条" }, btn_r.x + 30.0, cy0, 13.5, if sys_on { ACCENT } else { fg }, false);
+        if br.clicked {
+            self.settings.sys_bright = !sys_on;
+            self.settings.save();
+            if self.settings.sys_bright {
+                self.toast("已开启跟随系统亮度（设备不支持时按 100% 显示）");
+            }
+        }
+        let cur = self.settings.bright.clamp(crate::settings::BRIGHT_MIN, crate::settings::BRIGHT_MAX);
+        let sr = Rect::new(btn_r.right() + 10.0, cy0 - 16.0, (right - btn_r.right() - 10.0).max(40.0), 32.0);
+        // 滑条上方百分比（贴着行顶画，不移动滑条和其它文本）
+        let pct = (cur * 100.0).round() as i32;
+        let pct_txt = format!("亮度 {pct}%");
+        ui.text_center(&pct_txt, sr.cx(), r0.y + 7.0, 11.0, if sys_on { faint } else { dim }, false);
+        let nv = ui.slider(wid("pb_bright", 0), sr, cur, crate::settings::BRIGHT_MIN, crate::settings::BRIGHT_MAX, ACCENT, Color::rgba(255, 255, 255, 60), Color::white(), live && !sys_on);
+        if (nv - cur).abs() > 0.0005 {
+            self.settings.bright = (nv * 100.0).round() / 100.0;
+            self.settings.sys_bright = false;
+            self.settings.save();
+        }
+
+        // 第二行：日间 / 夜间 + 主题条（最多 5 个可见，可横向拖动，末位自定义）
+        let y1 = r0.bottom();
+        let cy1 = y1 + row_h * 0.5;
+        let night = self.settings.night_mode;
+        let seg_w = 84.0;
+        let seg_r = Rect::new(left, cy1 - 16.0, seg_w, 32.0);
+        for i in 0..2 {
+            let hr = Rect::new(seg_r.x + seg_w * 0.5 * i as f32, seg_r.y, seg_w * 0.5, seg_r.h);
+            let on = (i == 1) == night;
+            let resp = ui.hit(wid("pb_dn", i as i64), if live { hr } else { dead });
+            ui.fill_round_rect(hr, 5.0, if on { Color::rgba(101, 167, 255, 40) } else { hover });
+            if on {
+                ui.stroke_round_rect(hr, 5.0, 1.0, ACCENT);
+            }
+            ui.text_center(if i == 0 { "日间" } else { "夜间" }, hr.cx(), hr.cy(), 13.0, if on { ACCENT } else { dim }, on);
+            if resp.clicked && !on {
+                self.settings.night_mode = i == 1;
+                self.theme_scroll = 0.0;
+                self.settings.save();
+                self.apply_theme_change();
+            }
+        }
+        let list: &[Theme] = if night { &crate::render::theme::NIGHT } else { &crate::render::theme::DAY };
+        let n = list.len() + 1;
+        let cur_idx = if night { self.settings.night } else { self.settings.theme } as usize;
+        let x_start = seg_r.right() + 10.0;
+        let avail = (right - x_start).max(40.0);
+        let gap = 6.0f32;
+        let side = ((avail - gap * 4.0) / 5.0).floor().clamp(14.0, 34.0).min(row_h - 10.0);
+        let total = side * n as f32 + gap * (n as f32 - 1.0);
+        let max_scroll = (total - avail).max(0.0);
+        let strip = Rect::new(x_start, cy1 - side * 0.5 - 4.0, avail, side + 8.0);
+        ui.push_clip(strip);
+        // 整条主题条作为一个按压 / 横拖热区（格子不再单独注册 hit，否则按压被格子抢走，
+        // 主题多于 5 个时横向滚动永远起不了手，右侧看起来就像超出边框被截断）。
+        self.theme_scroll = self.theme_scroll.clamp(0.0, max_scroll);
+        let sr_resp = ui.hit(wid("pb_strip", 0), if live { strip } else { dead });
+        if sr_resp.dragging {
+            self.theme_scroll = (self.theme_scroll - sr_resp.drag_dx).clamp(0.0, max_scroll);
+        }
+        let x0 = x_start - self.theme_scroll;
+        let mut pick: Option<usize> = None;
+        for i in 0..n {
+            let cr = Rect::new(x0 + (side + gap) * i as f32, cy1 - side * 0.5, side, side);
+            if cr.right() < strip.x || cr.x > strip.right() {
+                continue;
+            }
+            let on = cur_idx == i;
+            if i < list.len() {
+                let t = &list[i];
+                ui.fill_round_rect(cr, 5.0, Color::rgb(t.bg[0], t.bg[1], t.bg[2]));
+                let lh = (side / 9.0).max(1.5);
+                for k in 0..3 {
+                    let y = cr.y + side * 0.28 + lh * 2.0 * k as f32;
+                    ui.line(cr.x + side * 0.22, y, cr.right() - side * 0.22, y, lh, Color::rgb(t.fg[0], t.fg[1], t.fg[2]));
+                }
+            } else {
+                // 末位：自定义按钮（虚线框 + 加号）
+                ui.fill_round_rect(cr, 5.0, hover);
+                let dashes = 5;
+                for k in 0..dashes {
+                    let t0 = k as f32 / dashes as f32;
+                    let t1 = (k as f32 + 0.55) / dashes as f32;
+                    ui.line(cr.x + cr.w * t0, cr.y, cr.x + cr.w * t1, cr.y, 1.2, dim);
+                    ui.line(cr.x + cr.w * t0, cr.bottom(), cr.x + cr.w * t1, cr.bottom(), 1.2, dim);
+                    ui.line(cr.x, cr.y + cr.h * t0, cr.x, cr.y + cr.h * t1, 1.2, dim);
+                    ui.line(cr.right(), cr.y + cr.h * t0, cr.right(), cr.y + cr.h * t1, 1.2, dim);
+                }
+                ui.icon(Icon::Plus, cr.cx(), cr.cy(), side * 0.5, if on { ACCENT } else { dim }, 2.0);
+            }
+            ui.stroke_round_rect(cr, 5.0, if on { 2.0 } else { 0.0 }, if on { ACCENT } else { faint });
+            if on {
+                ui.stroke_round_rect(cr.inset(-1.5), 6.5, 1.5, ACCENT);
+            }
+        }
+        // 没有拖动的一段点击：按按下位置换算成第几格
+        if sr_resp.clicked && live {
+            let px = ui.input.press_pos.x;
+            let fi = ((px - x0) / (side + gap)).floor();
+            if fi >= 0.0 && (fi as usize) < n {
+                let idx = fi as usize;
+                let cr = Rect::new(x0 + (side + gap) * idx as f32, cy1 - side * 0.5, side, side);
+                if px >= cr.x - 3.0 && px <= cr.right() + 3.0 {
+                    pick = Some(idx);
+                }
+            }
+        }
+        ui.pop_clip();
+        if let Some(i) = pick {
+            if i < list.len() {
+                if night {
+                    self.settings.night = i as u8;
+                    self.settings.night_mode = true;
+                } else {
+                    self.settings.theme = i as u8;
+                    self.settings.night_mode = false;
+                }
+                self.settings.save();
+                self.apply_theme_change();
+            } else {
+                // 自定义：进入子面板（当前自定义配色立刻生效并作为取色起点；日间 / 夜间各一套）
+                let cur = self.settings.custom_colors(night);
+                let (h, s, v) = rgb_to_hsv(cur.0);
+                self.theme_h = h;
+                self.theme_s = s;
+                self.theme_v = v;
+                self.theme_pick_fg = false;
+                self.settings.set_custom(night, cur.0, cur.1);
+                self.theme_edit = true;
+                self.panel_scroll = 0.0;
+                if !self.settings.theme_slots(night).iter().any(|s| s.used) {
+                    self.settings.theme_slot = 0;
+                }
+                self.apply_theme_change();
+            }
+        }
+
+        // 第三行：显示信息（预留位）
+        let r2 = Rect::new(left, y1 + row_h, w, row_h);
+        ui.text_left("显示信息", r2.x, r2.cy(), 14.5, fg, false);
+        ui.text_right("预留", r2.right(), r2.cy(), 13.0, faint, false);
+        for k in 1..3 {
+            ui.fill_rect(Rect::new(left, r0.y + row_h * k as f32, w, 1.0), faint.fade(0.5));
+        }
+    }
+
+    /// 自定义主题子面板（对照 iReader）：日间 / 夜间各 3 个保存槽 + 背景 / 字体色板 +
+    /// 自选颜色（HSV 色域方块 + 色相条）+ 即时预览（任何改动立刻套到阅读页并重绘，无需再点「应用」）。
+    #[allow(clippy::too_many_arguments)]
+    fn panel_theme_edit(&mut self, ui: &mut Ui, base: Rect, live: bool, fg: Color, dim: Color, faint: Color, hover: Color, w: f32, left: f32, right: f32) {
+        use crate::settings::{THEME_BG_PALETTE, THEME_FG_PALETTE, THEME_SLOTS};
+        let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
+        let night = self.settings.night_mode;
+        let (mut bg, mut fgk) = self.settings.custom_colors(night);
+        let before = (bg, fgk);
+        let slot = (self.settings.theme_slot as usize).min(THEME_SLOTS - 1);
+        let content_h = 452.0;
+        {
+            let mut sc = self.panel_scroll;
+            self.list_scroll(ui, base, content_h, &mut sc);
+            self.panel_scroll = sc;
+        }
+        let mut y = base.y + 4.0 - self.panel_scroll;
+        let ptr = ui.input.ptr;
+
+        // 第一行：保存槽（点槽位 = 套用该槽颜色并即时预览；「存入」= 当前颜色写进槽）
+        ui.text_left("保存到槽", left, y + 18.0, 14.5, fg, false);
+        let bw = 54.0;
+        let gap = 6.0;
+        let x0 = right - (bw + gap) * THEME_SLOTS as f32 + gap;
+        let mut slot_apply: Option<usize> = None;
+        for i in 0..THEME_SLOTS {
+            let r = Rect::new(x0 + (bw + gap) * i as f32, y + 2.0, bw, 32.0);
+            let resp = ui.hit(wid("pte_slot", i as i64), if live { r } else { dead });
+            let used = self.settings.theme_slots(night).get(i).map(|s| s.used).unwrap_or(false);
+            let on = i == slot;
+            ui.fill_round_rect(r, 6.0, if on { Color::rgba(101, 167, 255, 40) } else { hover });
+            ui.stroke_round_rect(r, 6.0, 1.0, if on { ACCENT } else { faint });
+            let slab = if used { format!("槽{}", i + 1) } else { "空槽".to_string() };
+            ui.text_center(&slab, r.cx(), r.cy(), 12.0, if used || on { fg } else { dim }, on);
+            if resp.clicked {
+                self.settings.theme_slot = i as u8;
+                slot_apply = Some(i);
+            }
+        }
+        let sv_btn = Rect::new(x0 - 58.0, y + 2.0, 52.0, 32.0);
+        if ui.text_button(wid("pte_save", 0), if live { sv_btn } else { dead }, "存入", ACCENT, hover, 13.0, false) {
+            self.settings.save_theme_slot(slot, bg, fgk);
+            self.settings.save();
+            self.toast(format!("已保存到{}槽{}", if night { "夜间" } else { "日间" }, slot + 1));
+        }
+        y += 40.0;
+
+        // 第二行：背景色板（12 色）
+        ui.text_left("背景", left, y + 16.0, 14.5, fg, false);
+        let px0 = left + 44.0;
+        let ncol = THEME_BG_PALETTE.len() as f32;
+        let cell = ((right - px0 - (ncol - 1.0) * 4.0) / ncol).floor().clamp(14.0, 26.0);
+        for (i, c) in THEME_BG_PALETTE.iter().enumerate() {
+            let r = Rect::new(px0 + (cell + 4.0) * i as f32, y + 1.0, cell, cell);
+            let resp = ui.hit(wid("pte_bg", i as i64), if live { r } else { dead });
+            ui.fill_round_rect(r, 4.0, Color::rgb(c[0], c[1], c[2]));
+            let on = bg == *c && !self.theme_pick_fg;
+            ui.stroke_round_rect(r, 4.0, if on { 2.0 } else { 1.0 }, if on { ACCENT } else { faint });
+            if resp.clicked {
+                bg = *c;
+                self.theme_pick_fg = false;
+                let (h, s, v) = rgb_to_hsv(bg);
+                self.theme_h = h;
+                self.theme_s = s;
+                self.theme_v = v;
+            }
+        }
+        y += cell + 8.0;
+        // 第三行：字体色板（12 色）
+        ui.text_left("字体", left, y + 16.0, 14.5, fg, false);
+        for (i, c) in THEME_FG_PALETTE.iter().enumerate() {
+            let r = Rect::new(px0 + (cell + 4.0) * i as f32, y + 1.0, cell, cell);
+            let resp = ui.hit(wid("pte_fg", i as i64), if live { r } else { dead });
+            ui.fill_round_rect(r, 4.0, Color::rgb(c[0], c[1], c[2]));
+            let on = fgk == *c && self.theme_pick_fg;
+            ui.stroke_round_rect(r, 4.0, if on { 2.0 } else { 1.0 }, if on { ACCENT } else { faint });
+            if resp.clicked {
+                fgk = *c;
+                self.theme_pick_fg = true;
+                let (h, s, v) = rgb_to_hsv(fgk);
+                self.theme_h = h;
+                self.theme_s = s;
+                self.theme_v = v;
+            }
+        }
+        y += cell + 10.0;
+
+        // 第四块：自选颜色（目标：背景 / 字体；HSV 色域方块 + 色相条，拖动即时预览）
+        let hdr_y = y;
+        ui.text_left("自选颜色", left, hdr_y + 14.0, 14.5, fg, false);
+        let pw = 54.0;
+        let px_start = left + 72.0;
+        for t in 0..2usize {
+            let r = Rect::new(px_start + (pw + 6.0) * t as f32, hdr_y, pw, 28.0);
+            let on = self.theme_pick_fg == (t == 1);
+            if pill(ui, wid("pte_target", t as i64), if live { r } else { dead }, if t == 0 { "背景" } else { "字体" }, on, fg, dim, faint, hover, live) {
+                self.theme_pick_fg = t == 1;
+                let (h, s, v) = rgb_to_hsv(if t == 0 { bg } else { fgk });
+                self.theme_h = h;
+                self.theme_s = s;
+                self.theme_v = v;
+            }
+        }
+        let cur_t = if self.theme_pick_fg { fgk } else { bg };
+        let hex = format!("#{:02X}{:02X}{:02X}", cur_t[0], cur_t[1], cur_t[2]);
+        ui.text_right(&hex, right, hdr_y + 14.0, 13.0, dim, false);
+        y += 34.0;
+        let sv = Rect::new(left, y, w, 104.0);
+        let sv_resp = ui.hit(wid("pte_sv", 0), if live { sv } else { dead });
+        if sv_resp.down {
+            let s = ((ptr.x - sv.x) / sv.w).clamp(0.0, 1.0);
+            let v = (1.0 - (ptr.y - sv.y) / sv.h).clamp(0.0, 1.0);
+            self.theme_s = s;
+            self.theme_v = v;
+            let c = hsv_to_rgb(self.theme_h, s, v);
+            if self.theme_pick_fg {
+                fgk = c;
+            } else {
+                bg = c;
+            }
+        }
+        let hue_col = hsv_to_rgb(self.theme_h, 1.0, 1.0);
+        ui.fill_rect(sv, Color::rgb(hue_col[0], hue_col[1], hue_col[2]));
+        ui.hgrad(sv, Color::rgba(255, 255, 255, 255), Color::rgba(255, 255, 255, 0));
+        ui.vgrad(sv, Color::rgba(0, 0, 0, 0), Color::rgba(0, 0, 0, 255));
+        let mkx = sv.x + self.theme_s * sv.w;
+        let mky = sv.y + (1.0 - self.theme_v) * sv.h;
+        ui.stroke_circle(mkx, mky, 6.0, 1.8, Color::white());
+        ui.stroke_circle(mkx, mky, 7.5, 1.0, Color::rgba(0, 0, 0, 130));
+        y += sv.h + 8.0;
+        let hb = Rect::new(left, y, w, 16.0);
+        let hb_resp = ui.hit(wid("pte_hue", 0), if live { hb } else { dead });
+        if hb_resp.down {
+            self.theme_h = (((ptr.x - hb.x) / hb.w).clamp(0.0, 0.9999)) * 360.0;
+            let c = hsv_to_rgb(self.theme_h, self.theme_s, self.theme_v);
+            if self.theme_pick_fg {
+                fgk = c;
+            } else {
+                bg = c;
+            }
+        }
+        for k in 0..6usize {
+            let xa = hb.x + hb.w * k as f32 / 6.0;
+            let xb = hb.x + hb.w * (k + 1) as f32 / 6.0;
+            let ca = hsv_to_rgb(k as f32 * 60.0, 1.0, 1.0);
+            let cb = hsv_to_rgb((k + 1) as f32 * 60.0, 1.0, 1.0);
+            ui.hgrad(Rect::new(xa, hb.y, xb - xa + 0.5, hb.h), Color::rgb(ca[0], ca[1], ca[2]), Color::rgb(cb[0], cb[1], cb[2]));
+        }
+        let hx = hb.x + hb.w * (self.theme_h / 360.0);
+        ui.fill_round_rect(Rect::new(hx - 2.0, hb.y - 2.0, 4.0, hb.h + 4.0), 2.0, Color::white());
+        y += hb.h + 12.0;
+        // 预览条 + 完成
+        let pv = Rect::new(left, y, (w - 108.0).max(120.0), 38.0);
+        ui.fill_round_rect(pv, 6.0, Color::rgb(bg[0], bg[1], bg[2]));
+        let th = crate::render::theme::custom(bg, fgk, night);
+        let tcol = Color::rgb(th.fg[0], th.fg[1], th.fg[2]);
+        ui.text_left("预览 Aa 123", pv.x + 12.0, pv.cy(), 14.0, tcol, false);
+        ui.text_right("09:41", pv.right() - 10.0, pv.cy(), 11.0, Color::rgb(th.rt_fg[0], th.rt_fg[1], th.rt_fg[2]), false);
+        let done = Rect::new(pv.right() + 8.0, y, 100.0, 38.0);
+        if ui.button(wid("pte_apply", 0), if live { done } else { dead }, "完成", ACCENT, Color::white(), 14.0, 8.0) {
+            self.theme_edit = false;
+            self.panel_scroll = 0.0;
+            self.settings.save();
+        }
+        // 点已有槽：取出槽里的颜色，同步取色器并即时预览
+        if let Some(i) = slot_apply {
+            if let Some(sl) = self.settings.theme_slots(night).get(i).copied() {
+                if sl.used {
+                    bg = sl.bg;
+                    fgk = sl.fg;
+                    self.theme_pick_fg = false;
+                    let (h, s, v) = rgb_to_hsv(bg);
+                    self.theme_h = h;
+                    self.theme_s = s;
+                    self.theme_v = v;
+                }
+            }
+        }
+        // 即时预览：任何颜色改动立刻写进设置、切到自定义主题并重绘阅读页
+        if (bg, fgk) != before {
+            self.settings.set_custom(night, bg, fgk);
+            self.apply_theme_change();
+        }
+    }
+
+
+    /// 第 2 页：字号排版（字号 / 字体 / 排版预设 / 方案；「自定义」进入子面板）。
+    fn panel_font_page(&mut self, ui: &mut Ui, base: Rect, live: bool, fg: Color, dim: Color, faint: Color, hover: Color) {
+        let w = (base.w - 48.0).clamp(220.0, 420.0);
+        let left = base.cx() - w * 0.5;
+        let right = left + w;
+        let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
+        let now = self.time;
+
+        if self.typo_edit {
+            // 自定义排版子面板：行距 / 段距 / 首行缩进 / 上下边距 / 左右边距 + 保存槽位
+            // 每行中间是滑条（粗调），右侧 +- 按显示精度精确步进：两位小数 0.01、一位小数 0.1、整数 1。
+            let content_h = 50.0 * 6.0 + 8.0;
+            { let mut __sc = self.panel_scroll; self.list_scroll(ui, base, content_h, &mut __sc); self.panel_scroll = __sc; }
+            let mut y = base.y + 6.0 - self.panel_scroll;
+            let mut changed = false;
+            if let Some(v) = dark_item(ui, y, left, right, "行距", wid("pt_sp", 0), self.settings.spacing, SPACING_MIN, SPACING_MAX, 0.01, 2, live, fg, faint, hover) {
+                self.settings.spacing = v;
+                self.settings.mark_typo_custom();
+                changed = true;
+            }
+            y += 50.0;
+            if let Some(v) = dark_item(ui, y, left, right, "段距", wid("pt_pg", 0), self.settings.para_gap, PARA_GAP_MIN, PARA_GAP_MAX, 0.1, 1, live, fg, faint, hover) {
+                self.settings.para_gap = v;
+                self.settings.mark_typo_custom();
+                changed = true;
+            }
+            y += 50.0;
+            if let Some(v) = dark_item(ui, y, left, right, "首行缩进", wid("pt_in", 0), self.settings.indent, INDENT_MIN, INDENT_MAX, 1.0, 0, live, fg, faint, hover) {
+                self.settings.indent = v;
+                self.settings.mark_typo_custom();
+                changed = true;
+            }
+            y += 50.0;
+            if let Some(v) = dark_item(ui, y, left, right, "上下边距", wid("pt_py", 0), self.settings.pad_y, PAD_Y_MIN, PAD_Y_MAX, 1.0, 0, live, fg, faint, hover) {
+                self.settings.pad_y = v;
+                self.settings.mark_typo_custom();
+                changed = true;
+            }
+            y += 50.0;
+            if let Some(v) = dark_item(ui, y, left, right, "左右边距", wid("pt_px", 0), self.settings.pad_x, PAD_X_MIN, PAD_X_MAX, 1.0, 0, live, fg, faint, hover) {
+                self.settings.pad_x = v;
+                self.settings.mark_typo_custom();
+                changed = true;
+            }
+            y += 50.0;
+            ui.text_left("保存为方案", left, y + 25.0, 14.5, fg, false);
+            let bw = 54.0;
+            let gap = 6.0;
+            let x0 = right - bw * 3.0 - gap * 2.0;
+            let mut save_slot: Option<usize> = None;
+            for i in 0..TYPO_SLOTS {
+                let r = Rect::new(x0 + (bw + gap) * i as f32, y + 8.0, bw, 34.0);
+                let resp = ui.hit(wid("pt_save", i as i64), if live { r } else { dead });
+                ui.fill_round_rect(r, 6.0, hover);
+                ui.stroke_round_rect(r, 6.0, 1.0, faint);
+                let used = self.settings.typo_slot_name(i).is_some();
+                let name = self.settings.typo_slot_name(i).map(|s| s.to_string()).unwrap_or_else(|| format!("槽{}", i + 1));
+                let shown = ui.fit_text(&name, bw - 8.0, 12.0, false);
+                ui.text_center(&shown, r.cx(), r.cy(), 12.0, if used { fg } else { dim }, false);
+                if resp.clicked {
+                    save_slot = Some(i);
+                }
+            }
+            if let Some(i) = save_slot {
+                self.settings.save_typo_slot(i);
+                self.settings.save();
+                let n = self.settings.typo_slot_name(i).unwrap_or("").to_string();
+                self.toast(format!("已保存排版方案：{n}"));
+                self.mark_read_style(now);
+            }
+            if changed {
+                self.settings.save();
+                self.mark_read_style(now);
+            }
+            return;
+        }
+
+        let row_h = 52.0;
+        let y0 = base.y + (PANEL_CONTENT_H - row_h * 4.0) * 0.5;
+        // 第一行：字号（步进器）
+        let r0 = Rect::new(left, y0, w, row_h);
+        let vstr = format!("{:.0}", self.settings.size);
+        let sr = Rect::new(right - 196.0, r0.y + 8.0, 196.0, 36.0);
+        ui.text_left("字号", r0.x, r0.cy(), 14.5, fg, false);
+        let act = dark_stepper(
+            ui,
+            wid("pf_size", 0),
+            sr,
+            &vstr,
+            self.settings.size > FONT_SIZE_MIN + 0.01,
+            self.settings.size < FONT_SIZE_MAX - 0.01,
+            fg,
+            faint,
+            hover,
+            live,
+        );
+        if act != 0 {
+            self.settings.size = (self.settings.size + act as f32).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
+            self.settings.save();
+            self.mark_read_style(now);
+        }
+
+        // 第二行：字体（点击在 自动 → 字体列表 → 自动 间轮换，不弹下拉）
+        let r1 = Rect::new(left, y0 + row_h, w, row_h);
+        ui.text_left("字体", r1.x, r1.cy(), 14.5, fg, false);
+        let fname = if self.settings.font.is_empty() { "自动".to_string() } else { self.settings.font.clone() };
+        let fr = Rect::new(right - 176.0, r1.y + 8.0, 176.0, 36.0);
+        let fresp = ui.hit(wid("pf_font", 0), if live { fr } else { dead });
+        ui.fill_round_rect(fr, 7.0, hover);
+        ui.stroke_round_rect(fr, 7.0, 1.0, faint);
+        let shown = ui.fit_text(&fname, fr.w - 42.0, 13.5, false);
+        ui.text_left(&shown, fr.x + 10.0, fr.cy(), 13.5, fg, false);
+        // 上下小箭头提示可循环切换
+        let ax = fr.right() - 14.0;
+        ui.fill_poly(&[(ax - 4.5, ax * 0.0 + fr.cy() - 2.0), (ax + 4.5, fr.cy() - 2.0), (ax, fr.cy() + 3.5)], dim);
+        if fresp.clicked && !self.fonts_list.is_empty() {
+            let n = self.fonts_list.len() + 1;
+            let cur_i = if self.settings.font.is_empty() {
+                0
+            } else {
+                self.fonts_list.iter().position(|f| *f == self.settings.font).map(|i| i + 1).unwrap_or(0)
+            };
+            let next = (cur_i + 1) % n;
+            self.settings.font = if next == 0 { String::new() } else { self.fonts_list[next - 1].clone() };
+            self.settings.save();
+            self.reload_fonts();
+            self.mark_read_style(now);
+            let name = if self.settings.font.is_empty() { "系统默认".to_string() } else { self.settings.font.clone() };
+            self.toast(format!("正文字体：{name}"));
+        }
+
+        // 第三行：排版预设（紧凑 / 标准 / 宽松 / 自定义）
+        let r2 = Rect::new(left, y0 + row_h * 2.0, w, row_h);
+        ui.text_left("排版", r2.x, r2.cy(), 14.5, fg, false);
+        let pw = 60.0;
+        let gap = 8.0;
+        let px0 = right - pw * 4.0 - gap * 3.0;
+        let cur_preset = self.settings.preset_index();
+        let labels = [TYPO_PRESETS[0].name, TYPO_PRESETS[1].name, TYPO_PRESETS[2].name, "自定义"];
+        let mut act_preset: Option<usize> = None;
+        for i in 0..4 {
+            let r = Rect::new(px0 + (pw + gap) * i as f32, r2.cy() - 15.0, pw, 30.0);
+            let on = if i < 3 { cur_preset == Some(i) && !self.settings.typo_custom } else { self.settings.typo_custom };
+            if pill(ui, wid("pf_preset", i as i64), r, labels[i], on, fg, dim, faint, hover, live) {
+                act_preset = Some(i);
+            }
+        }
+        if let Some(i) = act_preset {
+            if i < 3 {
+                if cur_preset != Some(i) {
+                    self.settings.apply_preset(i);
+                    self.settings.save();
+                    self.mark_read_style(now);
+                }
+            } else {
+                self.typo_edit = true;
+                self.panel_scroll = 0.0;
+            }
+        }
+
+        // 第四行：已存方案槽位
+        let r3 = Rect::new(left, y0 + row_h * 3.0, w, row_h);
+        ui.text_left("方案", r3.x, r3.cy(), 14.5, fg, false);
+        let x_start = r3.x + 40.0;
+        let gap = 8.0;
+        let cw = (((right - x_start) - gap * 2.0) / 3.0).clamp(44.0, 112.0);
+        let mut shown_n = 0usize;
+        let mut act_slot: Option<usize> = None;
+        for i in 0..TYPO_SLOTS {
+            let Some(name) = self.settings.typo_slot_name(i).map(|s| s.to_string()) else { continue };
+            let r = Rect::new(x_start + (cw + gap) * shown_n as f32, r3.cy() - 15.0, cw, 30.0);
+            let on = self.settings.matches_typo_slot(i);
+            if pill(ui, wid("pf_slot", i as i64), r, &name, on, fg, dim, faint, hover, live) {
+                act_slot = Some(i);
+            }
+            shown_n += 1;
+        }
+        if shown_n == 0 {
+            ui.text_right("暂无方案（自定义里保存）", r3.right(), r3.cy(), 12.5, faint, false);
+        }
+        if let Some(i) = act_slot {
+            if self.settings.apply_typo_slot(i) {
+                self.settings.save();
+                self.mark_read_style(now);
+            }
+        }
+        for k in 1..4 {
+            ui.fill_rect(Rect::new(left, y0 + row_h * k as f32, w, 1.0), faint.fade(0.5));
+        }
+    }
+
+    /// 第 3 页：翻页操作（翻页动画 / 翻页热区 / 上滑返回书架 / 界面大小）。
+    fn panel_turn_page(&mut self, ui: &mut Ui, base: Rect, live: bool, fg: Color, dim: Color, faint: Color, hover: Color) {
+        let row_h = 52.0;
+        let w = (base.w - 48.0).clamp(220.0, 420.0);
+        let left = base.cx() - w * 0.5;
+        let right = left + w;
+        let y0 = base.y + (PANEL_CONTENT_H - row_h * 4.0) * 0.5;
+        let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
+
+        // 翻页动画：滑动 / 仿真 / 无动作
+        let r0 = Rect::new(left, y0, w, row_h);
+        ui.text_left("翻页动画", r0.x, r0.cy(), 14.5, fg, false);
+        let pw = 62.0;
+        let gap = 8.0;
+        let px0 = right - pw * 3.0 - gap * 2.0;
+        for (i, name) in ["滑动", "仿真", "无动作"].iter().enumerate() {
+            let r = Rect::new(px0 + (pw + gap) * i as f32, r0.cy() - 15.0, pw, 30.0);
+            let on = self.settings.anim as usize == i;
+            if pill(ui, wid("ptr_anim", i as i64), r, name, on, fg, dim, faint, hover, live) && !on {
+                self.settings.anim = i as u8;
+                self.settings.save();
+                if i == 2 {
+                    self.turn = None;
+                    self.drag_turn = None;
+                }
+            }
+        }
+
+        // 翻页热区：1% 一档
+        let r1 = Rect::new(left, y0 + row_h, w, row_h);
+        if let Some(v) = dark_item(ui, r1.y, left, right, "翻页热区", wid("ptr_zone", 0), self.settings.zone, ZONE_MIN, ZONE_MAX, 0.01, 3, live, fg, faint, hover) {
+            self.settings.zone = v.clamp(ZONE_MIN, ZONE_MAX);
+            if let Some(r) = &mut self.reader {
+                r.zone = self.settings.zone;
+            }
+            self.settings.save();
+        }
+
+        // 上滑返回书架
+        let r2 = Rect::new(left, y0 + row_h * 2.0, w, row_h);
+        ui.text_left("上滑返回书架", r2.x, r2.cy(), 14.5, fg, false);
+        let tr = Rect::new(right - 64.0, r2.cy() - 16.0, 60.0, 32.0);
+        let nv = ui.toggle(wid("ptr_swipe", 0), if live { tr } else { dead }, self.settings.swipe_back, ACCENT);
+        if nv != self.settings.swipe_back {
+            self.settings.swipe_back = nv;
+            self.settings.save();
+        }
+
+        // 界面大小：步进 5%
+        let r3 = Rect::new(left, y0 + row_h * 3.0, w, row_h);
+        let scale = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let vstr = format!("{}%", (scale * 100.0).round() as i32);
+        let sr = Rect::new(right - 196.0, r3.y + 8.0, 196.0, 36.0);
+        ui.text_left("界面大小", r3.x, r3.cy(), 14.5, fg, false);
+        let act = dark_stepper(
+            ui,
+            wid("ptr_scale", 0),
+            sr,
+            &vstr,
+            scale > UI_SCALE_MIN + 0.005,
+            scale < UI_SCALE_MAX - 0.005,
+            fg,
+            faint,
+            hover,
+            live,
+        );
+        if act != 0 {
+            let nv = ((scale + act as f32 * 0.05) * 20.0).round() / 20.0;
+            let nv = nv.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+            if (nv - self.settings.ui_scale).abs() > 1e-3 {
+                self.settings.ui_scale = nv;
+                self.settings.save();
+            }
+        }
+        for k in 1..4 {
+            ui.fill_rect(Rect::new(left, y0 + row_h * k as f32, w, 1.0), faint.fade(0.5));
+        }
+    }
+
+    fn apply_theme_change(&mut self) {
+        self.page_cache.clear();
+        self.prefetch_slots.clear();
+        self.canvas = None;
+        self.canvas_key = None;
+        self.canvas_missing = None;
+        self.prefetch_last = 0.0;
+        self.redraw();
+    }
+
+// ========================================================================
+    // 侧边目录（iReader 7.4 `WindowUIChapList` 1:1）
+    // 面板宽 0.8875W（横屏 0.618W）；400ms Decelerate 开合 + 1:1 拖拽；
+    // 遮罩 alpha = 露出比例 * 0.7；右侧 5dp 投影；标题 17sp / 作者 12sp；
+    // ZYTabView 55dp 三等宽（书签 / 笔记 / 目录，默认目录）+ 全宽 2dp 指示条（250ms 橡皮筋）。
+    // ========================================================================
+
+    fn draw_drawer(&mut self, ui: &mut Ui, th: &Theme, st: &Style) {
+        let w = ui.w;
+        let h = ui.h;
+        let dw = self.drawer_w(w, h);
+        self.drawer_panel_w = dw;
+        let fg_c = Color::rgb(th.fg[0], th.fg[1], th.fg[2]);
+        let accent = Color::rgb(th.accent[0], th.accent[1], th.accent[2]);
+        let night = th.night;
+        let hairline = Color::rgba(th.fg[0], th.fg[1], th.fg[2], 26); // 10% 文字色
+        let item_text = if night { fg_c } else { Color::rgb(0x58, 0x58, 0x58) };
+        let press_c = Color::rgba(0x56, 0x56, 0x56, 0x17); // color_chap_select #17565656
+        let div_c = if night { Color::rgba(th.fg[0], th.fg[1], th.fg[2], 30) } else { Color::rgb(0xEE, 0xEE, 0xEE) };
+        let meta_c = if night { Color::rgba(th.fg[0], th.fg[1], th.fg[2], 170) } else { Color::rgb(0x66, 0x66, 0x66) };
+        let hint_c = if night { Color::rgba(th.fg[0], th.fg[1], th.fg[2], 130) } else { Color::rgb(0x99, 0x99, 0x99) };
+
+        // ---- 1:1 跟手拖拽（AbsGestureWindow：|dx|>slop 且 |dy/dx|<0.8；left clamp 在 [-panelW, 0]）----
+        let (pstart, ptr, down, press_pos, now) = {
+            let i: &crate::ui::Input = ui.input;
+            (i.press_started, i.ptr, i.down, i.press_pos, self.time)
+        };
+        if pstart && self.sidebar_t > 0.002 && self.drawer_drag.is_none() {
+            self.drawer_drag = Some((press_pos.x, press_pos.y, self.sidebar_t, now));
+            self.drawer_dragging = false;
+        }
+        if let Some((x0, y0, t0, time0)) = self.drawer_drag {
+            let dx = ptr.x - x0;
+            let dy = ptr.y - y0;
+            let horiz = dx.abs() > 8.0 && dy.abs() < dx.abs() * 0.8;
+            if down {
+                if horiz || self.drawer_dragging {
+                    self.drawer_dragging = true;
+                    self.sidebar_anim = false;
+                    self.sidebar_t = (t0 + dx / dw).clamp(0.0, 1.0);
+                }
+            } else {
+                self.drawer_drag = None;
+                if self.drawer_dragging {
+                    self.drawer_dragging = false;
+                    let vx = dx / ((now - time0).max(0.016) as f32);
+                    let open_side = if vx.abs() > 100.0 { vx > 0.0 } else { self.sidebar_t >= 0.5 };
+                    let from = self.sidebar_t;
+                    let to = if open_side { 1.0 } else { 0.0 };
+                    self.sidebar = open_side;
+                    self.sidebar_from = from;
+                    self.sidebar_to = to;
+                    self.sidebar_t0 = now;
+                    let dist = (to - from).abs() * dw;
+                    self.sidebar_dur = if vx.abs() > 100.0 {
+                        (4.0 * dist / vx.abs()).clamp(0.12, 0.4)
+                    } else {
+                        0.4
+                    };
+                    self.sidebar_anim = true;
+                }
+            }
+        }
+        let t = self.sidebar_t.clamp(0.0, 1.0);
+        if t <= 0.002 {
+            return;
+        }
+        let x = -dw * (1.0 - t);
+        let edge = x + dw;
+
+        // ---- 遮罩：alpha = clamp(panel.right / panelW, 0, 1) * 0.7 * 255 ----
+        let dim = (t * 0.7 * 255.0).round() as u8;
+        if dim > 0 {
+            ui.fill_rect(Rect::new(0.0, 0.0, w, h), Color::rgba(0, 0, 0, dim));
+        }
+        let mask_x = edge.max(0.0);
+        if mask_x < w - 1.0 && self.sidebar && !self.drawer_dragging {
+            // 点右侧露出的遮罩关闭（收起动画期间不登记，免得吃掉底栏按钮）
+            if ui.hit(wid("drawer_mask", 0), Rect::new(mask_x, 0.0, w - mask_x, h)).clicked {
+                self.drawer_close(0.0);
+                return;
+            }
+        }
+        // ---- 右侧 5dp 投影：贴边 #55333333 → 向右透明 ----
+        let sh = 5.0;
+        if edge > -sh && edge < w {
+            ui.hgrad(Rect::new(edge, 0.0, sh, h), Color::rgba(0x33, 0x33, 0x33, 0x55), Color::rgba(0x33, 0x33, 0x33, 0));
+        }
+        let pr = Rect::new(x, 0.0, dw, h);
+        ui.fill_rect(pr, Color::rgb(th.bg[0], th.bg[1], th.bg[2]));
+        let _ = ui.blocker(wid("drawer_bg", 0), pr);
+
+        // ---- 标题 / 作者 ----
+        let (title, creator) = match self.reader.as_ref() {
+            Some(r) => {
+                let t = if r.book.title.trim().is_empty() { "未命名".to_string() } else { r.book.title.trim().to_string() };
+                (t, r.book.creator.trim().to_string())
+            }
+            None => (String::new(), String::new()),
+        };
+        let pad = 17.0;
+        let tl = ui.wrap_text(&title, (dw - pad * 2.0).max(40.0), 17.0, false);
+        let mut y = 22.0;
+        for line in tl.iter().take(2) {
+            ui.text_left(line, x + pad, y + 11.0, 17.0, fg_c, false);
+            y += 24.0;
+        }
+        let has_author = !creator.is_empty();
+        if has_author {
+            y += 4.0;
+            let cs = ui.fit_text(&creator, (dw - pad * 2.0).max(40.0), 12.0, false);
+            ui.text_left(&cs, x + pad, y + 8.0, 12.0, fg_c, false);
+            y += 16.0 + 4.0;
+        } else {
+            y += 16.0;
+        }
+        let div_y = y;
+        ui.fill_rect(Rect::new(x, div_y, dw, 1.0), hairline);
+
+        // ---- ZYTabView：55dp，书签 / 笔记 / 目录 ----
+        let tabs_y = div_y + 1.0;
+        let tabs_h = 55.0;
+        let tw = dw / 3.0;
+        let labels = ["书签", "笔记", "目录"];
+        let cur = (self.toc_tab as usize).min(2);
+        for i in 0..3usize {
+            let r = Rect::new(x + tw * i as f32, tabs_y, tw, tabs_h);
+            let resp = ui.hit(wid("drawer_tab", i as i64), r);
+            if resp.clicked && i != cur {
+                self.drawer_select_tab(i as u8);
+            }
+        }
+        // 底部指示条：高 2dp，圆角 3px，宽 = 面板宽/3；250ms 橡皮筋（左 acc(t,3) / 右 dec(t,3)）
+        let old_i = self.tab_ind_from;
+        let new_i = self.tab_ind_to;
+        let (left_i, right_i) = if self.tab_ind_t0 >= 0.0 {
+            let p = ((self.time - self.tab_ind_t0) / 0.25).clamp(0.0, 1.0) as f32;
+            let acc = p * p * p;
+            let dec = 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p);
+            (old_i + (new_i - old_i) * acc, old_i + 1.0 + (new_i - old_i) * dec)
+        } else {
+            (cur as f32, cur as f32 + 1.0)
+        };
+        for (i, label) in labels.iter().enumerate() {
+            let on = i == cur;
+            let col = if on { accent } else { fg_c };
+            ui.text_center(label, x + tw * (i as f32 + 0.5), tabs_y + tabs_h * 0.5 - 1.0, 15.0, col, false);
+        }
+        let ind_y = tabs_y + tabs_h - 2.0;
+        let ix0 = x + tw * left_i.max(0.0);
+        let ix1 = x + tw * right_i.min(3.0);
+        if ix1 - ix0 > 1.0 {
+            ui.fill_round_rect(Rect::new(ix0.max(x), ind_y, (ix1 - ix0).min(dw), 2.0), 1.0, accent);
+        }
+        ui.fill_rect(Rect::new(x, ind_y + 2.0 - 1.0, dw, 1.0), hairline);
+
+        // ---- 内容区 ----
+        let body_top = tabs_y + tabs_h;
+        let export_h = if cur == 1 { 50.0 } else { 0.0 };
+        let body = Rect::new(x, body_top, dw, (h - body_top - export_h).max(1.0));
+        ui.push_clip(body);
+        match cur {
+            0 => self.draw_marks_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, div: div_c, press: press_c, accent, hairline }),
+            1 => self.draw_notes_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, div: div_c, press: press_c, accent, hairline }),
+            _ => self.draw_toc_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, div: div_c, press: press_c, accent, hairline }),
+        }
+        ui.pop_clip();
+        self.drawer_scroll_to_current = false;
+
+        // ---- 笔记 tab 底部导出条：50dp，顶线 0.5dp，蓝字 ----
+        if cur == 1 {
+            let er = Rect::new(x, h - export_h, dw, export_h);
+            ui.fill_rect(er, Color::rgb(th.bg[0], th.bg[1], th.bg[2]));
+            ui.fill_rect(Rect::new(x, er.y, dw, 0.5), div_c);
+            let resp = ui.hit(wid("notes_export", 0), er);
+            if resp.down {
+                ui.fill_rect(er, press_c);
+            }
+            let lbl = "导出全部笔记";
+            let lw = ui.text_w(lbl, 14.0, false);
+            let icx = er.cx() - lw * 0.5 - 14.0;
+            // 导出图标：方框 + 向下箭头
+            ui.stroke_round_rect(Rect::new(icx - 6.0, er.cy() - 5.0, 12.0, 12.0), 2.0, 1.5, accent);
+            ui.line(icx, er.cy() - 2.5, icx, er.cy() + 2.0, 1.5, accent);
+            ui.line(icx - 3.0, er.cy() - 0.5, icx, er.cy() + 2.5, 1.5, accent);
+            ui.line(icx + 3.0, er.cy() - 0.5, icx, er.cy() + 2.5, 1.5, accent);
+            ui.text_left(lbl, icx + 10.0, er.cy(), 14.0, accent, false);
+            if resp.clicked {
+                self.export_notes(&title);
+            }
+        }
+    }
+
+    /// 导出当前书的全部划线 / 笔记为 txt，写到数据目录并提示路径。
+    fn export_notes(&mut self, title: &str) {
+        let key = self.cur_key.clone();
+        let items: Vec<crate::settings::Highlight> = self.notes.list(&key).to_vec();
+        if items.is_empty() {
+            self.toast("暂无笔记可导出");
+            return;
+        }
+        let mut out = format!("《{title}》笔记\n\n");
+        for h in &items {
+            let chn = match self.reader.as_ref() {
+                Some(r) => chapter_name(r, h.chapter),
+                None => format!("第 {} 章", h.chapter + 1),
+            };
+            let text = match self.reader.as_ref() {
+                Some(r) if h.chapter == r.chapter && h.end <= r.view.text.len() && h.end > h.start => {
+                    r.view.text[h.start..h.end].iter().collect::<String>().replace('\n', " ")
+                }
+                _ => String::new(),
+            };
+            out.push_str(&format!("[{chn}] {}", h.date));
+            out.push('\n');
+            if !text.trim().is_empty() {
+                out.push_str(&format!("原文：{}\n", text.trim()));
+            }
+            if !h.note.trim().is_empty() {
+                out.push_str(&format!("笔记：{}\n", h.note.trim()));
+            }
+            out.push('\n');
+        }
+        let dir = crate::settings::data_dir().join("export");
+        let _ = std::fs::create_dir_all(&dir);
+        let safe: String = title.chars().map(|c| if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+        let path = dir.join(format!("{safe}_笔记.txt"));
+        match std::fs::write(&path, out) {
+            Ok(_) => self.toast(format!("已导出：{}", path.display())),
+            Err(e) => self.toast(format!("导出失败：{e}")),
+        }
+    }
+
+    /// 空态图标（iReader 的三个空态位图用矢量占位近似）：w×h 的描边图标 + 下方 14sp 文案。
+    fn drawer_empty(ui: &mut Ui, body: Rect, w: f32, h: f32, text: &str, icon: u8, glyph: Color, txt: Color) {
+        // 垂直居中：图标 (h) + 10 + 文字行高(20) + 10
+        let total = h + 10.0 + 20.0 + 10.0;
+        let y0 = body.y + (body.h - total).max(0.0) * 0.5;
+        let cx = body.cx();
+        let x0 = cx - w * 0.5;
+        let lw = 2.0;
+        match icon {
+            0 => {
+                // 书签 / 书页：竖版圆角框 + 右上折角 + 2 条横线
+                ui.stroke_round_rect(Rect::new(x0 + w * 0.16, y0, w * 0.68, h), 4.0, lw, glyph);
+                ui.line(x0 + w * 0.3, y0 + h * 0.34, x0 + w * 0.7, y0 + h * 0.34, lw, glyph);
+                ui.line(x0 + w * 0.3, y0 + h * 0.52, x0 + w * 0.7, y0 + h * 0.52, lw, glyph);
+                ui.line(x0 + w * 0.3, y0 + h * 0.70, x0 + w * 0.56, y0 + h * 0.70, lw, glyph);
+            }
+            1 => {
+                // 笔记：便签纸 + 右下折角 + 两行字
+                ui.stroke_round_rect(Rect::new(x0 + w * 0.08, y0, w * 0.84, h), 4.0, lw, glyph);
+                ui.line(x0 + w * 0.24, y0 + h * 0.34, x0 + w * 0.76, y0 + h * 0.34, lw, glyph);
+                ui.line(x0 + w * 0.24, y0 + h * 0.54, x0 + w * 0.76, y0 + h * 0.54, lw, glyph);
+                ui.line(x0 + w * 0.24, y0 + h * 0.74, x0 + w * 0.56, y0 + h * 0.74, lw, glyph);
+            }
+            _ => {
+                // 目录：三行列表（圆点 + 横线）
+                for k in 0..3 {
+                    let ly = y0 + h * (0.22 + 0.28 * k as f32);
+                    ui.fill_circle(x0 + w * 0.18, ly, 2.4, glyph);
+                    ui.line(x0 + w * 0.32, ly, x0 + w * 0.86, ly, lw, glyph);
+                }
+            }
+        }
+        ui.text_center(text, cx, y0 + h + 10.0 + 10.0, 14.0, txt, false);
+    }
+
+    /// 目录树：按 depth 缩进 20dp/级，行高 52.7dp，15sp；当前章强调色；有子项标题追加 ▼/▶；
+    /// 行间 4×1 点状虚线；按压整行 #17565656；当前章打开时自动滚到可见。
+    fn draw_toc_list(&mut self, ui: &mut Ui, _st: &Style, body: Rect, lk: &DrawerLook) {
+        let cur = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
+        let Some(r) = self.reader.as_ref() else { return };
+        let toc = r.book.toc.clone();
+        let collapsed = self.settings.toc_collapsed.clone();
+        let mut flat: Vec<TocRow> = Vec::new();
+        collect_toc(&r.book, &toc, 0, &collapsed, &mut flat);
+        let row_h = 52.7;
+        if flat.is_empty() {
+            Self::drawer_empty(ui, body, 57.0, 49.0, "智能断章完成，本书无章节信息", 2, lk.hairline.fade(1.0).mix(lk.text, 0.25), Color::rgba(0x81, 0x81, 0x81, 0x7F));
+            return;
+        }
+        let content_h = flat.len() as f32 * row_h + 8.0;
+        // 打开时把当前章滚到可见（只做一次）
+        if self.drawer_scroll_to_current {
+            self.drawer_scroll_to_current = false;
+            if let Some(i) = flat.iter().position(|row| row.ch == Some(cur)) {
+                let want = i as f32 * row_h - (body.h - row_h) * 0.5;
+                self.toc_scroll = want.clamp(0.0, (content_h - body.h).max(0.0));
+            }
+        }
+        { let mut __sc = self.toc_scroll; self.list_scroll(ui, body, content_h, &mut __sc); self.toc_scroll = __sc; }
+        let y0 = body.y - self.toc_scroll;
+        let mut jump: Option<(usize, String)> = None;
+        let mut toggle: Option<String> = None;
+        for (i, row) in flat.iter().enumerate() {
+            let y = y0 + i as f32 * row_h;
+            if y + row_h < body.y || y > body.bottom() {
+                continue;
+            }
+            let rr = Rect::new(body.x, y, body.w, row_h);
+            let resp = ui.hit(wid("toc_row", i as i64), rr);
+            let on = row.ch == Some(cur);
+            if resp.down {
+                ui.fill_rect(rr, lk.press);
+            }
+            let indent = row.depth as f32 * 20.0;
+            let col = if on { lk.accent } else { lk.text };
+            let mut shown = row.title.clone();
+            if row.has_kids {
+                shown.push_str(if row.open { "  ▼" } else { "  ▶" });
+            }
+            let tx = rr.x + indent + 20.0;
+            let max_w = (rr.right() - 20.0 - tx).max(30.0);
+            let lines = ui.wrap_text(&shown, max_w, 15.0, false);
+            if lines.len() > 1 {
+                // 最多两行，放不下就省略
+                let s = ui.fit_text(&shown, max_w * 2.0, 15.0, false);
+                let l2: Vec<String> = ui.wrap_text(&s, max_w, 15.0, false);
+                let show: Vec<String> = l2.into_iter().take(2).collect();
+                let lh = 19.0;
+                let sy = rr.cy() - (show.len() as f32 - 1.0) * lh * 0.5;
+                for (k, l) in show.iter().enumerate() {
+                    ui.text_left(l, tx, sy + k as f32 * lh, 15.0, col, false);
+                }
+            } else {
+                ui.text_left(&shown, tx, rr.cy(), 15.0, col, false);
+            }
+            // 底部点状虚线：用很淡的文字色（10% 不透明度）而不是灰白线，避免太显眼
+            dotted_line(ui, rr.x + indent + 10.0, rr.right() - 10.0, rr.bottom() - 0.5, lk.hairline);
+            if resp.clicked {
+                if row.has_kids {
+                    // 有子节点：点整行折叠 / 展开（与点击行尾三角等价）
+                    toggle = Some(row.key.clone());
+                } else if let Some(ch) = row.ch {
+                    jump = Some((ch, row.anchor.clone()));
+                }
+            }
+        }
+        if let Some(key) = toggle {
+            if !self.settings.toc_collapsed.remove(&key) {
+                self.settings.toc_collapsed.insert(key);
+            }
+            self.settings.save();
+        }
+        if let Some((ch, anchor)) = jump {
+            if let Some(r) = self.reader.as_mut() {
+                r.load_chapter_at(ch, if anchor.is_empty() { None } else { Some(anchor.as_str()) });
+            }
+            self.drawer_close(0.0);
+            self.toc_scroll = 0.0;
+            self.after_page_change();
+        }
+    }
+
+    /// 书签列表（`pop_read_mark_item.xml`）：标题 13sp #585858 最多 2 行；左下章节名 / 右下日期 13sp #666666；
+    /// 分隔线 1px #EEEEEE 左右缩进 15dp；空态「本书暂时没有书签信息」。
+    fn draw_marks_list(&mut self, ui: &mut Ui, _st: &Style, body: Rect, lk: &DrawerLook) {
+        let key = self.cur_key.clone();
+        if self.reader.is_none() {
+            return;
+        }
+        let mut items: Vec<(usize, usize, String, String)> = self
+            .marks
+            .list(&key)
+            .iter()
+            .map(|m| (m.chapter, m.offset, m.date.clone(), m.label.clone()))
+            .collect();
+        items.sort_by_key(|m| (m.0, m.1));
+        if items.is_empty() {
+            Self::drawer_empty(ui, body, 39.5, 49.0, "本书暂时没有书签信息", 0, lk.hairline.mix(lk.text, 0.25), Color::rgba(0x81, 0x81, 0x81, 0x7F));
+            return;
+        }
+        // 每行预排版：标题（原文摘录或书签文案，最多 2 行）+ 底部左侧「第 N 页 · xx.x%」（拿不到页码时退回章节名）
+        let pad = 20.0;
+        let mut rows: Vec<(usize, usize, Vec<String>, String, String, f32)> = Vec::new();
+        let mut total = 0.0f32;
+        for (ch, off, date, label) in &items {
+            let mut excerpt = String::new();
+            if let Some(r) = self.reader.as_ref() {
+                if *ch == r.chapter && *off < r.view.text.len() {
+                    let end = (*off + 64).min(r.view.text.len());
+                    let s: String = r.view.text[*off..end].iter().collect();
+                    excerpt = s.split_whitespace().collect::<Vec<_>>().join(" ");
+                }
+            }
+            let title = if excerpt.is_empty() { label.clone() } else { excerpt };
+            let mut tl = ui.wrap_text(&title, body.w - pad * 2.0 - 22.0, 13.0, false);
+            if tl.len() > 2 {
+                tl.truncate(2);
+            }
+            let loc = if let Some(v) = self.marks_loc.get(&(*ch, *off)).copied() {
+                Some(v)
+            } else if let Some(r) = self.reader.as_mut() {
+                let (g, tot, pct) = r.loc_page_pct(*ch, *off);
+                match (g, tot, pct) {
+                    (Some(g), Some(tot), Some(pct)) => {
+                        let v = (g, tot, pct);
+                        self.marks_loc.insert((*ch, *off), v);
+                        Some(v)
+                    }
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let bottom = match loc {
+                Some((g, _, pct)) => format!("第 {g} 页 · {pct:.1}%"),
+                None => self
+                    .reader
+                    .as_ref()
+                    .map(|r| chapter_name(r, *ch))
+                    .unwrap_or_default(),
+            };
+            let hgt = 13.0 + tl.len() as f32 * 18.0 + 2.0 + 18.0 + 13.0;
+            rows.push((*ch, *off, tl, bottom, date.clone(), hgt));
+            total += hgt;
+        }
+        let content_h = total + 8.0;
+        { let mut __sc = self.toc_scroll; self.list_scroll(ui, body, content_h, &mut __sc); self.toc_scroll = __sc; }
+        let y0 = body.y - self.toc_scroll;
+        let mut jump: Option<(usize, usize)> = None;
+        let mut del: Option<(usize, usize)> = None;
+        let mut y = y0;
+        for (i, (ch, off, tl, bottom, date, hgt)) in rows.iter().enumerate() {
+            if y + *hgt < body.y {
+                y += *hgt;
+                continue;
+            }
+            if y > body.bottom() {
+                break;
+            }
+            let rr = Rect::new(body.x, y, body.w, *hgt);
+            let resp = ui.hit(wid("mk_row", i as i64), rr);
+            if resp.down {
+                ui.fill_rect(rr, lk.press);
+            }
+            let mut ty = y + 13.0 + 9.0;
+            for l in tl {
+                ui.text_left(l, rr.x + pad, ty, 13.0, lk.text, false);
+                ty += 18.0;
+            }
+            let chs = ui.fit_text(bottom, rr.w - pad * 2.0 - 126.0, 13.0, false);
+            ui.text_left(&chs, rr.x + pad, y + *hgt - 13.0 - 9.0, 13.0, lk.meta, false);
+            if !date.is_empty() {
+                ui.text_right(date, rr.right() - pad - 28.0, y + *hgt - 13.0 - 9.0, 13.0, lk.meta, false);
+            }
+            // 删除按钮：右上角小 ×（iReader 无此按钮，保留以防误加后无法撤销）
+            let dr = Rect::new(rr.right() - 40.0, y + 6.0, 28.0, 28.0);
+            let dresp = ui.hit(wid("mk_del", i as i64), dr);
+            let dc = if dresp.hover { lk.accent } else { lk.hint };
+            ui.line(dr.cx() - 4.5, dr.cy() - 4.5, dr.cx() + 4.5, dr.cy() + 4.5, 1.6, dc);
+            ui.line(dr.cx() + 4.5, dr.cy() - 4.5, dr.cx() - 4.5, dr.cy() + 4.5, 1.6, dc);
+            if dresp.clicked {
+                del = Some((*ch, *off));
+            } else if resp.clicked {
+                jump = Some((*ch, *off));
+            }
+            // 1px #EEEEEE 分隔线，左右缩进 15dp
+            ui.fill_rect(Rect::new(rr.x + 15.0, rr.bottom() - 0.5, (rr.w - 30.0).max(1.0), 1.0), lk.div);
+            y += *hgt;
+        }
+        if let Some((ch, off)) = del {
+            self.marks.remove(&key, ch, off);
+            self.toast("已删除书签");
+        } else if let Some((ch, off)) = jump {
+            if let Some(r) = &mut self.reader {
+                r.jump_to(ch, off);
+            }
+            self.drawer_close(0.0);
+            self.toc_scroll = 0.0;
+            self.after_page_change();
+        }
+    }
+
+    /// 笔记列表：第一行彩色圆点 6dp + 章节名 13sp #666666 + 右侧时间 13sp #999；
+    /// 第二段「原文：」14sp 正文色；第三段「笔记：」14sp；1px #EEEEEE 分隔线缩进 15dp。
+    fn draw_notes_list(&mut self, ui: &mut Ui, _st: &Style, body: Rect, lk: &DrawerLook) {
+        let key = self.cur_key.clone();
+        let Some(r) = self.reader.as_ref() else { return };
+        let mut items: Vec<crate::settings::Highlight> = self.notes.list(&key).to_vec();
+        items.sort_by_key(|h| (h.chapter, h.start));
+        if items.is_empty() {
+            Self::drawer_empty(ui, body, 53.0, 51.5, "暂无笔记，阅读时长按文字添加", 1, lk.hairline.mix(lk.text, 0.25), Color::rgba(0x81, 0x81, 0x81, 0x7F));
+            return;
+        }
+        let pad = 20.0;
+        let line_h = 19.0;
+        struct NRow {
+            h: crate::settings::Highlight,
+            chn: String,
+            orig: Vec<String>,
+            note: Vec<String>,
+            hgt: f32,
+        }
+        let mut rows: Vec<NRow> = Vec::new();
+        let mut total = 0.0f32;
+        let text_w = body.w - pad * 2.0 - 30.0;
+        for h in &items {
+            let chn = chapter_name(r, h.chapter);
+            let raw = if h.chapter == r.chapter && h.end <= r.view.text.len() && h.end > h.start {
+                r.view.text[h.start..h.end].iter().collect::<String>().replace('\n', " ")
+            } else {
+                String::new()
+            };
+            let orig_s = format!("原文：{}", raw.trim());
+            let mut orig = ui.wrap_text(&orig_s, text_w, 14.0, false);
+            if orig.len() > 3 {
+                orig.truncate(3);
+            }
+            let mut note: Vec<String> = Vec::new();
+            if !h.note.trim().is_empty() {
+                let ns = format!("笔记：{}", h.note.trim().replace('\n', " "));
+                note = ui.wrap_text(&ns, text_w, 14.0, false);
+                if note.len() > 3 {
+                    note.truncate(3);
+                }
+            }
+            let hgt = 12.0 + 18.0 + 4.0 + orig.len() as f32 * line_h + 4.0 + note.len() as f32 * line_h + 10.0;
+            rows.push(NRow { h: h.clone(), chn, orig, note, hgt });
+            total += hgt;
+        }
+        let content_h = total + 8.0;
+        { let mut __sc = self.toc_scroll; self.list_scroll(ui, body, content_h, &mut __sc); self.toc_scroll = __sc; }
+        let y0 = body.y - self.toc_scroll;
+        let mut jump: Option<(usize, usize)> = None;
+        let mut del: Option<(usize, usize, usize)> = None;
+        let mut y = y0;
+        for (i, row) in rows.iter().enumerate() {
+            if y + row.hgt < body.y {
+                y += row.hgt;
+                continue;
+            }
+            if y > body.bottom() {
+                break;
+            }
+            let rr = Rect::new(body.x, y, body.w, row.hgt);
+            let resp = ui.hit(wid("nt_row", i as i64), rr);
+            if resp.down {
+                ui.fill_rect(rr, lk.press);
+            }
+            // 第一行：圆点 + 章节名 + 右侧时间
+            let dot = hl_color(row.h.color);
+            ui.fill_circle(rr.x + pad + 3.0, y + 12.0 + 9.0, 3.0, dot);
+            let chs = ui.fit_text(&row.chn, text_w - 90.0, 13.0, false);
+            ui.text_left(&chs, rr.x + pad + 12.0, y + 12.0 + 9.0, 13.0, lk.meta, false);
+            if !row.h.date.is_empty() {
+                // 时间左移让出右侧删除图标的位置，避免重叠
+                ui.text_right(&row.h.date, rr.right() - pad - 30.0, y + 12.0 + 9.0, 13.0, lk.hint, false);
+            }
+            // 第二段：原文
+            let mut ty = y + 12.0 + 18.0 + 4.0 + 9.0;
+            for l in &row.orig {
+                ui.text_left(l, rr.x + pad, ty, 14.0, lk.text, false);
+                ty += line_h;
+            }
+            // 第三段：笔记
+            if !row.note.is_empty() {
+                ty += 4.0;
+                for l in &row.note {
+                    ui.text_left(l, rr.x + pad, ty, 14.0, lk.text, false);
+                    ty += line_h;
+                }
+            }
+            // 删除按钮：最右侧小垃圾桶（紧贴行尾，位于时间右边）
+            let dr = Rect::new(rr.right() - 38.0, y + 4.0, 28.0, 28.0);
+            let dresp = ui.hit(wid("nt_del", i as i64), dr);
+            let dc = if dresp.hover { lk.accent } else { lk.hint };
+            ui.stroke_round_rect(Rect::new(dr.cx() - 4.0, dr.cy() - 4.0, 8.0, 10.0), 1.5, 1.5, dc);
+            ui.line(dr.cx() - 5.5, dr.cy() - 4.0, dr.cx() + 5.5, dr.cy() - 4.0, 1.5, dc);
+            if dresp.clicked {
+                del = Some((row.h.chapter, row.h.start, row.h.end));
+            } else if resp.clicked {
+                jump = Some((row.h.chapter, row.h.start));
+            }
+            ui.fill_rect(Rect::new(rr.x + 15.0, rr.bottom() - 0.5, (rr.w - 30.0).max(1.0), 1.0), lk.div);
+            y += row.hgt;
+        }
+        if let Some((ch, a, b)) = del {
+            self.notes.remove(&key, ch, a, b);
+            self.invalidate_canvas();
+            self.toast("已删除笔记");
+        } else if let Some((ch, off)) = jump {
+            if let Some(r) = &mut self.reader {
+                r.jump_to(ch, off);
+            }
+            self.drawer_close(0.0);
+            self.toc_scroll = 0.0;
+            self.after_page_change();
+        }
+    }
+
+    // ========================================================================
+    // 整屏搜索（只搜本章）
+    // ========================================================================
+
+    pub(crate) fn draw_search(&mut self, ui: &mut Ui, st: &Style) {
+        let w = ui.w;
+        let h = ui.h;
+        ui.fill(st.panel);
+        // 顶栏：返回 + 输入框 + 搜索键
+        let bar_h = 56.0;
+        if ui.icon_button(wid("srch_back", 0), Rect::new(0.0, 0.0, 48.0, bar_h), Icon::Back, st.text, 22.0) {
+            self.show_search = false;
+            self.search_focus = false;
+            self.redraw();
+            return;
+        }
+        let mut inp_r = Rect::new(48.0, 9.0, (w - 48.0 - 66.0).max(60.0), 38.0);
+        let before = self.search_edit.buf.clone();
+        let clicked = ui.text_input(wid("srch_input", 0), inp_r, &mut self.search_edit, "搜索本章内容", self.search_focus, st, 15.0);
+        if clicked {
+            self.search_focus = true;
+        }
+        // 清除按钮（输入框内右侧）
+        if !self.search_edit.buf.is_empty() {
+            let cr = Rect::new(inp_r.right() - 34.0, inp_r.y + 4.0, 30.0, 30.0);
+            if ui.icon_button(wid("srch_clear", 0), cr, Icon::Close, st.dim, 12.0) {
+                self.search_edit.set("");
+                self.search_dirty = true;
+                self.search_due = 0.0;
+            }
+            inp_r.w -= 30.0;
+        }
+        let enter = self.search_focus && ui.input.keys.iter().any(|k| matches!(k, crate::ui::Key::Enter));
+        if self.search_focus {
+            // 输入法焦点跟着输入框走
+            self.ime_want = Some(Pos { x: inp_r.x + 12.0, y: bar_h });
+            let changed = self.search_edit.handle(&ui.input.keys, &ui.input.text, false);
+            if changed || self.search_edit.buf != before {
+                self.search_q = self.search_edit.buf.clone();
+                self.search_dirty = true;
+                // 输入法打字期间每个字只更新文本框；停顿 160ms 后再扫本章，避免连打汉字时逐字卡顿。
+                self.search_due = self.time + 0.16;
+            }
+            if ui.input.keys.iter().any(|k| matches!(k, crate::ui::Key::Escape)) {
+                self.search_focus = false;
+            }
+        }
+        let go_r = Rect::new(w - 64.0, 0.0, 64.0, bar_h);
+        let go = ui.text_button(wid("srch_go", 0), go_r, "搜索", ACCENT, st.press, 15.0, true) || enter;
+        if go {
+            self.search_q = self.search_edit.buf.clone();
+            self.search_dirty = true;
+            self.search_due = 0.0;
+        }
+        ui.fill_rect(Rect::new(0.0, bar_h, w, 0.5), st.line);
+
+        // 计算命中（防抖到期后才执行；只扫本章文本，不跳页、不重渲染底层页面，打字才不卡）
+        if self.search_dirty && self.time >= self.search_due {
+            self.search_dirty = false;
+            self.search_hits.clear();
+            self.search_idx = 0;
+            let q = self.search_q.trim().to_string();
+            if !q.is_empty() {
+                if let Some(r) = self.reader.as_ref() {
+                    self.search_hits = r.find(&q);
+                }
+            }
+            self.search_scroll = 0.0;
+        }
+
+        let q = self.search_q.trim().to_string();
+        let info_y = bar_h + 4.0;
+        let body = Rect::new(0.0, info_y + 28.0, w, (h - info_y - 28.0).max(1.0));
+        if q.is_empty() {
+            ui.text_left("输入关键词搜索本章，结果会列出每处出现的位置。", 16.0, info_y + 14.0, 12.5, st.dim, false);
+            return;
+        }
+        if self.search_dirty {
+            ui.text_left("搜索中…", 16.0, info_y + 14.0, 12.5, st.dim, false);
+            return;
+        }
+        let n = self.search_hits.len();
+        if n == 0 {
+            ui.text_left(&format!("本章没有找到「{}」", ui.fit_text(&q, w - 120.0, 12.5, false)), 16.0, info_y + 14.0, 12.5, st.dim, false);
+            return;
+        }
+        ui.text_left(&format!("共 {n} 处 · 已选第 {} 处", self.search_idx + 1), 16.0, info_y + 14.0, 12.5, st.dim, false);
+        // 结果列表
+        let row_h = 68.0;
+        let content_h = n as f32 * row_h + 16.0;
+        ui.push_clip(body);
+        { let mut __sc = self.search_scroll; self.list_scroll(ui, body, content_h, &mut __sc); self.search_scroll = __sc; }
+        let y0 = body.y - self.search_scroll;
+        let mut jump: Option<usize> = None;
+        let text_title = self.reader.as_ref().map(|r| chapter_name(r, r.chapter)).unwrap_or_default();
+        for (i, (a, b)) in self.search_hits.iter().enumerate() {
+            let y = y0 + i as f32 * row_h;
+            if y + row_h < body.y || y > body.bottom() {
+                continue;
+            }
+            let rr = Rect::new(0.0, y, w, row_h);
+            let resp = ui.hit(wid("srch_row", i as i64), rr);
+            if i == self.search_idx || resp.down {
+                ui.fill_rect(rr, if resp.down { st.press } else { Color::rgba(0x65, 0xA7, 0xFF, 26) });
+            }
+            let (snippet, pgl) = match self.reader.as_ref() {
+                Some(r) => {
+                    let len = r.view.text.len();
+                    let (a2, b2) = (*a.min(&len), *b.min(&len));
+                    let s = a2.saturating_sub(14);
+                    let e2 = (b2 + 22).min(len);
+                    let before_s: String = r.view.text[s..a2].iter().collect();
+                    let hit_s: String = if b2 > a2 { r.view.text[a2..b2].iter().collect() } else { String::new() };
+                    let after_s: String = r.view.text[b2..e2].iter().collect();
+                    let sn = format!(
+                        "{}{}{}{}{}",
+                        if s > 0 { "…" } else { "" },
+                        before_s.replace('\n', " "),
+                        hit_s.replace('\n', " "),
+                        after_s.replace('\n', " "),
+                        if e2 < len { "…" } else { "" }
+                    );
+                    let (pg, tot) = r.page_no_at(a2);
+                    (sn, pg_label(pg.saturating_sub(1), tot))
+                }
+                None => (String::new(), String::new()),
+            };
+            let shown = ui.fit_text(&snippet, rr.w - 32.0, 14.5, false);
+            ui.text_left(&shown, rr.x + 16.0, rr.y + 24.0, 14.5, st.text, false);
+            let sub = format!("{text_title} · {pgl}");
+            let sub = ui.fit_text(&sub, rr.w - 32.0, 12.0, false);
+            ui.text_left(&sub, rr.x + 16.0, rr.y + 48.0, 12.0, st.dim, false);
+            ui.fill_rect(Rect::new(16.0, rr.bottom() - 0.5, w - 16.0, 0.5), st.line);
+            if resp.clicked {
+                jump = Some(i);
+            }
+        }
+        ui.pop_clip();
+        if let Some(i) = jump {
+            self.search_jump(i);
+            self.show_search = false;
+            self.search_focus = false;
+            self.redraw();
+        }
+    }
+
+    fn search_jump(&mut self, i: usize) {
+        if let Some(&(a, b)) = self.search_hits.get(i) {
+            if let Some(r) = self.reader.as_mut() {
+                r.sel = Some((a, b));
+                r.reveal(a);
+            }
+            self.search_idx = i;
+            self.canvas_key = None;
+            self.canvas_missing = None;
+            self.toast(format!("第 {} / {} 处", i + 1, self.search_hits.len()));
+        }
+    }
+
+    // ========================================================================
+    // 划线笔记浮窗（跟随选区上方/下方，点窗外自动保存提交）
+    // ========================================================================
+
+    pub(crate) fn draw_note_edit(&mut self, ui: &mut Ui, _th: &Theme, st: &Style) {
+        let w = ui.w;
+        let h = ui.h;
+        let Some(mut ne) = self.note_edit.take() else {
+            self.note_rect = None;
+            return;
+        };
+        // 浮窗尺寸（与旧 egui 版的 276×214 同一套比例，内容稍放大方便触屏）
+        const POP_W: f32 = 286.0;
+        const POP_H: f32 = 236.0;
+        let exists = self
+            .notes
+            .list(&self.cur_key)
+            .iter()
+            .any(|x| x.chapter == ne.ch && x.start < ne.b && ne.a < x.end);
+        // 浮窗位置：以「这次划线的整段选区矩形」为锚点（新划线与编辑已有划线都统一），
+        // 水平居中对齐选区，优先贴在选区下方，放不下翻到上方；用户拖动过则沿用拖动后的位置。
+        let z = self.settings.ui_scale.clamp(0.5, 3.0);
+        let anchor = {
+            let span = self.preview_span(ne.ch, &ne).unwrap_or((ne.a, ne.b));
+            self.reader.as_ref().and_then(|r| {
+                if span.1 <= span.0 {
+                    return None;
+                }
+                let (mut x0, mut y0, mut x1, mut y1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+                for (x, y, w_, h_) in r.layout.rects_for_range(span.0, span.1) {
+                    let ux = x / z;
+                    let uy = (y - r.scroll) / z;
+                    x0 = x0.min(ux);
+                    y0 = y0.min(uy);
+                    x1 = x1.max(ux + w_ / z);
+                    y1 = y1.max(uy + h_ / z);
+                }
+                if x1 > x0 && y1 > y0 {
+                    Some((x0, y0, x1, y1))
+                } else {
+                    None
+                }
+            })
+        };
+        let (ax0, ay0, ax1, ay1) = anchor.unwrap_or((w * 0.5 - 40.0, h * 0.5 - 8.0, w * 0.5 + 40.0, h * 0.5 + 8.0));
+        let mut px = ((ax0 + ax1) * 0.5 - POP_W * 0.5).clamp(8.0, (w - POP_W - 8.0).max(8.0));
+        let below = ay1 + 12.0;
+        let above = ay0 - 12.0 - POP_H;
+        let mut py = if below + POP_H <= h - 8.0 {
+            below
+        } else if above >= 8.0 {
+            above
+        } else {
+            (h - POP_H - 8.0).max(8.0)
+        };
+        py = py.clamp(8.0, (h - POP_H - 8.0).max(8.0));
+        if let Some((nx, ny)) = self.note_win {
+            px = nx.clamp(4.0, (w - POP_W - 4.0).max(4.0));
+            py = ny.clamp(4.0, (h - POP_H - 4.0).max(4.0));
+        }
+        let win = Rect::new(px, py, POP_W, POP_H);
+        ui.fill_round_rect(win, 10.0, st.panel);
+        ui.stroke_round_rect(win, 10.0, 1.0, st.line);
+        let _ = ui.blocker(wid("note_pop", 0), win);
+        self.note_rect = Some(win);
+
+        let mut close = false;
+        let mut copy = false;
+        let mut del = false;
+        let mut clear = false;
+
+        // 标题栏可拖动：按住标题区域移动浮窗（× 按钮之外）
+        let dr = ui.hit(wid("ne_drag", 0), Rect::new(win.x + 4.0, win.y + 3.0, POP_W - 48.0, 32.0));
+        if dr.dragging {
+            let nx = (win.x + dr.drag_dx).clamp(4.0, (w - POP_W - 4.0).max(4.0));
+            let ny = (win.y + dr.drag_dy).clamp(4.0, (h - POP_H - 4.0).max(4.0));
+            self.note_win = Some((nx, ny));
+            self.redraw();
+        }
+        // 三横线拖动手柄 + 标题 + ×（取消，不保存）
+        for k in 0..3 {
+            ui.fill_rect(Rect::new(win.x + 11.0, win.y + 15.0 + k as f32 * 4.0, 9.0, 1.5), st.dim);
+        }
+        ui.text_left("划线笔记", win.x + 26.0, win.y + 20.0, 12.5, st.text, true);
+        if ui.icon_button(wid("ne_close", 0), Rect::new(win.right() - 38.0, win.y + 4.0, 32.0, 32.0), Icon::Close, st.dim, 13.0) {
+            close = true;
+        }
+
+        // 多行附注输入框（desired_rows 4；留空表示只划线）
+        let tr = Rect::new(win.x + 12.0, win.y + 36.0, POP_W - 24.0, 78.0);
+        let tresp = ui.hit(wid("ne_text", 0), tr);
+        ui.fill_round_rect(tr, 7.0, st.card);
+        if self.note_focus {
+            ui.stroke_round_rect(tr, 7.0, 1.5, ACCENT);
+        }
+        if tresp.clicked {
+            self.note_focus = true;
+        }
+        if self.note_focus {
+            self.ime_want = Some(Pos { x: tr.x + 12.0, y: win.bottom() });
+            let before = ne.text.buf.clone();
+            let changed = ne.text.handle(&ui.input.keys, &ui.input.text, true);
+            if changed && before.trim().is_empty() != ne.text.buf.trim().is_empty() {
+                self.invalidate_canvas();
+            }
+        }
+        ui.push_clip(tr.inset(6.0));
+        if ne.text.buf.is_empty() {
+            ui.text_left("输入附注，可留空", tr.x + 10.0, tr.y + 20.0, 14.0, st.faint, false);
+        } else {
+            let lines = ui.wrap_text(&ne.text.buf, tr.w - 20.0, 14.0, false);
+            let max_lines = ((tr.h - 12.0) / 20.0).floor().max(1.0) as usize;
+            let start = lines.len().saturating_sub(max_lines);
+            let mut ly = tr.y + 16.0;
+            for line in lines.iter().skip(start) {
+                ui.text_left(line, tr.x + 10.0, ly, 14.0, st.text, false);
+                ly += 20.0;
+            }
+        }
+        ui.pop_clip();
+
+        // 颜色行：4 个预设圆点（选中外圈强调色）
+        let cy_col = win.y + 132.0;
+        ui.text_left("颜色", win.x + 12.0, cy_col, 12.0, st.dim, false);
+        for (i, c) in HL_PRESETS.iter().enumerate() {
+            let cx = win.right() - 16.0 - (HL_PRESETS.len() - 1 - i) as f32 * 26.0;
+            let cr = Rect::new(cx - 13.0, cy_col - 13.0, 26.0, 26.0);
+            let resp = ui.hit(wid("ne_col", i as i64), cr);
+            let col = hl_color(*c);
+            ui.fill_circle(cx, cy_col, 6.5, col);
+            if resp.hover {
+                ui.stroke_circle(cx, cy_col, 8.0, 1.0, col);
+            }
+            if ne.color == *c {
+                ui.stroke_circle(cx, cy_col, 9.0, 1.6, ACCENT);
+            }
+            if resp.clicked {
+                ne.color = *c;
+                self.invalidate_canvas();
+            }
+        }
+
+        // 样式行：直线 / 波浪 / 点线（style 0/1/2）
+        let cy_st = win.y + 164.0;
+        ui.text_left("样式", win.x + 12.0, cy_st, 12.0, st.dim, false);
+        let seg = Rect::new(win.right() - 12.0 - 156.0, cy_st - 15.0, 156.0, 30.0);
+        if let Some(i) = ui.segmented(wid("ne_style", 0), seg, &["直线", "波浪", "点线"], (ne.style as usize).min(2), st) {
+            ne.style = i as u8;
+            self.invalidate_canvas();
+        }
+
+        // 按钮行：复制 / 删除划线（有交集时）/ 清空笔记（有内容时）
+        let by = win.y + 190.0;
+        let bh = 32.0;
+        let mut bx = win.x + 12.0;
+        let copy_r = Rect::new(bx, by, 60.0, bh);
+        if ui.button(wid("ne_copy", 0), copy_r, "复制", st.card, st.text, 13.0, 7.0) {
+            copy = true;
+        }
+        bx += 66.0;
+        if exists {
+            let dr = Rect::new(bx, by, 84.0, bh);
+            if ui.button(wid("ne_del", 0), dr, "删除划线", st.card, st.text, 13.0, 7.0) {
+                del = true;
+            }
+            bx += 90.0;
+        }
+        if !ne.text.buf.trim().is_empty() && bx + 84.0 <= win.right() - 8.0 {
+            let cr = Rect::new(bx, by, 84.0, bh);
+            if ui.button(wid("ne_clear", 0), cr, "清空笔记", st.card, st.text, 13.0, 7.0) {
+                clear = true;
+            }
+        }
+
+        if clear {
+            ne.text.set("");
+            self.invalidate_canvas();
+        }
+
+        let key = self.cur_key.clone();
+        if copy {
+            let txt = match self.reader.as_ref() {
+                Some(r) => crate::reader::selection::selection_text(&r.view, (ne.a, ne.b)),
+                None => String::new(),
+            };
+            self.clipboard = Some(txt);
+            self.note_edit = None;
+            self.note_pos = None;
+            self.note_win = None;
+            self.note_focus = false;
+            self.canvas_key = None;
+            self.canvas_missing = None;
+            if let Some(r) = &mut self.reader {
+                r.sel = None;
+                r.anchor = None;
+                r.press = None;
+            }
+            self.toast("已复制");
+            self.redraw();
+            return;
+        }
+        if del {
+            // 删除划线：选区覆盖到的整段一起删；没压住任何划线时退回浮窗打开时那条
+            let hits: Vec<(usize, usize)> = self
+                .notes
+                .list(&key)
+                .iter()
+                .filter(|x| x.chapter == ne.ch && x.start < ne.b && ne.a < x.end)
+                .map(|x| (x.start, x.end))
+                .collect();
+            if hits.is_empty() {
+                if let Some((sa, sb)) = ne.seed {
+                    self.notes.remove(&key, ne.ch, sa, sb);
+                }
+            } else {
+                for (sa, sb) in hits {
+                    self.notes.remove(&key, ne.ch, sa, sb);
+                }
+            }
+            self.note_edit = None;
+            self.note_pos = None;
+            self.note_win = None;
+            self.note_focus = false;
+            self.canvas_key = None;
+            self.canvas_missing = None;
+            if let Some(r) = &mut self.reader {
+                r.sel = None;
+                r.anchor = None;
+                r.press = None;
+            }
+            self.toast("已删除划线");
+            self.invalidate_canvas();
+            self.redraw();
+            return;
+        }
+        if close {
+            // 点 × 是「取消」：不写任何东西，回到浮窗打开时的状态
+            self.note_edit = None;
+            self.note_pos = None;
+            self.note_win = None;
+            self.note_focus = false;
+            self.canvas_key = None;
+            self.canvas_missing = None;
+            if let Some(r) = &mut self.reader {
+                r.sel = None;
+                r.anchor = None;
+                r.press = None;
+            }
+            self.redraw();
+            return;
+        }
+        // 点浮窗以外的地方即自动保存（没有「保存」按钮）
+        if ui.input.press_started && !win.contains(ui.input.press_pos) {
+            self.note_edit = Some(ne);
+            self.commit_note();
+            self.note_closed = true;
+            self.redraw();
+            return;
+        }
+        self.note_edit = Some(ne);
+    }
+}

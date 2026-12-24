@@ -36,6 +36,11 @@ pub struct PageJob {
     pub theme: theme::Theme,
     pub width: u32,
     pub height: u32,
+    /// 成品必须输出到的物理像素尺寸（`round(w_dp*scale) x round(h_dp*scale)`）。
+    /// 与 UI 线程 `render_page_raw` 的补齐/裁剪保持一致，避免预载邻页少 1px 时
+    /// 翻页揭底按 `y*nh/sh` 垂直重采样导致正文上下抖动。
+    pub tw: u32,
+    pub th: u32,
     pub scroll: f32,
     pub scale: f32,
     pub size: f32,
@@ -52,6 +57,33 @@ pub struct PageDone {
     pub chapter: usize,
     pub page: usize,
     pub pm: Option<Pixmap>,
+}
+
+/// 把渲染结果补齐/裁剪到目标物理尺寸（左上对齐，补边用主题底色）。
+fn fit_pm(pm: Pixmap, tw: u32, th_px: u32, bg: [u8; 3]) -> Pixmap {
+    let tw = tw.max(1);
+    let th_px = th_px.max(1);
+    if pm.width() == tw && pm.height() == th_px {
+        return pm;
+    }
+    let mut data = vec![0u8; tw as usize * th_px as usize * 4];
+    let bg4 = [bg[0], bg[1], bg[2], 255];
+    for px in data.chunks_exact_mut(4) {
+        px.copy_from_slice(&bg4);
+    }
+    let sw = pm.width() as usize;
+    let sh = pm.height() as usize;
+    let src = pm.data();
+    let cw = sw.min(tw as usize);
+    let chh = sh.min(th_px as usize);
+    let dw = tw as usize;
+    for y in 0..chh {
+        let so = y * sw * 4;
+        let do_ = y * dw * 4;
+        data[do_..do_ + cw * 4].copy_from_slice(&src[so..so + cw * 4]);
+    }
+    Pixmap::from_vec(data, tiny_skia::IntSize::from_wh(tw, th_px).unwrap())
+        .unwrap_or_else(|| Pixmap::new(tw, th_px).unwrap())
 }
 
 /// 排队中的一页：`prio` 越小越先画（下一张要翻到的页优先级最高）。
@@ -255,7 +287,7 @@ fn run(shared: Arc<Shared>, fonts: Arc<glyph::Fonts>, store: Arc<ImgStore>) {
         let pm = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             renderer.render(&fr, &load)
         })) {
-            Ok(pm) => Some(pm),
+            Ok(pm) => Some(fit_pm(pm, job.tw.max(1), job.th.max(1), job.theme.bg)),
             Err(_) => {
                 renderer = Renderer::with_store(fonts.clone(), store.clone());
                 styles = None;
@@ -552,6 +584,8 @@ mod tests {
                     theme: theme::get(0),
                     width: 900,
                     height: 1300,
+                    tw: 1350,
+                    th: 1950,
                     scroll: top,
                     scale: 1.5,
                     size: 19.0,
@@ -674,6 +708,8 @@ mod tests {
                         theme: theme::get(0),
                         width: 900,
                         height: 1300,
+                        tw: 1350,
+                        th: 1950,
                         scroll: top,
                         scale: 1.5,
                         size: 19.0,
@@ -808,6 +844,8 @@ mod tests {
                         theme: theme::get(0),
                         width: 900,
                         height: 1300,
+                        tw: 1350,
+                        th: 1950,
                         scroll: top,
                         scale: 1.5,
                         size: 19.0,

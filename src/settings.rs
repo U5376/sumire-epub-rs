@@ -6,6 +6,9 @@ use std::path::{Path, PathBuf};
 
 pub const FONT_SIZE_MIN: f32 = 8.0;
 pub const FONT_SIZE_MAX: f32 = 24.0;
+/// 阅读亮度：0.25..=1.0 压暗，1.0..=1.5 提亮（叠白蒙层）。
+pub const BRIGHT_MIN: f32 = 0.25;
+pub const BRIGHT_MAX: f32 = 1.5;
 /// 行距（字身行高的倍数）。小于 1 时压缩行高：字身行高（ascent + descent）
 /// 比字形墨迹高出一截，压到墨迹高度之前都不会叠字，所以 1 以下还有可压空间
 /// （真正的下限由排版按墨迹高度兜底，见 `layout::LineBuilder::finish_line`）。
@@ -32,7 +35,7 @@ pub const PAD_Y_MAX: f32 = 96.0;
 /// 拖动边距滑条时的量化步长（1px），避免连续浮点值与预设的近似判定打架。
 pub const PAD_STEP: f32 = 1.0;
 pub const ZONE_MIN: f32 = 0.05;
-pub const ZONE_MAX: f32 = 0.35;
+pub const ZONE_MAX: f32 = 0.50;
 
 /// 一套排版预设：行距 / 首行缩进 / 段距 / 左右边距 / 上下边距。
 /// 预设只是把这几项参数一次性套上去，落盘仍然是各字段自己的值。
@@ -122,6 +125,62 @@ impl Default for TypoScheme {
     }
 }
 
+/// 自定义主题槽数（日间 / 夜间各 3 个）。
+pub const THEME_SLOTS: usize = 3;
+
+/// 一套自定义主题：底色 + 字色；空槽不显示。
+#[derive(Clone, Copy, Debug)]
+pub struct ThemeSlot {
+    pub used: bool,
+    pub bg: [u8; 3],
+    pub fg: [u8; 3],
+}
+
+impl Default for ThemeSlot {
+    fn default() -> Self {
+        ThemeSlot {
+            used: false,
+            bg: [0xF5, 0xF4, 0xF0],
+            fg: [0x3D, 0x3D, 0x3D],
+        }
+    }
+}
+
+/// 自定义主题可选的底色 / 字色色板（与排版方案一样按槽保存；面板另有自选 HSV 取色）。
+pub const THEME_BG_PALETTE: [[u8; 3]; 12] = [
+    [0xFF, 0xFF, 0xFF],
+    [0xF5, 0xF4, 0xF0],
+    [0xCC, 0xE8, 0xCF],
+    [0xD2, 0xC5, 0xA2],
+    [0xF2, 0xE8, 0xD5],
+    [0xE3, 0xEC, 0xF2],
+    [0x00, 0x16, 0x22],
+    [0x1E, 0x1E, 0x1E],
+    [0x00, 0x00, 0x00],
+    [0x0F, 0x1F, 0x1A],
+    [0x1E, 0x16, 0x10],
+    [0x1A, 0x10, 0x26],
+];
+pub const THEME_FG_PALETTE: [[u8; 3]; 12] = [
+    [0x22, 0x22, 0x22],
+    [0x3D, 0x3D, 0x3D],
+    [0x33, 0x33, 0x33],
+    [0x3A, 0x34, 0x2B],
+    [0x20, 0x43, 0x53],
+    [0xC9, 0xD6, 0xE8],
+    [0xE4, 0xE4, 0xE4],
+    [0xC8, 0xC8, 0xC8],
+    [0x9A, 0x9A, 0x9A],
+    [0xA3, 0xC4, 0xB2],
+    [0xCD, 0xBB, 0xA0],
+    [0xB2, 0x49, 0x97],
+];
+
+/// 书架列数范围（「我的 → 书架列数」可调；默认 3 列）。
+pub const SHELF_COLS_MIN: u8 = 2;
+pub const SHELF_COLS_MAX: u8 = 6;
+pub const SHELF_COLS_DEFAULT: u8 = 3;
+
 #[derive(Clone, Debug)]
 pub struct Settings {
     pub size: f32,
@@ -148,13 +207,23 @@ pub struct Settings {
     /// 日间主题下标（`theme::DAY` 的顺序，与夜间主题互不影响）；
     /// 取 `theme::DAY.len()` 表示使用自定义配色。
     pub theme: u8,
-    /// 夜间主题下标（`theme::NIGHT` 的顺序）。
+    /// 夜间主题下标（`theme::NIGHT` 的顺序）；等于表长表示「自定义」。
     pub night: u8,
     /// 是否处于夜间模式：按钮在日间 / 夜间主题之间切换。
     pub night_mode: bool,
-    /// 日间「自定义」主题的底色与字色（RGB）。
+    /// 日间「自定义」主题的底色与字色（RGB）；与夜间自定义分开保存。
     pub custom_bg: [u8; 3],
     pub custom_fg: [u8; 3],
+    /// 夜间「自定义」主题的底色与字色（RGB）。
+    pub custom_nbg: [u8; 3],
+    pub custom_nfg: [u8; 3],
+    /// 书架列数（默认 3 列，可在「我的」里调，2..=6）。
+    pub shelf_cols: u8,
+    /// 自定义主题槽（日间 / 夜间各 3 个），与排版方案一样按槽保存。
+    pub theme_slots_day: Vec<ThemeSlot>,
+    pub theme_slots_night: Vec<ThemeSlot>,
+    /// 自定义配色面板正在编辑的槽位（0..3）。
+    pub theme_slot: u8,
     pub font: String,
     pub toc_w: f32,
     pub toc_collapsed: HashSet<String>,
@@ -177,6 +246,8 @@ pub struct Settings {
     pub anim: u8,
     /// 窗口位置与大小（逻辑像素 x,y,w,h）。
     pub win: Option<[i32; 4]>,
+    /// 桌面端无标题栏模式：隐藏系统标题栏，只保留可拖动调整大小的边框。
+    pub borderless: bool,
 }
 
 impl Default for Settings {
@@ -200,10 +271,17 @@ impl Default for Settings {
             typo_slots: vec![TypoScheme::default(); TYPO_SLOTS],
             panel_page: 0,
             theme: 0,
-            night: 0,
+            // 夜间默认是第 2 位「蓝底浅字」。
+            night: 1,
             night_mode: false,
             custom_bg: [0xF5, 0xF4, 0xF0],
             custom_fg: [0x3D, 0x3D, 0x3D],
+            custom_nbg: [0x1E, 0x1E, 0x1E],
+            custom_nfg: [0xC8, 0xC8, 0xC8],
+            shelf_cols: SHELF_COLS_DEFAULT,
+            theme_slots_day: vec![ThemeSlot::default(); THEME_SLOTS],
+            theme_slots_night: vec![ThemeSlot::default(); THEME_SLOTS],
+            theme_slot: 0,
             font: String::new(),
             toc_w: 260.0,
             toc_collapsed: HashSet::new(),
@@ -217,6 +295,7 @@ impl Default for Settings {
             sys_bright: false,
             anim: 0,
             win: None,
+            borderless: false,
         }
     }
 }
@@ -331,18 +410,80 @@ impl Settings {
         if self.sys_bright {
             1.0
         } else {
-            self.bright.clamp(0.25, 1.0)
+            self.bright.clamp(BRIGHT_MIN, BRIGHT_MAX)
         }
     }
 
-    /// 当前生效的主题：夜间模式下走独立的夜间主题表。
+    /// 当前生效的主题：夜间模式下走独立的夜间主题表，自定义配色日间 / 夜间各存一套。
     pub fn theme(&self) -> crate::render::theme::Theme {
+        let (bg, fg) = self.custom_colors(self.night_mode);
         if self.night_mode {
-            crate::render::theme::night(self.night)
+            if self.night as usize >= crate::render::theme::NIGHT.len() {
+                crate::render::theme::custom(bg, fg, true)
+            } else {
+                crate::render::theme::night(self.night)
+            }
         } else if self.theme as usize >= crate::render::theme::DAY.len() {
-            crate::render::theme::custom(self.custom_bg, self.custom_fg)
+            crate::render::theme::custom(bg, fg, false)
         } else {
             crate::render::theme::get(self.theme)
+        }
+    }
+
+    /// 当前模式下「自定义主题」的底色与字色（日间 / 夜间分开保存）。
+    pub fn custom_colors(&self, night: bool) -> ([u8; 3], [u8; 3]) {
+        if night {
+            (self.custom_nbg, self.custom_nfg)
+        } else {
+            (self.custom_bg, self.custom_fg)
+        }
+    }
+
+    /// 改当前模式的自定义配色并立刻切到「自定义」主题（即时预览用）。
+    pub fn set_custom(&mut self, night: bool, bg: [u8; 3], fg: [u8; 3]) {
+        if night {
+            self.custom_nbg = bg;
+            self.custom_nfg = fg;
+            self.night = crate::render::theme::NIGHT.len() as u8;
+        } else {
+            self.custom_bg = bg;
+            self.custom_fg = fg;
+            self.theme = crate::render::theme::DAY.len() as u8;
+        }
+    }
+
+    /// 当前模式下自定义主题的槽表。
+    pub fn theme_slots(&self, night: bool) -> &[ThemeSlot] {
+        if night {
+            &self.theme_slots_night
+        } else {
+            &self.theme_slots_day
+        }
+    }
+
+    /// 把第 `i` 个自定义槽套用到当前模式（并记成当前自定义配色）。
+    pub fn apply_theme_slot(&mut self, i: usize) -> bool {
+        let night = self.night_mode;
+        let s = match self.theme_slots(night).get(i) {
+            Some(s) if s.used => *s,
+            _ => return false,
+        };
+        self.set_custom(night, s.bg, s.fg);
+        self.theme_slot = i as u8;
+        true
+    }
+
+    /// 当前面板里选的颜色存进第 `i` 个自定义槽（日间 / 夜间各存各的）。
+    pub fn save_theme_slot(&mut self, i: usize, bg: [u8; 3], fg: [u8; 3]) {
+        let night = self.night_mode;
+        let slots = if night { &mut self.theme_slots_night } else { &mut self.theme_slots_day };
+        if slots.len() < THEME_SLOTS {
+            slots.resize(THEME_SLOTS, ThemeSlot::default());
+        }
+        if let Some(s) = slots.get_mut(i) {
+            s.used = true;
+            s.bg = bg;
+            s.fg = fg;
         }
     }
 
@@ -350,19 +491,19 @@ impl Settings {
         self.theme().dark
     }
 
-    /// 画布缓存的键：日间/夜间切换、自定义配色也要让画布失效。
+    /// 画布缓存的键：日间/夜间切换、自定义配色（日 / 夜各自）改动都要让画布失效。
     pub fn theme_key(&self) -> u16 {
+        let mix = |b: [u8; 3], f: [u8; 3]| -> u16 {
+            ((b[0] as u16 + b[1] as u16 * 3 + b[2] as u16 * 7 + f[0] as u16 * 11 + f[1] as u16 * 13 + f[2] as u16 * 17) % 128) as u16
+        };
         if self.night_mode {
-            (0x100 | self.night as u16).min(0x1FF)
+            if self.night as usize >= crate::render::theme::NIGHT.len() {
+                0x300 | mix(self.custom_nbg, self.custom_nfg)
+            } else {
+                0x100 | self.night as u16
+            }
         } else if self.theme as usize >= crate::render::theme::DAY.len() {
-            // 自定义配色：把底色/字色压成 8 位，任一项改动都会换 key。
-            let b = self.custom_bg;
-            let f = self.custom_fg;
-            let mix = ((b[0] as u16 + b[1] as u16 * 3 + b[2] as u16 * 7 + f[0] as u16 * 11
-                + f[1] as u16 * 13
-                + f[2] as u16 * 17)
-                % 128) as u16;
-            0x200 | mix
+            0x200 | mix(self.custom_bg, self.custom_fg)
         } else {
             self.theme as u16
         }
@@ -694,11 +835,89 @@ fn bookmarks_path() -> PathBuf {
     data_dir().join("bookmarks.txt")
 }
 
+// ---------------- 全书页码缓存（重开 / 重启不必重新逐章排版统计） ----------------
+
+fn pages_path() -> PathBuf {
+    data_dir().join("pages.txt")
+}
+
+/// 每本书一份：排版签名 + 各章页数。
+/// 签名（视口 / 行距 / 段距 / 边距 / 缩进 / 字体）一致才复用，改过排版自动失效重算。
+#[derive(Default)]
+pub struct PageCache {
+    map: HashMap<String, (String, Vec<usize>)>,
+}
+
+impl PageCache {
+    pub fn load() -> PageCache {
+        let mut map: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+        if let Ok(txt) = fs::read_to_string(pages_path()) {
+            for line in txt.lines() {
+                let mut it = line.splitn(3, '|');
+                let id = match it.next() {
+                    Some(a) if !a.is_empty() => a,
+                    _ => continue,
+                };
+                let sig = it.next().unwrap_or("").to_string();
+                let counts: Vec<usize> = it
+                    .next()
+                    .unwrap_or("")
+                    .split(',')
+                    .filter_map(|v| v.parse::<usize>().ok())
+                    .collect();
+                if !counts.is_empty() && counts.iter().all(|&c| c >= 1) {
+                    map.insert(id.to_string(), (sig, counts));
+                }
+            }
+        }
+        PageCache { map }
+    }
+
+    pub fn get(&self, id: &str, sig: &str) -> Option<&[usize]> {
+        self.map
+            .get(id)
+            .filter(|(s, _)| s == sig)
+            .map(|(_, c)| c.as_slice())
+    }
+
+    pub fn put(&mut self, id: &str, sig: &str, counts: &[usize]) {
+        if id.is_empty() || counts.is_empty() {
+            return;
+        }
+        self.map
+            .insert(id.to_string(), (sig.to_string(), counts.to_vec()));
+        self.save();
+    }
+
+    /// 删书 / 重新导入时清掉对应缓存。
+    pub fn remove(&mut self, id: &str) {
+        if self.map.remove(id).is_some() {
+            self.save();
+        }
+    }
+
+    fn save(&self) {
+        let mut out = String::new();
+        for (id, (sig, counts)) in &self.map {
+            let cs: Vec<String> = counts.iter().map(|c| c.to_string()).collect();
+            out.push_str(id);
+            out.push('|');
+            out.push_str(sig);
+            out.push('|');
+            out.push_str(&cs.join(","));
+            out.push('\n');
+        }
+        let _ = fs::write(pages_path(), out);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Bookmark {
     pub chapter: usize,
     pub offset: usize,
     pub label: String,
+    /// 添加日期 `yyyy-MM-dd`（书签条目右下角显示）。
+    pub date: String,
 }
 
 pub struct Bookmarks {
@@ -710,7 +929,7 @@ impl Bookmarks {
         let mut map: HashMap<String, Vec<Bookmark>> = HashMap::new();
         if let Ok(txt) = fs::read_to_string(bookmarks_path()) {
             for line in txt.lines() {
-                let mut it = line.splitn(4, '|');
+                let mut it = line.splitn(5, '|');
                 let id = match it.next() {
                     Some(a) if !a.is_empty() => a,
                     _ => continue,
@@ -718,11 +937,13 @@ impl Bookmarks {
                 let ch = it.next().and_then(|v| v.parse::<usize>().ok());
                 let off = it.next().and_then(|v| v.parse::<usize>().ok());
                 let label = it.next().unwrap_or("").to_string();
+                let date = it.next().unwrap_or("").trim().to_string();
                 if let (Some(chapter), Some(offset)) = (ch, off) {
                     map.entry(id.to_string()).or_default().push(Bookmark {
                         chapter,
                         offset,
                         label,
+                        date,
                     });
                 }
             }
@@ -756,6 +977,7 @@ impl Bookmarks {
             chapter,
             offset,
             label,
+            date: crate::platform::status::date_text(),
         });
         if v.len() > 200 {
             v.remove(0);
@@ -797,12 +1019,19 @@ impl Bookmarks {
         for (id, list) in &self.map {
             for b in list {
                 txt.push_str(&format!(
-                    "{id}|{}|{}|{}\n",
-                    b.chapter, b.offset, b.label
+                    "{id}|{}|{}|{}|{}\n",
+                    b.chapter, b.offset, b.label, b.date
                 ));
             }
         }
         let _ = fs::write(bookmarks_path(), txt);
+    }
+
+    /// 删除某本书的全部书签（清除阅读数据 / 自动化测试隔离用）。
+    pub fn clear(&mut self, id: &str) {
+        if self.map.remove(id).is_some() {
+            self.save();
+        }
     }
 }
 
@@ -820,6 +1049,8 @@ pub struct Highlight {
     pub color: [u8; 3],
     /// 该条划线的样式：0 直线 / 1 波浪 / 2 点线。
     pub style: u8,
+    /// 添加日期 `yyyy-MM-dd`（笔记条目第一行右侧时间）。
+    pub date: String,
 }
 
 /// 划线笔记按行持久化，一行一条；附注里的换行 / 反斜杠先转义成字面量再写，
@@ -869,7 +1100,7 @@ impl Highlights {
         let mut map: HashMap<String, Vec<Highlight>> = HashMap::new();
         if let Ok(txt) = fs::read_to_string(highlights_path()) {
             for line in txt.lines() {
-                let mut it = line.splitn(7, '|');
+                let mut it = line.splitn(8, '|');
                 let id = match it.next() {
                     Some(a) if !a.is_empty() => a,
                     _ => continue,
@@ -877,19 +1108,20 @@ impl Highlights {
                 let ch = it.next().and_then(|v| v.parse::<usize>().ok());
                 let s = it.next().and_then(|v| v.parse::<usize>().ok());
                 let e = it.next().and_then(|v| v.parse::<usize>().ok());
-                // 第五段起为「颜色|样式|附注」；旧格式第五段直接是附注，颜色样式用默认值。
+                // 第五段起为「颜色|样式|附注|日期」；旧格式第五段直接是附注，颜色样式用默认值。
                 let fifth = it.next().unwrap_or("");
                 let color: Vec<u8> = fifth
                     .split(',')
                     .filter_map(|x| x.trim().parse::<u8>().ok())
                     .collect();
-                let (color, style, note) = if color.len() == 3 {
+                let (color, style, note, date) = if color.len() == 3 {
                     let style = it.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
                     let note = decode_note(it.next().unwrap_or(""));
-                    ([color[0], color[1], color[2]], style.min(2), note)
+                    let date = it.next().unwrap_or("").trim().to_string();
+                    ([color[0], color[1], color[2]], style.min(2), note, date)
                 } else {
                     // 旧格式附注就是第五段：那时的换行早被替换成空格，这里按原样读。
-                    ([0x2B, 0x6C, 0xB0], 0u8, fifth.to_string())
+                    ([0x2B, 0x6C, 0xB0], 0u8, fifth.to_string(), String::new())
                 };
                 if let (Some(chapter), Some(start), Some(end)) = (ch, s, e) {
                     if end > start {
@@ -900,6 +1132,7 @@ impl Highlights {
                             note,
                             color,
                             style,
+                            date,
                         });
                     }
                 }
@@ -943,6 +1176,7 @@ impl Highlights {
                 note,
                 color,
                 style,
+                date: crate::platform::status::date_text(),
             },
         );
         if ok {
@@ -961,6 +1195,7 @@ impl Highlights {
             note,
             color,
             style,
+            date,
         } = h;
         if end <= start {
             return false;
@@ -990,6 +1225,9 @@ impl Highlights {
             h.note = note;
             h.color = color;
             h.style = style;
+            if h.date.is_empty() {
+                h.date = date;
+            }
             return true;
         }
         v.push(Highlight {
@@ -999,6 +1237,7 @@ impl Highlights {
             note,
             color,
             style,
+            date,
         });
         if v.len() > 500 {
             v.remove(0);
@@ -1021,7 +1260,7 @@ impl Highlights {
         for (id, list) in &self.map {
             for h in list {
                 txt.push_str(&format!(
-                    "{id}|{}|{}|{}|{},{},{}|{}|{}\n",
+                    "{id}|{}|{}|{}|{},{},{}|{}|{}|{}\n",
                     h.chapter,
                     h.start,
                     h.end,
@@ -1029,11 +1268,19 @@ impl Highlights {
                     h.color[1],
                     h.color[2],
                     h.style,
-                    encode_note(&h.note)
+                    encode_note(&h.note),
+                    h.date
                 ));
             }
         }
         let _ = fs::write(highlights_path(), txt);
+    }
+
+    /// 删除某本书的全部划线笔记（清除阅读数据 / 自动化测试隔离用）。
+    pub fn clear(&mut self, id: &str) {
+        if self.map.remove(id).is_some() {
+            self.save();
+        }
     }
 }
 
@@ -1042,7 +1289,9 @@ impl Settings {
         let mut s = Settings::default();
         // 主题表版本：旧版日间表末尾有「深色」，现已并入夜间主题表。
         let mut ver = 1u8;
+        let mut loaded = false;
         if let Ok(txt) = fs::read_to_string(settings_path()) {
+            loaded = true;
             for line in txt.lines() {
                 let mut it = line.splitn(2, '=');
                 let (k, v) = match (it.next(), it.next()) {
@@ -1150,9 +1399,57 @@ impl Settings {
                             s.custom_fg = [t[0], t[1], t[2]];
                         }
                     }
+                    "custom_nbg" => {
+                        let t: Vec<u8> = v
+                            .split(',')
+                            .filter_map(|x| x.trim().parse::<u8>().ok())
+                            .collect();
+                        if t.len() >= 3 {
+                            s.custom_nbg = [t[0], t[1], t[2]];
+                        }
+                    }
+                    "custom_nfg" => {
+                        let t: Vec<u8> = v
+                            .split(',')
+                            .filter_map(|x| x.trim().parse::<u8>().ok())
+                            .collect();
+                        if t.len() >= 3 {
+                            s.custom_nfg = [t[0], t[1], t[2]];
+                        }
+                    }
+                    "shelf_cols" => {
+                        if let Ok(x) = v.parse::<u8>() {
+                            s.shelf_cols = x.clamp(SHELF_COLS_MIN, SHELF_COLS_MAX);
+                        }
+                    }
                     "night" => {
                         if let Ok(x) = v.parse::<u8>() {
-                            s.night = x.min(crate::render::theme::NIGHT.len() as u8 - 1);
+                            s.night = x.min(crate::render::theme::NIGHT.len() as u8);
+                        }
+                    }
+                    "theme_slot" => {
+                        if let Ok(x) = v.parse::<u8>() {
+                            s.theme_slot = x.min(THEME_SLOTS as u8 - 1);
+                        }
+                    }
+                    // 自定义主题槽：`cslotD0 / cslotN0 = used|bg|fg`（颜色为 r,g,b）
+                    k if k.starts_with("cslotD") || k.starts_with("cslotN") => {
+                        let night = k.starts_with("cslotN");
+                        let i = k[6..].parse::<usize>().unwrap_or(usize::MAX);
+                        if i < THEME_SLOTS {
+                            let mut it = v.splitn(3, '|');
+                            let used = it.next().map(|x| x.trim() == "1").unwrap_or(false);
+                            let parse = |x: Option<&str>| -> Option<[u8; 3]> {
+                                let t: Vec<u8> = x?.split(',').filter_map(|v| v.trim().parse::<u8>().ok()).collect();
+                                Some([*t.first()?, *t.get(1)?, *t.get(2)?])
+                            };
+                            if let (Some(bg), Some(fg)) = (parse(it.next()), parse(it.next())) {
+                                let slots = if night { &mut s.theme_slots_night } else { &mut s.theme_slots_day };
+                                if slots.len() < THEME_SLOTS {
+                                    slots.resize(THEME_SLOTS, ThemeSlot::default());
+                                }
+                                slots[i] = ThemeSlot { used, bg, fg };
+                            }
                         }
                     }
                     "night_mode" => s.night_mode = v == "1",
@@ -1186,7 +1483,7 @@ impl Settings {
                     }
                     "bright" => {
                         if let Ok(x) = v.parse::<f32>() {
-                            s.bright = x.clamp(0.25, 1.0);
+                            s.bright = x.clamp(BRIGHT_MIN, BRIGHT_MAX);
                         }
                     }
                     "sys_bright" => s.sys_bright = v == "1",
@@ -1204,6 +1501,7 @@ impl Settings {
                             s.win = Some([t[0], t[1], t[2], t[3]]);
                         }
                     }
+                    "borderless" => s.borderless = v == "1" || v == "true",
                     "font" => s.font = v.to_string(),
                     "toc_w" => {
                         if let Ok(x) = v.parse::<f32>() {
@@ -1230,12 +1528,18 @@ impl Settings {
                 s.theme = day_len;
             } else if s.theme == 8 {
                 s.night_mode = true;
-                s.night = crate::render::theme::NIGHT.len() as u8 - 1;
+                s.night = 0;
                 s.theme = 0;
             }
         }
         s.theme = s.theme.min(day_len);
-        s.night = s.night.min(crate::render::theme::NIGHT.len() as u8 - 1);
+        s.night = s.night.min(crate::render::theme::NIGHT.len() as u8);
+        if s.theme_slots_day.len() < THEME_SLOTS {
+            s.theme_slots_day.resize(THEME_SLOTS, ThemeSlot::default());
+        }
+        if s.theme_slots_night.len() < THEME_SLOTS {
+            s.theme_slots_night.resize(THEME_SLOTS, ThemeSlot::default());
+        }
         if ver < 7 {
             // 边距重标（v6 → v7）：v6 的上下边距是「从行盒顶算起」的，行顶上方
             // 还有半个行距的空隙，页顶实际比左右宽出一档（看着就是上下不平均）。
@@ -1254,9 +1558,17 @@ impl Settings {
                 s.theme = DAY_MAP[s.theme as usize];
             }
             if (s.night as usize) < NIGHT_MAP.len() {
-                s.night = NIGHT_MAP[s.night as usize];
+                // 旧夜间表 10 套按 2026-12 新表（7 套）折算：前 7 套按位对应，其余归到「深灰」。
+                let m = NIGHT_MAP[s.night as usize];
+                s.night = if (m as usize) < crate::render::theme::NIGHT.len() { m } else { 0 };
             }
         }
+        if ver < 10 && loaded && s.night_mode && s.night as usize >= crate::render::theme::NIGHT.len() {
+            // v9 → v10：夜间「自定义」以前和日间共用 custom_bg/custom_fg，迁到独立的夜间字段。
+            s.custom_nbg = s.custom_bg;
+            s.custom_nfg = s.custom_fg;
+        }
+        s.shelf_cols = s.shelf_cols.clamp(SHELF_COLS_MIN, SHELF_COLS_MAX);
         s
     }
 
@@ -1286,8 +1598,30 @@ impl Settings {
                 s.pad_y
             ));
         }
+        // 自定义主题槽逐个落盘（日间 cslotD / 夜间 cslotN）。
+        let mut cslots = String::new();
+        for (night, slots) in [(false, &self.theme_slots_day), (true, &self.theme_slots_night)] {
+            for i in 0..THEME_SLOTS {
+                let s = match slots.get(i) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                cslots.push_str(&format!(
+                    "cslot{}{}={}|{},{},{}|{},{},{}\n",
+                    if night { "N" } else { "D" },
+                    i,
+                    if s.used { 1 } else { 0 },
+                    s.bg[0],
+                    s.bg[1],
+                    s.bg[2],
+                    s.fg[0],
+                    s.fg[1],
+                    s.fg[2]
+                ));
+            }
+        }
         let txt = format!(
-            "ver=8\nsize={}\nspacing={}\nindent={}\npara_gap={}\nctypo={},{},{},{},{}\ntypo_custom={}\npad_x={}\npad_y={}\n{}panel_page={}\ntheme={}\nnight={}\nnight_mode={}\ncustom_bg={},{},{}\ncustom_fg={},{},{}\ntop={}\nswipe_back={}\nzone={}\nui_scale={}\nhl_color={},{},{}\nhl_style={}\nbright={}\nsys_bright={}\nanim={}\nwin={}\nfont={}\ntoc_w={}\ntoc_collapsed={}\n",
+            "ver=10\nsize={}\nspacing={}\nindent={}\npara_gap={}\nctypo={},{},{},{},{}\ntypo_custom={}\npad_x={}\npad_y={}\n{}panel_page={}\ntheme={}\nnight={}\nnight_mode={}\ncustom_bg={},{},{}\ncustom_fg={},{},{}\ncustom_nbg={},{},{}\ncustom_nfg={},{},{}\nshelf_cols={}\n{}theme_slot={}\ntop={}\nswipe_back={}\nzone={}\nui_scale={}\nhl_color={},{},{}\nhl_style={}\nbright={}\nsys_bright={}\nanim={}\nwin={}\nborderless={}\nfont={}\ntoc_w={}\ntoc_collapsed={}\n",
             self.size,
             self.spacing,
             self.indent,
@@ -1311,6 +1645,15 @@ impl Settings {
             self.custom_fg[0],
             self.custom_fg[1],
             self.custom_fg[2],
+            self.custom_nbg[0],
+            self.custom_nbg[1],
+            self.custom_nbg[2],
+            self.custom_nfg[0],
+            self.custom_nfg[1],
+            self.custom_nfg[2],
+            self.shelf_cols.clamp(SHELF_COLS_MIN, SHELF_COLS_MAX),
+            cslots,
+            self.theme_slot,
             if self.top { 1 } else { 0 },
             if self.swipe_back { 1 } else { 0 },
             self.zone,
@@ -1323,6 +1666,7 @@ impl Settings {
             if self.sys_bright { 1 } else { 0 },
             self.anim,
             win,
+            if self.borderless { 1 } else { 0 },
             self.font,
             self.toc_w,
             collapsed.join("||")
@@ -1427,6 +1771,7 @@ mod tests {
             note: note.to_string(),
             color: [0x2B, 0x6C, 0xB0],
             style: 0,
+            date: String::new(),
         };
         assert!(hl.insert("book", h(0, 10, 20, "甲")));
         assert!(!hl.insert("book", h(0, 15, 25, "乙")), "部分重叠要拒绝");

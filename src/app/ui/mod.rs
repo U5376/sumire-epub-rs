@@ -1,0 +1,994 @@
+//! 界面层公共部分：`build_ui` 分发、动画时钟、返回键、顶栏 / 提示等共享组件。
+//!
+//! 各屏幕分文件实现：
+//! - `shelf.rs`  书架（含我的 / 书籍详情 / 移除确认 / 排序页）
+//! - `reader.rs` 阅读页（画布、翻页动画、顶底栏、底部设置面板、目录抽屉、选区笔记、搜索）
+//! - `settings.rs` 完整设置页（书架与阅读器共用）
+//! - `import.rs` 导入页（智能导书 / 手机目录）
+
+mod import;
+pub(crate) mod reader;
+mod settings;
+mod shelf;
+
+/// 供 `--uitest` harness 复用真实网格几何（避免测试里硬编码旧几何）。
+pub(crate) use shelf::shelf_grid;
+
+use crate::app::{App, View};
+use crate::epub::Book;
+use crate::render::glyph;
+use crate::settings::{Bookmark, Highlight};
+use crate::ui::{Color, Icon, Pos, Rect, Style, Ui};
+
+pub const SHELF_BLUE: Color = Color::rgb(0x65, 0xA7, 0xFF);
+pub const TOP_H: f32 = 56.0;
+pub const NAV_H: f32 = 56.0;
+pub const ACCENT: Color = Color::rgb(0x65, 0xA7, 0xFF);
+
+/// 控件 id：字符串 + 序号做 FNV 混合（非 0）。
+pub fn wid(s: &str, k: i64) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h ^= (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let h = h ^ (h >> 29);
+    if h == 0 {
+        1
+    } else {
+        h
+    }
+}
+
+/// 缓动：三次缓出。
+pub fn ease_out(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - (1.0 - t).powi(3)
+}
+
+/// 非线性被压：`approach(cur, target, step)`。
+pub fn approach(cur: f32, target: f32, step: f32) -> f32 {
+    if cur < target {
+        (cur + step).min(target)
+    } else if cur > target {
+        (cur - step).max(target)
+    } else {
+        cur
+    }
+}
+
+/// 把 UTF-8 字符串按显示宽度截到 `max_w` 内（用于列表标题）。
+pub fn fit_text(ui: &Ui, s: &str, max_w: f32, px: f32, bold: bool) -> String {
+    ui.fit_text(s, max_w, px, bold)
+}
+
+/// 字体族列表（按 family 去重；用户 fonts 目录里的字体排最上面，其余按字母序）。
+pub fn font_families(db: &fontdb::Database) -> Vec<String> {
+    let dirs = crate::settings::fonts_dirs();
+    let is_user = |f: &fontdb::FaceInfo| -> bool {
+        match &f.source {
+            fontdb::Source::File(p) => dirs.iter().any(|d| p.starts_with(d)),
+            _ => false,
+        }
+    };
+    let mut user: Vec<String> = Vec::new();
+    let mut sys: Vec<String> = Vec::new();
+    for f in db.faces() {
+        let target = if is_user(f) { &mut user } else { &mut sys };
+        for (n, _lang) in &f.families {
+            if n.is_empty() || n.starts_with('.') {
+                continue;
+            }
+            if !target.iter().any(|x| x == n) {
+                target.push(n.clone());
+            }
+        }
+    }
+    sys.retain(|n| !user.iter().any(|u| u == n));
+    user.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    sys.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    user.extend(sys);
+    user
+}
+
+/// 章节标题（取不到时用「未命名章节」）。
+pub fn chapter_name(r: &crate::reader::Reader, ch: usize) -> String {
+    let t = r.title_at(ch).trim();
+    if t.is_empty() {
+        "未命名章节".to_string()
+    } else {
+        t.to_string()
+    }
+}
+
+/// 书签条目文案：章节名 + 本章页码（按当前排版现算）。
+pub fn mark_label_at(r: &crate::reader::Reader, cur: usize, ch: usize, off: usize) -> String {
+    let title = chapter_name(r, ch);
+    if ch == cur {
+        let (pg, n) = r.page_no_at(off);
+        format!("{title} · {}", pg_label(pg, n))
+    } else {
+        title
+    }
+}
+
+pub fn pg_label(pg: usize, n: usize) -> String {
+    format!("第 {} / {} 页", pg + 1, n.max(1))
+}
+
+/// 页脚全书页码：`x/y`，页数尚未统计出来时显示 `…`（旧版 page_label）。
+pub fn page_label(cur: Option<usize>, total: Option<usize>) -> String {
+    match (cur, total) {
+        (Some(c), Some(t)) => format!("{c}/{t}"),
+        (c, t) => format!(
+            "{}/{}",
+            c.map(|v| v.to_string()).unwrap_or_else(|| "…".to_string()),
+            t.map(|v| v.to_string()).unwrap_or_else(|| "…".to_string())
+        ),
+    }
+}
+
+/// 划线预设色：iReader 7.4 `HighLighter` 四个标记色。
+pub const HL_PRESETS: [[u8; 3]; 4] = [
+    [0xFF, 0x72, 0x00],
+    [0x56, 0xBB, 0x36],
+    [0x42, 0xA9, 0xF1],
+    [0xA4, 0x5F, 0xDF],
+];
+
+pub fn hl_color(c: [u8; 3]) -> Color {
+    Color::rgb(c[0], c[1], c[2])
+}
+
+/// 书架页里一本书的显示名。
+pub fn book_title(e: &crate::library::Entry) -> String {
+    let t = e.title.trim();
+    if t.is_empty() {
+        e.path
+            .file_stem()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| "未命名".to_string())
+    } else {
+        t.to_string()
+    }
+}
+
+pub fn human_size(b: u64) -> String {
+    if b >= 1 << 20 {
+        format!("{:.1} MB", b as f64 / (1 << 20) as f64)
+    } else if b >= 1 << 10 {
+        format!("{:.0} KB", b as f64 / (1 << 10) as f64)
+    } else {
+        format!("{b} B")
+    }
+}
+
+impl App {
+    // ---------------- 侧边目录开合 ----------------
+
+    /// 侧边目录面板宽：竖屏 `0.8875 * W`，横屏 `0.618 * W`（手册 §3.1）。
+    pub fn drawer_w(&self, w: f32, h: f32) -> f32 {
+        let k = if w > h { 0.618 } else { 0.8875 };
+        (w * k).min(w - 1.0)
+    }
+
+    /// 打开侧边目录（400ms Decelerate）。`tab` 为 None 时保留当前 tab；首次打开默认「目录」并滚到当前章。
+    pub fn drawer_open(&mut self, tab: Option<u8>) {
+        if let Some(t) = tab {
+            self.drawer_select_tab(t);
+        }
+        self.sidebar = true;
+        self.sidebar_from = self.sidebar_t;
+        self.sidebar_to = 1.0;
+        self.sidebar_t0 = self.time;
+        self.sidebar_dur = 0.4;
+        self.sidebar_anim = true;
+        self.drawer_drag = None;
+        self.drawer_scroll_to_current = true;
+        // 打开目录时收起面板 / 工具栏残留
+        self.show_panel = false;
+        self.bars_shown = false;
+    }
+
+    /// 关闭侧边目录（400ms Decelerate；带速度时按 ViewPager 公式算时长，上限 400ms）。
+    pub fn drawer_close(&mut self, vx: f32) {
+        self.sidebar = false;
+        self.sidebar_from = self.sidebar_t;
+        self.sidebar_to = 0.0;
+        self.sidebar_t0 = self.time;
+        let dur = if vx.abs() > 1.0 && self.drawer_panel_w > 1.0 {
+            let dist = self.sidebar_from * self.drawer_panel_w;
+            (1000.0 * (dist / vx.abs()) * 0.25).clamp(0.12, 0.4)
+        } else {
+            0.4
+        };
+        self.sidebar_dur = dur;
+        self.sidebar_anim = true;
+        self.drawer_drag = None;
+    }
+
+    /// 选中目录 tab（带 250ms 橡皮筋指示条动画）。
+    pub fn drawer_select_tab(&mut self, t: u8) {
+        let t = t.min(2);
+        if self.toc_tab != t {
+            self.tab_ind_from = self.toc_tab as f32;
+            self.tab_ind_to = t as f32;
+            self.tab_ind_t0 = self.time;
+            self.toc_tab = t;
+            self.toc_scroll = 0.0;
+        }
+    }
+}
+
+impl App {
+    // ---------------- 帧时钟 ----------------
+
+    /// 每帧开头推进动画与后台轮询。
+    pub fn ui_tick(&mut self, now: f64) {
+        let dt = if self.input.dt > 0.0 { self.input.dt } else { 0.016 };
+        // 无标题栏：按住左键 0.35s 不动 → 进入系统拖动窗口（长按拖动可移动窗口）
+        if let Some((t0, _, _)) = self.borderless_hold {
+            if !self.input.down || !self.settings.borderless {
+                self.borderless_hold = None;
+            } else if now - t0 >= 0.35 {
+                self.borderless_hold = None;
+                self.input.cancel(now);
+                self.press = None;
+                #[cfg(not(target_os = "android"))]
+                if let Some(w) = self.window.clone() {
+                    let _ = w.drag_window();
+                }
+                self.redraw();
+            }
+        }
+        // 面板 / 抽屉 / 工具栏
+        let goal = if self.bars_shown { 1.0 } else { 0.0 };
+        self.bars_t = approach(self.bars_t, goal, dt / 0.16);
+        let goal = if self.show_panel { 1.0 } else { 0.0 };
+        self.panel_t = approach(self.panel_t, goal, dt / 0.22);
+        // 侧边目录：400ms DecelerateInterpolator(1.0)（拖动时 sidebar_anim=false，手势直接写 sidebar_t）
+        if self.sidebar_anim {
+            let p = ((now - self.sidebar_t0) / self.sidebar_dur.max(0.05) as f64).clamp(0.0, 1.0) as f32;
+            let k = 1.0 - (1.0 - p) * (1.0 - p);
+            self.sidebar_t = self.sidebar_from + (self.sidebar_to - self.sidebar_from) * k;
+            if p >= 1.0 {
+                self.sidebar_t = self.sidebar_to;
+                self.sidebar_anim = false;
+                if self.sidebar_to <= 0.001 {
+                    self.sidebar_t = 0.0;
+                    self.drawer_drag = None;
+                }
+            }
+        }
+        // ZYTabView 指示条切换：250ms 橡皮筋（左边界 accelerate(3)，右边界 decelerate(3)）
+        if self.tab_ind_t0 >= 0.0 {
+            let p = ((now - self.tab_ind_t0) / 0.25).clamp(0.0, 1.0) as f32;
+            if p >= 1.0 {
+                self.tab_ind_from = self.tab_ind_to;
+                self.tab_ind_t0 = -1.0;
+            }
+        }
+
+        // 排版参数防抖应用
+        if self.typo_dirty && now - self.typo_at >= 0.09 {
+            self.apply_read_style();
+        }
+        // 主书架二次确认退出：延迟一点（留出提示与按键抖动缓冲）后再真正退出
+        if let Some(t) = self.quit_at {
+            if now >= t {
+                self.quit_at = None;
+                self.quit = true;
+            }
+        }
+        // 提示条过期
+        if let Some((_, t)) = &self.toast {
+            if now - *t > 1.9 {
+                self.toast = None;
+            }
+        }
+        // 进度条浮窗（跳转后带返回按钮的章节页码提示）5 秒后自动消失
+        if let Some((_, _, t0)) = self.seek_from {
+            if now - t0 > reader::SEEK_BACK_SECS + 0.05 {
+                self.seek_from = None;
+            }
+        }
+        // 阅读页：后台逐章统计全书页码（页脚 x/y），每帧 6ms 预算；完成后 pages_pending 变 false
+        // 统计完成后写入磁盘缓存（pages.txt），下次打开同一本书同一排版不再重排整本
+        if self.reading {
+            if let Some(r) = self.reader.as_mut() {
+                if r.pages_pending() {
+                    let _ = r.book_page();
+                }
+                if let Some(counts) = r.pages_counts_final() {
+                    let sig = r.pages_cache_sig();
+                    let key = self.cur_key.clone();
+                    let stale = self
+                        .pages_memo
+                        .get(&key, &sig)
+                        .map(|c| c != counts.as_slice())
+                        .unwrap_or(true);
+                    if stale {
+                        self.pages_memo.put(&key, &sig, &counts);
+                    }
+                }
+            }
+        }
+        // 书架过伸回弹（0.28s ease-out 回 0）
+        if self.shelf_over_anim {
+            let p = ((now - self.shelf_over_t0) / 0.28).clamp(0.0, 1.0) as f32;
+            self.shelf_over = self.shelf_over_from * (1.0 - ease_out(p));
+            if p >= 1.0 {
+                self.shelf_over = 0.0;
+                self.shelf_over_anim = false;
+            }
+        }
+        // 文件夹页过伸回弹（独立状态，与主书架互不干扰）
+        if self.folder_over_anim {
+            let p = ((now - self.folder_over_t0) / 0.28).clamp(0.0, 1.0) as f32;
+            self.folder_over = self.folder_over_from * (1.0 - ease_out(p));
+            if p >= 1.0 {
+                self.folder_over = 0.0;
+                self.folder_over_anim = false;
+            }
+        }
+        // 图片后台交付
+        let mut gen_new = None;
+        if let Some(r) = &mut self.renderer {
+            r.poll_images();
+            gen_new = Some(r.img_gen());
+        }
+        if let Some(g) = gen_new {
+            if g != self.prefetch_gen {
+                self.prefetch_gen = g;
+                if self.canvas_missing.is_some() {
+                    self.canvas_key = None;
+                }
+            }
+        }
+        if self.reader.is_some() {
+            if let Some(r) = &self.renderer {
+                if r.img_busy() {
+                    // 低频续帧等图落地
+                    self.next_anim = self.next_anim.min(std::time::Instant::now());
+                }
+            }
+        }
+        // 导入任务轮询
+        if let Some(imp) = &mut self.import {
+            if let Some(lib) = imp.poll(now) {
+                self.lib = lib;
+                if let Some((msg, t)) = imp.note.take() {
+                    self.toast = Some((msg, t));
+                }
+            }
+        }
+        // 点按翻页动画结束
+        if let Some(t) = &self.turn {
+            if now - t.t0 >= t.dur {
+                let dir = t.dir;
+                self.turn = None;
+                self.apply_turn(dir);
+            }
+        }
+        // 跟手翻页松手后的补完 / 回弹
+        let mut done_commit = false;
+        if let Some(d) = &mut self.drag_turn {
+            if let Some(rel) = d.release {
+                let p = ((now - rel.t0) / rel.dur).clamp(0.0, 1.0) as f32;
+                d.fx = rel.from + (rel.to - rel.from) * ease_out(p);
+                if p >= 1.0 {
+                    done_commit = rel.commit;
+                    d.release = None;
+                    if !rel.commit {
+                        d.fx = 0.0;
+                    }
+                }
+            }
+        }
+        if done_commit {
+            if let Some(d) = self.drag_turn.take() {
+                self.apply_turn(d.dir);
+            }
+        } else if self
+            .drag_turn
+            .as_ref()
+            .is_some_and(|d| d.release.is_none() && !self.input.down && self.press.is_none())
+        {
+            // 手指已离开且画布手势也已结束（release 帧由 reader_gesture 结算翻页），
+            // 不能在 release 帧的 tick 里先清掉，否则跟手翻页松手永不落地。
+            self.drag_turn = None;
+        }
+        // 上滑退出动画
+        if let Some((t0, _)) = self.exit_anim {
+            if now - t0 >= 0.22 {
+                self.exit_anim = None;
+                self.close_book();
+            }
+        }
+        // 阅读页纵向过伸松手回弹（下拉书签 / 上拉返回未达阈值）
+        if let Some((sign, t0, from)) = self.stretch_back {
+            let p = ((now - t0) / 0.16).clamp(0.0, 1.0) as f32;
+            if p >= 1.0 {
+                self.stretch_back = None;
+                if sign < 0 {
+                    self.v_drag = None;
+                } else {
+                    self.drag_down = None;
+                }
+            } else {
+                let val = from * (1.0 - ease_out(p));
+                if sign < 0 {
+                    self.v_drag = Some(val);
+                } else {
+                    self.drag_down = Some(val);
+                }
+            }
+        }
+        // 自定义排版槽位改名 / 搜索框的输入法焦点
+        let _ = &self.slot_edit;
+        // 书架长按 300ms 拿起书格进入拖拽：移动后松手＝落位（换位 / 合并文件夹 / 放入文件夹），
+        // 原地松手仍按旧行为进入编辑态。
+        if !self.reading {
+            if let Some(pr) = self.shelf_press.clone() {
+                // 编辑态里也允许再次长按拖拽（菜单和拖动解耦，互不阻塞）
+                let on_shelf = matches!(self.view, View::Shelf) && self.shelf_tab == 0;
+                let on_folder = matches!(self.view, View::Folder(_));
+                if now - pr.t0 >= 0.30 && !self.input.active_moved && (on_shelf || on_folder) && self.shelf_drag.is_none() {
+                    // 长按已触发：这次抬指不算点击（不然松手立刻把刚选中的书取消 / 退出编辑）
+                    self.shelf_lp_done = true;
+                    self.shelf_press = None;
+                    self.drag_slots.clear();
+                    // 松手 / 拖动解耦：一到 300ms 立刻弹出操作菜单（编辑顶栏 + 选中当前项），
+                    // 不等抬指；手指继续移动仍可拖拽排序 / 合并，松手落位后菜单自动收起。
+                    if on_shelf {
+                        if !self.shelf_edit {
+                            self.shelf_edit = true;
+                            self.shelf_edit_at = now;
+                            self.shelf_sel.clear();
+                            self.shelf_folder_sel = None;
+                            if let Some(fname) = &pr.folder {
+                                self.shelf_folder_sel = Some(fname.clone());
+                            } else if !pr.path.as_os_str().is_empty() {
+                                self.shelf_sel.insert(pr.path.clone());
+                            }
+                        }
+                    } else if !self.folder_edit {
+                        self.folder_edit = true;
+                        self.folder_edit_at = now;
+                        self.shelf_sel.clear();
+                        self.shelf_folder_sel = None;
+                        if !pr.path.as_os_str().is_empty() {
+                            self.shelf_sel.insert(pr.path.clone());
+                        }
+                    }
+                    let cell = pr.cell;
+                    self.shelf_drag = Some(crate::app::ShelfDrag {
+                        path: pr.path,
+                        folder: pr.folder,
+                        off_x: (pr.pos.x - cell.x).clamp(0.0, cell.w.max(1.0)),
+                        off_y: (pr.pos.y - cell.y).clamp(0.0, cell.h.max(1.0)),
+                        w: cell.w,
+                        h: cell.h,
+                        x: cell.x,
+                        y: cell.y,
+                        moved: false,
+                        start: now,
+                    });
+                    self.redraw();
+                }
+            }
+        } else {
+            self.shelf_press = None;
+            self.shelf_drag = None;
+        }
+        // 退出书架/切换页面时清理无关浮层
+        if !self.reading {
+            self.show_panel = false;
+            self.sidebar = false;
+            self.press = None;
+        }
+    }
+
+    /// 是否还需要下一帧（驱动动画 / 轮询）。
+    pub fn needs_frame(&self) -> bool {
+        if self.typo_dirty {
+            return true;
+        }
+        if (self.bars_t - if self.bars_shown { 1.0 } else { 0.0 }).abs() > 0.002 {
+            return true;
+        }
+        if self.panel_slide_anim || (self.panel_swipe_on && self.panel_swipe_axis == 2) {
+            return true;
+        }
+        if (self.panel_t - if self.show_panel { 1.0 } else { 0.0 }).abs() > 0.002 {
+            return true;
+        }
+        if (self.sidebar_t - if self.sidebar { 1.0 } else { 0.0 }).abs() > 0.002 || self.sidebar_anim || self.tab_ind_t0 >= 0.0 {
+            return true;
+        }
+        if self.turn.is_some() || self.exit_anim.is_some() || self.stretch_back.is_some() {
+            return true;
+        }
+        if self.quit_at.is_some() && !self.quit {
+            return true;
+        }
+        if self.show_search && self.search_dirty {
+            return true;
+        }
+        if self.shelf_over_anim || self.folder_over_anim || self.seek_drag.is_some() {
+            return true;
+        }
+        if self.borderless_hold.is_some() {
+            return true;
+        }
+        if matches!(self.view, View::Shelf)
+            && self.shelf_tab == 0
+            && self.shelf_drag.is_none()
+            && (self.shelf_scroll - self.shelf_scroll_target).abs() > 0.05
+        {
+            return true;
+        }
+        // 全书页码还在后台统计：继续要帧，页脚「x/y」才能从「x/…」更新成总数
+        if self.reading && self.reader.as_ref().is_some_and(|r| r.pages_pending()) {
+            return true;
+        }
+        if self
+            .drag_turn
+            .as_ref()
+            .is_some_and(|d| d.release.is_some())
+        {
+            return true;
+        }
+        if let Some((_, t)) = &self.toast {
+            if self.time - *t < 2.0 {
+                return true;
+            }
+        }
+        if let Some((_, t)) = &self.aside {
+            if self.time - *t < 0.25 {
+                return true;
+            }
+        }
+        if let Some((_, t)) = &self.zoom {
+            if self.time - *t < 0.22 {
+                return true;
+            }
+        }
+        if let Some(pr) = &self.shelf_press {
+            if self.time - pr.t0 < 0.45 {
+                return true;
+            }
+        }
+        if self.shelf_drag.is_some() {
+            return true;
+        }
+        if let Some(imp) = &self.import {
+            if imp.scanning || imp.importing {
+                return true;
+            }
+        }
+        if let Some(r) = &self.renderer {
+            if r.img_busy() {
+                return true;
+            }
+        }
+        false
+    }
+
+    // ---------------- 返回键 ----------------
+
+    pub fn handle_back(&mut self) {
+        // 优先关闭最上层的浮层。
+        if self.zoom.is_some() {
+            self.zoom = None;
+            return;
+        }
+        if self.note_edit.is_some() {
+            // 返回键等同于点浮窗外：自动保存并收起选区
+            self.commit_note();
+            return;
+        }
+        if self.menu.is_some() || self.note_peek.is_some() {
+            self.menu = None;
+            self.note_peek = None;
+            return;
+        }
+        if self.aside.is_some() {
+            self.aside = None;
+            return;
+        }
+        if self.sidebar {
+            self.sidebar = false;
+            return;
+        }
+        if self.show_panel {
+            self.show_panel = false;
+            self.typo_edit = false;
+            self.theme_edit = false;
+            self.seek_drag = None;
+            return;
+        }
+        if self.show_search {
+            self.show_search = false;
+            self.search_focus = false;
+            return;
+        }
+        if self.settings_open {
+            if self.settings_sub != 0 {
+                self.settings_sub = 0;
+                self.slot_edit = None;
+                self.settings_scroll = 0.0;
+                return;
+            }
+            self.settings_open = false;
+            if let Some(r) = &mut self.reader {
+                r.sel = None;
+                r.anchor = None;
+            }
+            return;
+        }
+        if self.reading {
+            if self.bars_shown {
+                self.bars_shown = false;
+                self.show_panel = false;
+                self.typo_edit = false;
+                self.theme_edit = false;
+                self.seek_drag = None;
+                self.seek_from = None;
+                self.drag_down = None;
+            } else {
+                self.close_book();
+            }
+            return;
+        }
+        match self.view.clone() {
+            View::Import => {
+                self.view = View::Shelf;
+                self.shelf_tap_guard = self.time + 0.38;
+                self.import = None;
+            }
+            View::Settings => {
+                if self.settings_sub != 0 {
+                    self.settings_sub = 0;
+                    self.slot_edit = None;
+                } else {
+                    self.view = View::Shelf;
+                    self.shelf_tap_guard = self.time + 0.38;
+                }
+            }
+            View::Detail(_) => {
+                self.view = View::Shelf;
+                self.shelf_tap_guard = self.time + 0.38;
+                self.detail_swipe_on = false;
+                self.detail_swipe_dx = 0.0;
+                self.detail_bg = None;
+            }
+            View::MoveTo => {
+                self.view = match self.move_back_folder.take() {
+                    Some(n) => View::Folder(n),
+                    None => {
+                        self.shelf_tap_guard = self.time + 0.38;
+                        View::Shelf
+                    }
+                };
+            }
+            View::Delete(_) | View::Sort => {
+                self.view = View::Shelf;
+                self.shelf_tap_guard = self.time + 0.38;
+            }
+            View::Folder(_) => {
+                if self.folder_rename.is_some() {
+                    self.folder_rename = None;
+                    self.folder_rename_focus = false;
+                } else if self.folder_edit {
+                    self.folder_edit = false;
+                    self.shelf_sel.clear();
+                } else {
+                    self.view = View::Shelf;
+                    self.shelf_tap_guard = self.time + 0.38;
+                    self.folder_scroll = 0.0;
+                    self.folder_over = 0.0;
+                    self.folder_over_anim = false;
+                    self.folder_bg = None;
+                    self.folder_frame = None;
+                }
+            }
+            View::Shelf => {
+                if self.shelf_edit {
+                    self.shelf_edit = false;
+                    self.shelf_sel.clear();
+                    self.shelf_folder_sel = None;
+                } else if self.shelf_tab == 1 {
+                    self.shelf_tab = 0;
+                    self.shelf_scroll = 0.0;
+                    self.shelf_scroll_target = 0.0;
+                } else {
+                    // 主书架根页面按 Home / Esc / 返回：第一次提示，2 秒内再按一次才退出程序；
+                    // 两次之间留 0.25s 抖动保护，避免按键连发 / 误触直接关掉程序。
+                    if self.quit_at.is_some() {
+                        return;
+                    }
+                    let now = self.time;
+                    if now >= self.exit_confirm_at + 0.25 && now <= self.exit_confirm_until {
+                        self.quit_at = Some(now + 0.12);
+                        self.toast("正在退出…");
+                    } else {
+                        self.exit_confirm_at = now;
+                        self.exit_confirm_until = now + 2.0;
+                        self.toast("再按一次退出程序");
+                    }
+                    self.redraw();
+                }
+            }
+        }
+    }
+
+    // ---------------- 总入口 ----------------
+
+    pub fn build_ui(&mut self, ui: &mut Ui) {
+        // 返回键：paint() 把 input 挪走后这里的 self.input 是空的，统一改在 ui.input 上读。
+        if ui.input.back {
+            self.handle_back();
+        }
+        let th = self.settings.theme();
+        let st = Style::from_theme(&th);
+        if self.reading && self.reader.is_some() {
+            if self.zoom.is_some() {
+                self.draw_zoom(ui, &st);
+            } else if self.settings_open && !self.sidebar && self.sidebar_t <= 0.001 {
+                self.draw_settings(ui, &th, &st, true);
+            } else {
+                self.draw_reader(ui, &th, &st);
+            }
+        } else {
+            match self.view.clone() {
+                View::Shelf => self.draw_shelf(ui, &st),
+                View::Import => self.draw_import(ui, &st),
+                View::Settings => self.draw_settings(ui, &th, &st, false),
+                View::Detail(p) => self.draw_detail(ui, &st, &p),
+                View::Delete(p) => self.draw_delete(ui, &st, &p),
+                View::Sort => self.draw_sort(ui, &st),
+                View::MoveTo => self.draw_move_to(ui, &st),
+                View::Folder(name) => self.draw_folder_page(ui, &st, &name),
+            }
+        }
+        self.draw_toast(ui, &st);
+        // 桌面端无标题栏：画一条可见的细边框（四边/四角可拖动缩放；顶栏中间空白可拖窗，不加任何顶部移动条）
+        #[cfg(not(target_os = "android"))]
+        if self.settings.borderless {
+            ui.stroke_round_rect(
+                Rect::new(0.5, 0.5, (ui.w - 1.0).max(1.0), (ui.h - 1.0).max(1.0)),
+                0.0,
+                1.0,
+                Color::rgba(110, 110, 112, 150),
+            );
+        }
+    }
+
+    // ---------------- 共享组件 ----------------
+
+    /// iReader 顶栏：56dp、左侧返回 48dp、标题 18sp、右侧动作图标 48dp。
+    /// 返回被点击的右侧图标（下标 0 起）。
+    pub fn top_bar(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        bg: Color,
+        fg: Color,
+        icons: &[Icon],
+    ) -> Option<usize> {
+        let w = ui.w;
+        let r = Rect::new(0.0, 0.0, w, TOP_H);
+        ui.fill_rect(r, bg);
+        let back = Rect::new(0.0, 0.0, 48.0, TOP_H);
+        if ui.icon_button(wid("top_back", 0), back, Icon::Back, fg, 22.0) {
+            self.handle_back();
+        }
+        let mut hit = None;
+        let mut right = w;
+        for (i, ic) in icons.iter().enumerate() {
+            let br = Rect::new(right - 48.0, 0.0, 48.0, TOP_H);
+            if ui.icon_button(wid("top_act", i as i64), br, *ic, fg, 22.0) {
+                hit = Some(i);
+            }
+            right -= 48.0;
+        }
+        // 标题居中，左右各给 48dp 让位
+        let max_w = (w - 48.0 * 2.0 - (icons.len() as f32) * 48.0).max(80.0);
+        let shown = ui.fit_text(title, max_w, 18.0, true);
+        ui.text_center(&shown, w * 0.5, TOP_H * 0.5, 18.0, fg, true);
+        hit
+    }
+
+    /// 不带返回键的顶栏（书架 / 我的 根页面用）。
+    pub fn root_bar(
+        &mut self,
+        ui: &mut Ui,
+        title: &str,
+        bg: Color,
+        fg: Color,
+        icons: &[Icon],
+    ) -> Option<usize> {
+        let w = ui.w;
+        let r = Rect::new(0.0, 0.0, w, TOP_H);
+        ui.fill_rect(r, bg);
+        let mut hit = None;
+        let mut right = w;
+        for (i, ic) in icons.iter().enumerate() {
+            let br = Rect::new(right - 48.0, 0.0, 48.0, TOP_H);
+            if ui.icon_button(wid("root_act", i as i64), br, *ic, fg, 22.0) {
+                hit = Some(i);
+            }
+            right -= 48.0;
+        }
+        ui.text_left(title, 16.0, TOP_H * 0.5, 20.0, fg, true);
+        hit
+    }
+
+    pub fn draw_toast(&mut self, ui: &mut Ui, _st: &Style) {
+        // 错误提示（持久，点一下消失）
+        if let Some(err) = self.error.clone() {
+            let w = (ui.w - 32.0).max(120.0);
+            let h = 56.0;
+            let r = Rect::new(16.0, ui.h - 120.0 - h, w, h);
+            ui.fill_round_rect(r, 10.0, Color::rgba(40, 40, 44, 240));
+            let shown = ui.fit_text(&err, w - 24.0, 14.0, false);
+            ui.text_left(&shown, r.x + 12.0, r.cy(), 14.0, Color::white(), false);
+            if ui.hit(wid("err_hit", 0), r).clicked {
+                self.error = None;
+            }
+            return;
+        }
+        if let Some((msg, t)) = self.toast.clone() {
+            let elapsed = self.time - t;
+            if elapsed > 1.9 {
+                self.toast = None;
+                return;
+            }
+            let a = if elapsed < 0.15 {
+                (elapsed / 0.15) as f32
+            } else if elapsed > 1.55 {
+                ((1.9 - elapsed) / 0.35).clamp(0.0, 1.0) as f32
+            } else {
+                1.0
+            };
+            let tw = ui.text_w(&msg, 14.0, false);
+            let w = (tw + 32.0).min(ui.w - 32.0);
+            let r = Rect::new((ui.w - w) * 0.5, ui.h - 130.0, w, 38.0);
+            ui.fill_round_rect(r, 19.0, Color::rgba(30, 30, 34, (215.0 * a) as u8));
+            let shown = ui.fit_text(&msg, w - 24.0, 14.0, false);
+            ui.text_left_a(&shown, r.x + 16.0, r.cy(), 14.0, Color::white(), false, a);
+        }
+    }
+
+    /// 列表拖动滚动：整片列表区域都能起手拖（包括按在行 / 按钮上）。
+    /// 子控件后注册会抢走按压归属，`ui.drag_scroll` 的 `resp.dragging` 在行上永远不成立，
+    /// 所以这里改成看指针：按下点落在列表里且已开始拖动，就按指针位移滚；滚轮照常。
+    pub(crate) fn list_scroll(&mut self, ui: &Ui, body: Rect, content_h: f32, scroll: &mut f32) {
+        let max = (content_h - body.h).max(0.0);
+        let inh = &*ui.input;
+        let in_body = |p: Pos| {
+            p.y >= body.y - 4.0 && p.y <= body.bottom() + 4.0 && p.x >= body.x - 28.0 && p.x <= body.right() + 28.0
+        };
+        if inh.down && inh.active_moved && in_body(inh.press_pos) {
+            *scroll -= inh.move_delta.1;
+        }
+        if body.contains(inh.ptr) && inh.scroll.abs() > 0.01 {
+            *scroll -= inh.scroll;
+        }
+        *scroll = scroll.clamp(0.0, max);
+    }
+
+    /// 通用全屏页面底 + 滚动辅助。
+    pub fn screen_bg(&self, ui: &mut Ui, st: &Style) {
+        ui.fill(ui.fill_color(st));
+    }
+}
+
+/// 供 `Ui` 取底色的扩展（避免在调用点重复 `Color::rgb(...)`）。
+pub trait UiFillExt {
+    fn fill_color(&self, st: &Style) -> Color;
+}
+
+impl UiFillExt for Ui<'_> {
+    fn fill_color(&self, st: &Style) -> Color {
+        // 页面底统一取比面板稍亮的底色：日间白 / 夜间近黑。
+        if st.panel.r() < 80 && st.panel.g() < 80 {
+            Color::rgb(18, 18, 20)
+        } else {
+            Color::rgb(246, 247, 248)
+        }
+    }
+}
+
+/// 标签页（顶部分段）的公共外观参数。
+pub fn tab_row(
+    ui: &mut Ui,
+    id_name: &str,
+    r: Rect,
+    labels: &[&str],
+    sel: usize,
+    st: &Style,
+) -> Option<usize> {
+    let n = labels.len().max(1) as f32;
+    let tw = r.w / n;
+    let mut out = None;
+    for (i, label) in labels.iter().enumerate() {
+        let cr = Rect::new(r.x + i as f32 * tw, r.y, tw, r.h);
+        let resp = ui.hit(wid(id_name, i as i64), cr);
+        let col = if i == sel { st.accent } else { st.text };
+        ui.text_center(label, cr.cx(), cr.cy() - 4.0, 15.0, col, i == sel);
+        if i == sel {
+            let uw = ui.text_w(label, 15.0, true).min(tw - 24.0);
+            ui.fill_round_rect(
+                Rect::new(cr.cx() - uw * 0.5, r.bottom() - 6.0, uw, 3.0),
+                1.5,
+                st.accent,
+            );
+        }
+        if resp.clicked {
+            out = Some(i);
+        }
+    }
+    out
+}
+
+/// 列表行：左侧标题 / 副标题，右侧控件区；整行可点返回点击事件。
+pub fn list_row(ui: &mut Ui, id: u64, r: Rect, title: &str, sub: &str, st: &Style) -> bool {
+    let resp = ui.hit(id, r);
+    if resp.down {
+        ui.fill_rect(r, st.press);
+    }
+    ui.text_left(title, r.x + 16.0, if sub.is_empty() { r.cy() } else { r.y + 20.0 }, 15.0, st.text, false);
+    if !sub.is_empty() {
+        let shown = ui.fit_text(sub, r.w - 32.0, 12.0, false);
+        ui.text_left(&shown, r.x + 16.0, r.y + 40.0, 12.0, st.dim, false);
+    }
+    ui.fill_rect(Rect::new(r.x + 16.0, r.bottom() - 0.5, r.w - 16.0, 0.5), st.line);
+    resp.clicked
+}
+
+/// 取一本书的章节数 / 元信息（详情页用）。
+pub fn book_info(path: &std::path::Path) -> Option<Book> {
+    Book::open(path).ok()
+}
+
+/// 章节书签列表（当前书的）。
+pub fn book_marks(app: &App) -> Vec<Bookmark> {
+    app.marks.list(&app.cur_key).to_vec()
+}
+
+/// 划线列表（当前书的）。
+pub fn book_highlights(app: &App) -> Vec<Highlight> {
+    app.notes.list(&app.cur_key).to_vec()
+}
+
+/// 在屏幕内夹住一个矩形（x 方向 / y 方向）。
+pub fn clamp_rect(r: Rect, w: f32, h: f32) -> Rect {
+    Rect::new(
+        r.x.clamp(0.0, (w - r.w).max(0.0)),
+        r.y.clamp(0.0, (h - r.h).max(0.0)),
+        r.w,
+        r.h,
+    )
+}
+
+/// 仅用于类型提示：让 `Pos` 在这个模块里被用到（工具函数签名一致）。
+pub fn within(r: Rect, p: Pos) -> bool {
+    r.contains(p)
+}
+
+/// 小号「已选」圆形勾选标记。
+pub fn check_mark(ui: &mut Ui, cx: f32, cy: f32, on: bool, accent: Color) {
+    let r = 11.0;
+    if on {
+        ui.fill_circle(cx, cy, r, accent);
+        ui.icon(Icon::Check, cx, cy, 14.0, Color::white(), 2.0);
+    } else {
+        ui.stroke_circle(cx, cy, r - 0.8, 1.6, Color::rgba(140, 140, 146, 220));
+    }
+}
+
+/// 让 `glyph` 被引用（字体度量在阅读页用）。
+pub fn _glyph_ref(_: &glyph::Fonts) {}

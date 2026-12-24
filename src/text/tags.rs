@@ -340,6 +340,8 @@ pub(crate) fn tag_info(token: &[char]) -> Option<TagInfo> {
 pub struct TransformCtx<'a> {
     /// 弹注锚点正文：`id\u{1F}回退文字`（id 为空时用回退文字）。
     pub notes: &'a mut Vec<String>,
+    /// 普通链接的 href 表（与 LINK_START 后紧跟的序号字符配对）。
+    pub links: &'a mut Vec<String>,
     /// 章节 CSS（`<style>` 块 + 外链样式表解析结果）。
     pub css: &'a css::StyleSheet,
     /// 元素祖先链（跨 `transform` 分段调用保持，`body p` 之类才能命中）。
@@ -583,6 +585,13 @@ pub fn transform(
                         out_map.push(at);
                         continue;
                     }
+                    // 普通链接闭合：先收下划线再把 LINK_END 入文本流（样式栈照常 style_close）。
+                    Some(None) => {
+                        out.push(SO_UNDER_CLOSE);
+                        out_map.push(at);
+                        out.push(LINK_END);
+                        out_map.push(at);
+                    }
                     _ => {}
                 }
             } else if !selfclose {
@@ -605,6 +614,17 @@ pub fn transform(
                     continue;
                 }
                 a_stack.push(None);
+                let href = find_attr(token, "href").unwrap_or_default().trim().to_string();
+                ctx.links.push(href);
+                let k = ctx.links.len() - 1;
+                out.push(LINK_START);
+                out_map.push(at);
+                out.push(mark_idx_char(k));
+                out_map.push(at);
+                // 链接内容统一加下划线（iReader 样式）：
+                // 由样式管线生成 deco 区间，绘制端按链接区间上蓝色。
+                out.push(SO_UNDER_OPEN);
+                out_map.push(at);
             }
         }
 

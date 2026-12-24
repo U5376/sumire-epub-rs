@@ -166,12 +166,6 @@ fn add_ui_family(
 }
 
 pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Option<&str>) {
-    // 每次安装都给字体表起一组新的内部键名：egui 的 `set_fonts` 在发现新旧定义
-    // 完全相等时会直接跳过、不重建字体。安卓切后台回来会丢掉旧的 TextureStore
-    // 并新建一个空的，字体若没重建，新存储里就永远没有字体图集纹理（egui 也不会
-    // 再发整张图集），界面文字全变成色块乱码。换了键名就保证定义必不相等。
-    static GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let gen = GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut defs = FontDefinitions::default();
     let mut seen: Vec<(fontdb::ID, String)> = Vec::new();
     let mut at = 0usize;
@@ -185,7 +179,7 @@ pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Opti
             ..Default::default()
         });
         cjk_ready = id.is_some_and(|id| crate::render::glyph::has_cjk(db, id));
-        if let Some(key) = add_ui_family(&mut defs, db, f, &format!("ui-pref-{gen}"), Some(0), &mut seen) {
+        if let Some(key) = add_ui_family(&mut defs, db, f, "ui-pref", Some(0), &mut seen) {
             defs.families
                 .entry(FontFamily::Monospace)
                 .or_default()
@@ -201,7 +195,7 @@ pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Opti
             })
             .is_some()
         }) {
-            if let Some(key) = add_ui_family(&mut defs, db, fam, &format!("ui-cjk-{gen}"), Some(at), &mut seen) {
+            if let Some(key) = add_ui_family(&mut defs, db, fam, "ui-cjk", Some(at), &mut seen) {
                 defs.families
                     .entry(FontFamily::Monospace)
                     .or_default()
@@ -211,7 +205,7 @@ pub fn install_fonts(ctx: &egui::Context, db: &fontdb::Database, preferred: Opti
         }
     }
     for (i, emoji) in EMOJI_STACK.iter().enumerate() {
-        let key = format!("ui-emoji-{i}-{gen}");
+        let key = format!("ui-emoji-{i}");
         if add_ui_family(&mut defs, db, emoji, &key, Some(at), &mut seen).is_some() {
             at += 1;
         }
@@ -381,35 +375,21 @@ fn fold_x(rect: Rect, dir: i8, p: f32) -> f32 {
 }
 
 
-/// 字体族列表（按 family 去重；用户 fonts 文件夹里的字体排最上面，其余按字母序）。
+/// 系统字体族列表（按 family 去重，优先含中日文字形的族）。
 pub fn font_families(db: &fontdb::Database) -> Vec<String> {
-    // 用户字体目录（sumire-epub-rs/fonts 等）里加载进来的字体：来源文件路径落在这些目录下。
-    let dirs = crate::settings::fonts_dirs();
-    let is_user = |f: &fontdb::FaceInfo| -> bool {
-        match &f.source {
-            fontdb::Source::File(p) => dirs.iter().any(|d| p.starts_with(d)),
-            _ => false,
-        }
-    };
-    let mut user: Vec<String> = Vec::new();
-    let mut sys: Vec<String> = Vec::new();
+    let mut v: Vec<String> = Vec::new();
     for f in db.faces() {
-        let target = if is_user(f) { &mut user } else { &mut sys };
         for (n, _lang) in &f.families {
             if n.is_empty() || n.starts_with('.') {
                 continue;
             }
-            if !target.iter().any(|x| x == n) {
-                target.push(n.clone());
+            if !v.iter().any(|x| x == n) {
+                v.push(n.clone());
             }
         }
     }
-    // 同名的族两边都有时只留用户字体这一项（用户放进去的就是想优先用/看到的那款）。
-    sys.retain(|n| !user.iter().any(|u| u == n));
-    user.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-    sys.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
-    user.extend(sys);
-    user
+    v.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()));
+    v
 }
 
 fn canvas_key(
@@ -761,7 +741,6 @@ impl App {
 
         self.settings_window(&ctx);
         self.import_window(&ctx);
-        self.delete_window(&ctx);
         self.typo_custom_popup(&ctx);
         self.note_window(&ctx);
         self.note_peek_popup(&ctx);
@@ -897,17 +876,7 @@ impl App {
                             .on_hover_text("导入书籍")
                             .clicked()
                         {
-                            // 没有存储权限时导什么都是空的：先把系统授权页拉起来。
-                            let has = crate::platform::perm::has_storage_permission();
-                            crate::debug_log(&format!("click + has_perm={has}"));
-                            if !has {
-                                crate::debug_log("request permission begin");
-                                crate::platform::perm::request_storage_permission();
-                                crate::debug_log("request permission end");
-                            }
-                            crate::debug_log("ImportUi::new begin");
                             self.import = Some(crate::importer::ImportUi::new());
-                            crate::debug_log("ImportUi::new done");
                         }
                         if !narrow {
                             ui.add_space(6.0);
@@ -1008,7 +977,7 @@ impl App {
                         });
                     } else {
                         ui.add_space(12.0);
-                        ui.label(RichText::new("点 ＋ 按路径导入 EPUB").size(12.0).weak());
+                        ui.label(RichText::new("把 EPUB 拖进窗口即可导入").size(12.0).weak());
                     }
                 });
                 ui.add_space(14.0);
@@ -1020,9 +989,9 @@ impl App {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(if narrow {
-                                "点右上角 ＋ 按路径导入 EPUB"
+                                "点右上角 ＋ 导入 EPUB"
                             } else {
-                                "点右上角 ＋，再选一个 .epub 文件"
+                                "拖入 .epub 文件即可加入书库"
                             })
                             .size(12.0)
                             .weak(),
@@ -1327,9 +1296,10 @@ impl App {
                                     self.shelf_menu = None;
                                 }
                                 Some(3) => {
-                                    // 删除会动用户的原始文件，先弹确认框让用户选「删不删文件」。
-                                    self.shelf_del = Some(path);
-                                    self.shelf_del_file = false;
+                                    if self.lib.remove(&path) {
+                                        self.covers.clear();
+                                        self.toast = Some(("已从书架删除".to_string(), now_t));
+                                    }
                                     self.shelf_menu = None;
                                 }
                                 _ => {}
@@ -1458,81 +1428,9 @@ impl App {
         }
     }
 
-    /// 删除确认框：从书架移除前问一句「要不要连磁盘上的文件一起删」。
-    /// 导入不再拷贝之后，磁盘上那个文件就是用户自己的书，默认不动它。
-    fn delete_window(&mut self, ctx: &egui::Context) {
-        let path = match self.shelf_del.clone() {
-            Some(p) => p,
-            None => return,
-        };
-        let title = self
-            .lib
-            .entries
-            .iter()
-            .find(|e| e.path == path)
-            .map(|e| e.title.clone())
-            .filter(|t| !t.is_empty())
-            .unwrap_or_else(|| {
-                path.file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default()
-            });
-        let mut confirm = false;
-        let mut cancel = false;
-        let mut open = true;
-        egui::Window::new("从书架移除")
-            .collapsible(false)
-            .resizable(false)
-            .anchor(egui::Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .open(&mut open)
-            .show(ctx, |ui| {
-                ui.set_min_width(320.0);
-                ui.label(RichText::new(&title).size(14.5).strong());
-                ui.add_space(4.0);
-                let p = path.to_string_lossy().to_string();
-                ui.add(
-                    egui::Label::new(RichText::new(&p).size(11.0).weak())
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                );
-                ui.add_space(10.0);
-                ui.checkbox(
-                    &mut self.shelf_del_file,
-                    RichText::new("同时删除磁盘上的这个文件").size(13.5),
-                );
-                ui.label(
-                    RichText::new("不勾选则只从书架移除，原始文件保持不动。")
-                        .size(11.0)
-                        .weak(),
-                );
-                ui.add_space(8.0);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui.button("移除").clicked() {
-                        confirm = true;
-                    }
-                    if ui.button("取消").clicked() {
-                        cancel = true;
-                    }
-                });
-            });
-        if confirm {
-            let err = self.lib.remove(&path, self.shelf_del_file);
-            self.covers.clear();
-            let msg = match err {
-                Some(e) => e,
-                None => "已从书架移除".to_string(),
-            };
-            self.toast = Some((msg, ctx.input(|i| i.time)));
-            self.shelf_del = None;
-            self.shelf_del_file = false;
-            self.redraw();
-        } else if cancel || !open {
-            self.shelf_del = None;
-            self.shelf_del_file = false;
-        }
-    }
-
-    /// 导入界面：左栏智能扫描候选书（可多选），右栏目录浏览（可勾散书或整夹分组导入）。
-    /// 宽屏两栏并排，手机竖屏退化成标签页。
+    /// 导入界面：左栏智能导入（勾选散书），右栏目录浏览（可整夹导入成分组）。
+    /// 两栏并排，是因为手机上「书在哪」经常说不清：左栏把常见目录里的书一次列出来，
+    /// 右栏保留一层层翻目录的老办法，找不到就自己钻进去。
     fn import_window(&mut self, ctx: &egui::Context) {
         if self.import.is_none() {
             return;
@@ -1542,30 +1440,16 @@ impl App {
         // 宽度不够就退化成「标签页 + 单栏」，一屏只放一栏。
         let screen = ctx.content_rect().size();
         let two_col = screen.x >= 620.0;
-        // 真机竖屏逻辑宽度常见只有 320~400 点：上下限按屏幕现算，别让窗口比屏幕还宽。
-        let w = (screen.x - 16.0).clamp(220.0, 820.0);
-        let h = (screen.y - 16.0).clamp(180.0, 560.0);
-        {
-            static FIRST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
-            if FIRST.swap(false, std::sync::atomic::Ordering::Relaxed) {
-                crate::debug_log(&format!(
-                    "import_window first draw screen={}x{} two_col={two_col}",
-                    screen.x, screen.y
-                ));
-            }
-        }
+        let w = (screen.x - 16.0).clamp(280.0, 820.0);
+        let h = (screen.y - 16.0).clamp(260.0, 560.0);
         let mut open = true;
         let mut busy = false;
-        let mut want_pick = false;
-        // 在导入界面里点某一本书：直接打开它（顺手关掉导入弹窗），不用先导入再回书架找。
-        let mut open_book: Option<std::path::PathBuf> = None;
         if let Some(imp) = self.import.as_mut() {
             egui::Window::new("导入书籍")
                 .order(egui::Order::Foreground)
                 .open(&mut open)
                 .collapsible(false)
                 .resizable(true)
-                .constrain_to(ctx.content_rect())
                 .default_size(vec2(w, h))
                 .show(ctx, |ui| {
                     if imp.importing {
@@ -1587,8 +1471,8 @@ impl App {
                     }
                     if two_col {
                         ui.columns(2, |cols| {
-                            import_left(&mut cols[0], imp, &mut want_pick, &mut open_book);
-                            import_right(&mut cols[1], imp, &mut open_book);
+                            import_left(&mut cols[0], imp);
+                            import_right(&mut cols[1], imp);
                         });
                     } else {
                         ui.horizontal(|ui| {
@@ -1607,40 +1491,16 @@ impl App {
                         });
                         ui.separator();
                         if imp.tab == 0 {
-                            import_left(ui, imp, &mut want_pick, &mut open_book);
+                            import_left(ui, imp);
                         } else {
-                            import_right(ui, imp, &mut open_book);
+                            import_right(ui, imp);
                         }
                     }
                 });
-            {
-                static DREW: std::sync::atomic::AtomicBool =
-                    std::sync::atomic::AtomicBool::new(false);
-                if !DREW.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    crate::debug_log("import_window first frame drawn");
-                }
-            }
             busy = imp.scanning || imp.importing;
-        }
-        // PC：系统文件对话框是阻塞调用，只在点了按钮的那一帧里跑。
-        // 支持多选，选完按「归入同一个分类」的勾选状态一起导入。
-        #[cfg(not(target_os = "android"))]
-        if want_pick {
-            if let Some(files) = pick_epubs() {
-                if let Some(imp) = self.import.as_mut() {
-                    imp.start_import_files(files);
-                }
-            }
         }
         if !open {
             self.import = None;
-        }
-        // 点书直接打开：关掉导入弹窗，进入阅读页（open_path 会自己把书登记进书库）。
-        if let Some(p) = open_book {
-            self.import = None;
-            self.open_path(&p);
-            self.redraw();
-            return;
         }
         // 扫描 / 导入都在后台线程推进，界面靠这一句轮询消息。
         if busy {
@@ -1951,9 +1811,6 @@ impl App {
             None => lanes.push((0.0, title, 1.0, pages, 1.0, marked_cur)),
         }
         let clock = clock_text();
-        // 页脚时间 / 电量是状态信息：静态阅读时 egui 不会自己出帧，这里每 10 秒
-        // 约一帧唤醒（与状态缓存同周期），分钟跳变和电量变化才会跟着刷新。
-        ctx.request_repaint_after(std::time::Duration::from_secs(10));
         let foot = match battery_text() {
             Some(b) => format!("{clock} | {b}"),
             None => clock,
@@ -6239,7 +6096,6 @@ impl App {
         w_px: f32,
         h_px: f32,
         scale: f32,
-        lazy_imgs: bool,
     ) -> Option<egui::TextureHandle> {
         let th = self.settings.theme();
         let (pre_view, pre_layout, book) = {
@@ -6268,7 +6124,7 @@ impl App {
             scale,
             highlights: &info.hl,
         };
-        renderer.async_imgs = lazy_imgs;
+        renderer.async_imgs = true;
         let pm = renderer.render(&fr, &|src| book.read_relative(info.ch, src));
         renderer.async_imgs = false;
         if renderer.take_img_missed() {
@@ -6289,13 +6145,13 @@ impl App {
     /// 优先取预渲染缓存；缓存没命中才现场渲染，并且渲染用异步插图模式，
     /// 不让一整页插图解码卡住拖动的那一帧。
     fn ensure_flip_tex(&mut self, ctx: &egui::Context, w_px: f32, h_px: f32, scale: f32) {
-        let (dir, lazy) = match &self.flip {
-            Some(f) => (f.dir, f.release.is_none()),
+        let dir = match &self.flip {
+            Some(f) => f.dir,
             None => return,
         };
         // 跳章动画：邻页就是目标章的首页（不是邻章的末页），按目标章单独取版面。
         if let Some(tc) = self.flip.as_ref().and_then(|f| f.target) {
-            self.ensure_chapter_flip_tex(ctx, tc, false, w_px, h_px, scale, lazy);
+            self.ensure_chapter_flip_tex(ctx, tc, false, w_px, h_px, scale);
             return;
         }
         let (top, range, key, hl) = {
@@ -6307,7 +6163,7 @@ impl App {
             if target < 0 || target as usize >= reader.page_count() {
                 // 本章到头了：邻页就是下一章首页 / 上一章末页，交给邻章预载版面。
                 let tc = (reader.chapter as i32 + dir as i32).max(0) as usize;
-                self.ensure_chapter_flip_tex(ctx, tc, dir < 0, w_px, h_px, scale, lazy);
+                self.ensure_chapter_flip_tex(ctx, tc, dir < 0, w_px, h_px, scale);
                 return;
             }
             let (top, range) = match reader.page_frame(target as usize) {
@@ -6365,10 +6221,7 @@ impl App {
             "flip_{}",
             FLIP_TEX_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        // `lazy` 为真（手指还压着拖动）：插图交给后台解码，缺图先返回 None 不阻塞手感。
-        // 为假（点按 / 键盘翻页已进入补完动画）：同步把插图一起画完，保证动画第一帧
-        // 邻页纹理就在手里，不会因为缺图让整屏露纸色闪白。
-        let tex = match self.render_page_tex(ctx, top, range, w_px, h_px, scale, &hl, name, lazy) {
+        let tex = match self.render_page_tex(ctx, top, range, w_px, h_px, scale, &hl, name, true) {
             Some(t) => t,
             None => {
                 // 插图在后台解码：这一帧先露纸面，图好了下一帧自动补上。
@@ -6445,7 +6298,6 @@ impl App {
         w_px: f32,
         h_px: f32,
         scale: f32,
-        lazy: bool,
     ) {
         let info = match self.chapter_page_info(target, last, scale) {
             Some(i) => i,
@@ -6467,7 +6319,7 @@ impl App {
                 return;
             }
         }
-        let tex = match self.render_chapter_page_tex(ctx, &info, w_px, h_px, scale, lazy) {
+        let tex = match self.render_chapter_page_tex(ctx, &info, w_px, h_px, scale) {
             Some(t) => t,
             None => {
                 let gen = self.renderer.as_ref().map(|r| r.img_gen()).unwrap_or(0);
@@ -6933,18 +6785,10 @@ impl App {
         };
         let neighbor = self.flip.as_ref().and_then(|f| f.tex.as_ref());
         let th = self.settings.theme();
+        let blank = Color32::from_rgb(th.bg[0], th.bg[1], th.bg[2]);
         let clip = rect.intersect(ui.clip_rect());
         let p = ui.painter().with_clip_rect(clip);
         let w = rect.width().max(1.0);
-        // 邻页纹理还没画好（后台解码插图未落地等）：先原地铺当前页，别露空白纸色。
-        // 之前缺邻页时用纸色填底，翻页动画期间整屏闪白，现在等纹理到位下一帧再翻。
-        let neighbor = match neighbor {
-            Some(t) => t,
-            None => {
-                p.image(cur.id(), rect, uv, tint);
-                return;
-            }
-        };
         // 邻页纹理尺寸与当前页可能差一两个像素（页脚行数、边距不同）：各自按自身
         // 纹素尺寸反算显示矩形。差得多才退回拉伸；差一像素也拉伸的话，光栅化
         // 认不出 1:1 映射，整页退化成逐像素双线性采样，一帧要多花上百毫秒。
@@ -6965,12 +6809,15 @@ impl App {
             // 而且动画全程文字都被半像素采样糊掉。一像素的量化在滑动中看不出来。
             let fx = (fx / unit).round() * unit;
             let nx = if dir > 0 { fx + w } else { fx - w };
-            p.image(
-                neighbor.id(),
-                fit_rect(neighbor).translate(vec2(nx, 0.0)),
-                uv,
-                Color32::WHITE,
-            );
+            match neighbor {
+                Some(t) => p.image(
+                    t.id(),
+                    fit_rect(t).translate(vec2(nx, 0.0)),
+                    uv,
+                    Color32::WHITE,
+                ),
+                None => p.rect_filled(rect.translate(vec2(nx, 0.0)), 0.0, blank),
+            };
             p.image(cur.id(), rect.translate(vec2(fx, 0.0)), uv, tint);
             return;
         }
@@ -6982,19 +6829,32 @@ impl App {
         let prog = ((-(dir as f32) * fx) / w).clamp(0.0, 1.0);
         let apex = self.flip.as_ref().map_or(0.5, |f| f.apex);
         let h = rect.height().max(1.0);
+        // 往回翻时卷的是上一页，邻页纹理没就绪就没有可卷的纸：直接铺当前页。
+        if dir < 0 && neighbor.is_none() {
+            p.image(cur.id(), rect, uv, tint);
+            return;
+        }
         // 底下那张平铺的页：往后翻时露出来的是下一页，往回翻时卷的是上一页、
         // 底下铺的是当前页（与原库 startCurl 的网格分配一致）。
         let (ctex, ctint) = if dir > 0 {
-            p.add(egui::Shape::mesh(crate::flip::flat_page(
-                neighbor.id(),
-                fit_rect(neighbor),
-                uv,
-                Color32::WHITE,
-            )));
-            (cur.id(), tint)
+            match neighbor {
+                Some(t) => {
+                    p.add(egui::Shape::mesh(crate::flip::flat_page(
+                        t.id(),
+                        fit_rect(t),
+                        uv,
+                        Color32::WHITE,
+                    )));
+                    (cur.id(), tint)
+                }
+                None => {
+                    p.rect_filled(rect, 0.0, blank);
+                    (cur.id(), tint)
+                }
+            }
         } else {
             p.image(cur.id(), rect, uv, tint);
-            (neighbor.id(), Color32::WHITE)
+            (neighbor.map_or(cur.id(), |t| t.id()), Color32::WHITE)
         };
         // 纸背背着光，夜间压得更狠一点。
         let back_tint = if th.dark {
@@ -7167,112 +7027,8 @@ impl App {
         }
     }
 
-    /// 写系统剪贴板：桌面走 egui（arboard）；安卓上 egui-winit 只有应用内兜底字符串，
-    /// 额外通过 JNI 写系统剪贴板，别的应用才粘得到。
-    fn clip_set(&self, ctx: &egui::Context, text: &str) {
-        ctx.copy_text(text.to_string());
-        #[cfg(target_os = "android")]
-        {
-            crate::platform::clip::set_text(text);
-        }
-    }
-
-    /// 读系统剪贴板（搜索框长按 / 右键菜单里的「粘贴」用）。
-    fn clip_get(&mut self) -> Option<String> {
-        #[cfg(target_os = "android")]
-        {
-            crate::platform::clip::get_text()
-        }
-        #[cfg(not(target_os = "android"))]
-        {
-            self.state.as_mut().and_then(|s| s.clipboard_text())
-        }
-    }
-
-    /// 搜索框长按 / 右键菜单的动作：0 粘贴 1 复制 2 剪切 3 全选 4 清空。
-    /// `sel` 是按下菜单那一刻的字符选区（`None` 表示没有光标状态，按「末尾」处理）。
-    fn search_edit_act(
-        &mut self,
-        ctx: &egui::Context,
-        edit_id: egui::Id,
-        act: u8,
-        sel: Option<(usize, usize)>,
-    ) {
-        use egui::text::{CCursor, CCursorRange};
-        let byte_of = |s: &str, ci: usize| -> usize {
-            s.char_indices().nth(ci).map(|(b, _)| b).unwrap_or(s.len())
-        };
-        let mut st = egui::text_edit::TextEditState::load(ctx, edit_id).unwrap_or_default();
-        let n = self.search_q.chars().count();
-        let (a, b) = sel.unwrap_or((n, n));
-        let (a, b) = (a.min(n), b.min(n));
-        let (a, b) = if a <= b { (a, b) } else { (b, a) };
-        let ba = byte_of(&self.search_q, a);
-        let bb = byte_of(&self.search_q, b);
-        let now = ctx.input(|i| i.time);
-        match act {
-            // 粘贴：替换选区；单行搜索框把换行折成空格。
-            0 => {
-                let Some(raw) = self.clip_get() else {
-                    self.toast = Some(("剪贴板里没有文字".to_string(), now));
-                    return;
-                };
-                let ins: String = raw
-                    .chars()
-                    .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
-                    .collect();
-                self.search_q.replace_range(ba..bb, &ins);
-                let caret = a + ins.chars().count();
-                st.cursor
-                    .set_char_range(Some(CCursorRange::one(CCursor::new(caret))));
-                st.store(ctx, edit_id);
-                ctx.memory_mut(|m| m.request_focus(edit_id));
-                self.search_dirty = true;
-            }
-            // 复制选中文字
-            1 => {
-                if let Some(s) = self.search_q.get(ba..bb) {
-                    let s = s.to_string();
-                    self.clip_set(ctx, &s);
-                    self.toast = Some(("已复制".to_string(), now));
-                }
-            }
-            // 剪切选中文字
-            2 => {
-                if let Some(s) = self.search_q.get(ba..bb) {
-                    let s = s.to_string();
-                    self.clip_set(ctx, &s);
-                    self.search_q.replace_range(ba..bb, "");
-                    st.cursor
-                        .set_char_range(Some(CCursorRange::one(CCursor::new(a))));
-                    st.store(ctx, edit_id);
-                    ctx.memory_mut(|m| m.request_focus(edit_id));
-                    self.search_dirty = true;
-                }
-            }
-            // 全选
-            3 => {
-                st.cursor
-                    .set_char_range(Some(CCursorRange::select_all_str(&self.search_q)));
-                st.store(ctx, edit_id);
-                ctx.memory_mut(|m| m.request_focus(edit_id));
-            }
-            // 清空
-            4 => {
-                self.search_q.clear();
-                st.cursor
-                    .set_char_range(Some(CCursorRange::one(CCursor::new(0))));
-                st.store(ctx, edit_id);
-                ctx.memory_mut(|m| m.request_focus(edit_id));
-                self.search_dirty = true;
-            }
-            _ => {}
-        }
-    }
-
     fn search_window(&mut self, ctx: &egui::Context) {
         if !self.show_search {
-            self.search_menu = None;
             return;
         }
         let chapter = self.reader.as_ref().map(|r| r.chapter);
@@ -7295,89 +7051,13 @@ impl App {
             .collapsible(false)
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
-                    let out = egui::TextEdit::singleline(&mut self.search_q)
-                        .hint_text("本章内查找")
-                        .desired_width(200.0)
-                        .show(ui);
-                    let edit_id = out.response.id;
-                    let resp = out.response.response;
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.search_q)
+                            .hint_text("本章内查找")
+                            .desired_width(200.0),
+                    );
                     if resp.changed() {
                         self.search_dirty = true;
-                    }
-                    // 安卓没有 Ctrl+V：长按（触屏）或右键（桌面）弹菜单给粘贴 / 复制 / 剪切 / 全选 / 清空。
-                    // egui 的 TextEdit 不自带菜单，这里自己画一个。
-                    if resp.long_touched() || resp.secondary_clicked() {
-                        let at = ui
-                            .ctx()
-                            .pointer_interact_pos()
-                            .unwrap_or(resp.rect.center());
-                        self.search_menu = Some(at);
-                        // 长按不会像轻点那样把焦点给输入框，这里补上，粘贴完能继续打字。
-                        ui.ctx().memory_mut(|m| m.request_focus(edit_id));
-                    }
-                    if let Some(at) = self.search_menu {
-                        // 当前选区（字符下标）：有选中文字才允许复制 / 剪切。
-                        let st = egui::text_edit::TextEditState::load(ui.ctx(), edit_id)
-                            .unwrap_or_default();
-                        let sel: Option<(usize, usize)> = st.cursor.char_range().map(|r| {
-                            let rr = r.as_sorted_char_range();
-                            (rr.start.0, rr.end.0)
-                        });
-                        let has_sel = matches!(sel, Some((a, b)) if b > a);
-                        let has_text = !self.search_q.is_empty();
-                        let mut act: Option<u8> = None;
-                        let area = egui::Area::new(egui::Id::unique("search_edit_menu"))
-                            .order(egui::Order::Foreground)
-                            .fixed_pos(at)
-                            .show(ui.ctx(), |ui| {
-                                egui::Frame::popup(ui.style()).show(ui, |ui| {
-                                    ui.set_min_width(104.0);
-                                    if ui.button("粘贴").clicked() {
-                                        act = Some(0);
-                                    }
-                                    ui.separator();
-                                    if ui
-                                        .add_enabled(has_sel, egui::Button::new("复制"))
-                                        .clicked()
-                                    {
-                                        act = Some(1);
-                                    }
-                                    if ui
-                                        .add_enabled(has_sel, egui::Button::new("剪切"))
-                                        .clicked()
-                                    {
-                                        act = Some(2);
-                                    }
-                                    if ui
-                                        .add_enabled(has_text, egui::Button::new("全选"))
-                                        .clicked()
-                                    {
-                                        act = Some(3);
-                                    }
-                                    ui.separator();
-                                    if ui
-                                        .add_enabled(has_text, egui::Button::new("清空"))
-                                        .clicked()
-                                    {
-                                        act = Some(4);
-                                    }
-                                });
-                            });
-                        let menu_rect = area.response.rect;
-                        // 点到菜单外面就收起（这一下不算菜单操作）。
-                        if act.is_none() && ui.input(|i| i.pointer.any_click()) {
-                            let inside = ui
-                                .input(|i| i.pointer.interact_pos())
-                                .map(|p| menu_rect.contains(p))
-                                .unwrap_or(false);
-                            if !inside {
-                                self.search_menu = None;
-                            }
-                        }
-                        if let Some(a) = act {
-                            self.search_menu = None;
-                            self.search_edit_act(ui.ctx(), edit_id, a, sel);
-                        }
                     }
                     if ui.button("上一处").clicked() {
                         step = -1;
@@ -7421,9 +7101,6 @@ impl App {
                 }
             });
         self.show_search = open;
-        if !open {
-            self.search_menu = None;
-        }
 
         if step != 0 && !self.search_hits.is_empty() {
             let n = self.search_hits.len();
@@ -7456,7 +7133,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let mut v = self.settings.ui_scale;
                 let resp = ui.add_sized(
-                    [ui.available_width().clamp(90.0, 190.0), 22.0],
+                    [190.0, 22.0],
                     egui::Slider::new(&mut v, UI_SCALE_MIN..=UI_SCALE_MAX).step_by(0.05),
                 );
                 if resp.dragged() || resp.is_pointer_button_down_on() {
@@ -7484,49 +7161,16 @@ impl App {
         let mut theme_pick: Option<u8> = None;
         let mut night_pick: Option<u8> = None;
         let mut night_mode_pick: Option<bool> = None;
-        let mut do_backup = false;
-        let mut do_restore: Option<std::path::PathBuf> = None;
         let cur_theme = self.settings.theme;
         let cur_night = self.settings.night;
         let cur_night_mode = self.settings.night_mode;
-        // 手机竖屏逻辑尺寸常见只有 320~400 × 530~700 点：原来固定 380 宽（比屏幕还宽）
-        // 且整列设置项没有滚动，真机上横向纵向都会顶出屏幕。宽度按屏幕收缩，
-        // 内容放进限高的纵向滚动区，窗口也不会被拖出屏幕。
-        let screen = ctx.content_rect().size();
-        let content_w = (screen.x - 48.0).clamp(232.0, 380.0);
-        let max_h = (screen.y - 64.0).max(160.0);
         egui::Window::new("设置")
             .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .constrain_to(ctx.content_rect())
             .show(ctx, |ui| {
-                ui.set_min_width(content_w);
-                ui.set_max_width(content_w);
-                egui::ScrollArea::vertical()
-                    .id_salt("settings_scroll")
-                    .auto_shrink([false, true])
-                    .max_height(max_h)
-                    .show(ui, |ui| {
-                ui.set_min_width(content_w);
-                ui.set_max_width(content_w);
-                // 安卓：没授予「所有文件访问」时，导入 / 备份 / 字体目录都用不了，给个入口手动去授权。
-                if !crate::platform::perm::has_storage_permission() {
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(
-                                "未授予「所有文件访问」权限：导入书籍、数据备份、字体目录都需要它",
-                            )
-                            .size(11.5)
-                            .color(Color32::from_rgb(210, 120, 60)),
-                        );
-                        if ui.small_button("去授权").clicked() {
-                            crate::platform::perm::request_storage_permission();
-                        }
-                    });
-                    ui.separator();
-                }
+                ui.set_min_width(380.0);
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("日间主题").size(13.5));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7544,7 +7188,7 @@ impl App {
                         };
                         egui::ComboBox::from_id_salt("day_theme_pick")
                             .selected_text(day_name)
-                            .width((ui.available_width() - 4.0).clamp(88.0, 140.0))
+                            .width(140.0)
                             .show_ui(ui, |ui| {
                                 for (i, t) in theme::DAY.iter().enumerate() {
                                     let on = cur_theme as usize == i;
@@ -7565,7 +7209,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("night_theme_pick")
                             .selected_text(theme::night(cur_night).name)
-                            .width((ui.available_width() - 4.0).clamp(88.0, 140.0))
+                            .width(140.0)
                             .show_ui(ui, |ui| {
                                 for (i, t) in theme::NIGHT.iter().enumerate() {
                                     let on = cur_night as usize == i;
@@ -7607,7 +7251,7 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         egui::ComboBox::from_id_salt("font_pick")
                             .selected_text(cur)
-                            .width((ui.available_width() - 4.0).clamp(108.0, 200.0))
+                            .width(200.0)
                             .show_ui(ui, |ui| {
                                 if ui
                                     .selectable_label(self.settings.font.is_empty(), "自动")
@@ -7633,8 +7277,7 @@ impl App {
                         }
                     }
                 });
-                // 自定义字体说明：字体文件放在用户可见的 fonts 目录下，重启后出现在上面列表里。
-                let font_dir = crate::settings::user_fonts_dir();
+                // 自定义字体说明：字体文件放在 data_dir/fonts 下，重启后出现在上面列表里。
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("把 .ttf / .otf / .ttc 放进 fonts 文件夹即可选用；选中后只用这一款字体")
@@ -7642,24 +7285,11 @@ impl App {
                             .weak(),
                     );
                     if ui.small_button("复制路径").clicked() {
-                        // 安卓上是 /storage/emulated/0/sumire-epub-rs/fonts，文件管理器里能直接打开；
-                        // 应用私有目录在手机上不 root 进不去。
-                        ctx.copy_text(font_dir.to_string_lossy().to_string());
-                        self.toast = Some((
-                            format!("字体目录已复制：{}", font_dir.display()),
-                            ctx.input(|i| i.time),
-                        ));
+                        let dir = crate::settings::fonts_dir();
+                        ctx.copy_text(dir.to_string_lossy().to_string());
+                        self.toast = Some(("字体目录已复制到剪贴板".to_string(), ctx.input(|i| i.time)));
                     }
                 });
-                // 直接把真实路径显示出来（安卓上太长，单独一行可换行）。
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("字体目录：{}", font_dir.display()))
-                            .size(10.5)
-                            .weak(),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Wrap),
-                );
                 changed |= slider_row(
                     ui,
                     "字号",
@@ -7752,63 +7382,6 @@ impl App {
                     changed = true;
                 }
                 ui.separator();
-                // 数据备份：设置 / 进度 / 书签 / 笔记 / 书库清单 / 封面 / 字体。
-                // 书本体不在备份里——导入不拷贝，书一直在用户自己的目录中。
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("数据备份").size(13.5));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button("立即备份").clicked() {
-                            do_backup = true;
-                        }
-                    });
-                });
-                // 目录列表缓存一次就够：设置窗口开着时不该每帧读盘。
-                if self.backups.is_none() {
-                    self.backups = Some(crate::settings::backups());
-                }
-                let list = self.backups.clone().unwrap_or_default();
-                if list.is_empty() {
-                    ui.label(RichText::new("还没有备份").size(11.0).weak());
-                } else {
-                    egui::ScrollArea::vertical().max_height(104.0).show(ui, |ui| {
-                        for (name, dir) in &list {
-                            ui.horizontal(|ui| {
-                                let when = name
-                                    .parse::<u64>()
-                                    .map(date_text)
-                                    .unwrap_or_else(|_| name.clone());
-                                ui.label(RichText::new(when).size(12.0));
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if ui.small_button("还原").clicked() {
-                                        do_restore = Some(dir.clone());
-                                    }
-                                });
-                            });
-                        }
-                    });
-                }
-                let backup_dir = crate::settings::backup_root();
-                ui.horizontal_wrapped(|ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(format!(
-                                "备份目录：{}",
-                                backup_dir.to_string_lossy()
-                            ))
-                            .size(10.5)
-                            .weak(),
-                        )
-                        .wrap_mode(egui::TextWrapMode::Wrap),
-                    );
-                    if ui.small_button("复制").clicked() {
-                        ctx.copy_text(backup_dir.to_string_lossy().to_string());
-                        self.toast = Some((
-                            format!("备份目录已复制：{}", backup_dir.to_string_lossy()),
-                            ctx.input(|i| i.time),
-                        ));
-                    }
-                });
-                ui.separator();
                 egui::CollapsingHeader::new(RichText::new("快捷键").size(13.5)).show(ui, |ui| {
                     for (k, v) in [
                         ("← / →、PageUp / PageDown、↑ / ↓", "上一页 / 下一页"),
@@ -7826,50 +7399,8 @@ impl App {
                         });
                     }
                 });
-                    });
             });
         self.show_settings = open;
-
-        if do_backup {
-            match crate::settings::backup_now() {
-                Ok(dir) => {
-                    self.backups = None;
-                    self.toast = Some((
-                        format!("已备份到 {}", dir.to_string_lossy()),
-                        ctx.input(|i| i.time),
-                    ));
-                }
-                Err(e) => self.error = Some(e),
-            }
-        }
-        if let Some(dir) = do_restore {
-            match crate::settings::restore_from(&dir) {
-                Ok(()) => {
-                    // 还原完必须把内存里的这份设置 / 进度 / 书库也换掉，否则界面还是旧数据，
-                    // 下一次保存又会把刚还原的东西覆盖回去。
-                    self.backups = None;
-                    self.settings = crate::settings::Settings::load();
-                    self.progress = crate::settings::Progress::load();
-                    self.marks = crate::settings::Bookmarks::load();
-                    self.notes = crate::settings::Highlights::load();
-                    let (tx, rx) = std::sync::mpsc::channel();
-                    std::thread::spawn(move || {
-                        let _ = tx.send(crate::library::Library::scan());
-                    });
-                    self.lib_rx = Some(rx);
-                    self.covers.clear();
-                    self.canvas_key = None;
-                    self.panel_page = self.settings.panel_page.min(2) as usize;
-                    self.apply_read_style();
-                    self.redraw();
-                    self.toast = Some((
-                        format!("已从备份还原：{}", dir.to_string_lossy()),
-                        ctx.input(|i| i.time),
-                    ));
-                }
-                Err(e) => self.error = Some(e),
-            }
-        }
 
         if let Some(idx) = theme_pick {
             if idx != self.settings.theme {
@@ -7940,16 +7471,13 @@ impl App {
         let mut apply: Option<usize> = None;
         let mut clear: Option<usize> = None;
         let mut reset = false;
-        let popup_w = (ctx.content_rect().size().x - 48.0).clamp(232.0, 380.0);
         egui::Window::new("自定义排版")
             .order(egui::Order::Foreground)
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
-            .constrain_to(ctx.content_rect())
             .show(ctx, |ui| {
-                ui.set_min_width(popup_w);
-                ui.set_max_width(popup_w);
+                ui.set_min_width(380.0);
                 changed |= typo_slider_row(
                     ui,
                     "行距",
@@ -8877,11 +8405,7 @@ fn clock_text() -> String {
         }
         format!("{:02}:{:02}", t.hour, t.minute)
     }
-    #[cfg(target_os = "android")]
-    {
-        crate::platform::status::clock_text()
-    }
-    #[cfg(not(any(windows, target_os = "android")))]
+    #[cfg(not(windows))]
     {
         String::new()
     }
@@ -8923,11 +8447,7 @@ fn battery_text() -> Option<String> {
         }
         None
     }
-    #[cfg(target_os = "android")]
-    {
-        crate::platform::status::battery_text()
-    }
-    #[cfg(not(any(windows, target_os = "android")))]
+    #[cfg(not(windows))]
     {
         None
     }
@@ -9293,26 +8813,15 @@ fn date_text(secs: u64) -> String {
     )
 }
 
-
+/// 勾选框状态取反：勾上就取消，没勾就加入。
 fn toggle_set(set: &mut std::collections::HashSet<std::path::PathBuf>, p: &std::path::Path) {
     if !set.remove(p) {
         set.insert(p.to_path_buf());
     }
 }
 
-/// 导入界面左栏：智能导入的候选书，勾选后一次性导入。
-///
-/// 候选来源在 `importer::scan_smart` 里分流：安卓先查系统媒体索引（一次 ContentResolver
-/// 查询，不扫盘），拿不到才退回白名单目录的限量扫描。
-///
-/// `want_pick` 只置位不弹框：系统文件对话框是阻塞调用，必须在窗口闭包外面跑，
-/// 否则会在 egui 的 UI 线程里再进一次事件循环。
-fn import_left(
-    ui: &mut egui::Ui,
-    imp: &mut crate::importer::ImportUi,
-    want_pick: &mut bool,
-    open_book: &mut Option<std::path::PathBuf>,
-) {
+/// 导入界面左栏：智能扫描出来的候选书，勾选后一次性导入（不分组）。
+fn import_left(ui: &mut egui::Ui, imp: &mut crate::importer::ImportUi) {
     use crate::importer::ImportSort;
     ui.horizontal(|ui| {
         ui.label(RichText::new("智能导入").size(14.0).strong());
@@ -9321,10 +8830,6 @@ fn import_left(
                 ui.spinner();
             } else if ui.button("重新扫描").clicked() {
                 imp.rescan();
-            }
-            // 桌面才有可用的原生多选对话框；安卓上这个分支不会执行，按钮也不会画出来。
-            if !cfg!(target_os = "android") && ui.button("选择文件").clicked() {
-                *want_pick = true;
             }
         });
     });
@@ -9349,7 +8854,7 @@ fn import_left(
         );
     });
     ui.separator();
-    let h = (ui.available_height() - 74.0).max(120.0);
+    let h = (ui.available_height() - 44.0).max(120.0);
     let mut toggles: Vec<std::path::PathBuf> = Vec::new();
     egui::ScrollArea::vertical()
         .id_salt("import_left_list")
@@ -9359,7 +8864,7 @@ fn import_left(
             if imp.found.is_empty() && !imp.scanning {
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("常见目录里没找到 EPUB：用「目录浏览」翻一翻，或把书放进应用目录")
+                    RichText::new("常见目录里没找到 EPUB：用右侧目录浏览翻一翻")
                         .size(12.0)
                         .weak(),
                 );
@@ -9371,18 +8876,7 @@ fn import_left(
                         toggles.push(f.path.clone());
                     }
                     ui.vertical(|ui| {
-                        // 书名可点：直接在阅读页打开这本书（不勾选也能点，勾选只是为批量导入）。
-                        if ui
-                            .add(
-                                egui::Label::new(RichText::new(f.name()).size(13.0))
-                                    .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text("点击直接打开")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            *open_book = Some(f.path.clone());
-                        }
+                        ui.label(RichText::new(f.name()).size(13.0));
                         ui.label(
                             RichText::new(format!(
                                 "{} · {:.1} MB · {}",
@@ -9401,16 +8895,6 @@ fn import_left(
         toggle_set(&mut imp.sel, &p);
     }
     ui.separator();
-    ui.horizontal(|ui| {
-        ui.checkbox(&mut imp.group_files, RichText::new("归入同一分类").size(12.0));
-        if imp.group_files {
-            ui.add(
-                egui::TextEdit::singleline(&mut imp.group)
-                    .hint_text("分类名")
-                    .desired_width(96.0),
-            );
-        }
-    });
     ui.horizontal(|ui| {
         if ui.button("全选").clicked() {
             for f in &imp.found {
@@ -9435,7 +8919,12 @@ fn import_left(
                 )
                 .clicked()
             {
-                let books = imp.selected_books();
+                let books: Vec<std::path::PathBuf> = imp
+                    .found
+                    .iter()
+                    .filter(|f| imp.sel.contains(&f.path))
+                    .map(|f| f.path.clone())
+                    .collect();
                 imp.start_import_files(books);
             }
         });
@@ -9443,11 +8932,7 @@ fn import_left(
 }
 
 /// 导入界面右栏：一层层翻目录，既能勾散书导入，也能把整个文件夹作为分组导入。
-fn import_right(
-    ui: &mut egui::Ui,
-    imp: &mut crate::importer::ImportUi,
-    open_book: &mut Option<std::path::PathBuf>,
-) {
+fn import_right(ui: &mut egui::Ui, imp: &mut crate::importer::ImportUi) {
     ui.horizontal(|ui| {
         ui.label(RichText::new("目录浏览").size(14.0).strong());
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -9494,17 +8979,7 @@ fn import_right(
                         toggles.push(f.path.clone());
                     }
                     ui.vertical(|ui| {
-                        if ui
-                            .add(
-                                egui::Label::new(RichText::new(f.name()).size(12.5))
-                                    .sense(egui::Sense::click()),
-                            )
-                            .on_hover_text("点击直接打开")
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .clicked()
-                        {
-                            *open_book = Some(f.path.clone());
-                        }
+                        ui.label(RichText::new(f.name()).size(12.5));
                         ui.label(
                             RichText::new(format!(
                                 "{:.1} MB · {}",
@@ -9535,11 +9010,7 @@ fn import_right(
     ui.separator();
     ui.horizontal(|ui| {
         ui.label(RichText::new("分组名").size(12.0).weak());
-        ui.add(
-            egui::TextEdit::singleline(&mut imp.group)
-                .hint_text("分类名")
-                .desired_width(110.0),
-        );
+        ui.add(egui::TextEdit::singleline(&mut imp.group).desired_width(110.0));
     });
     ui.horizontal(|ui| {
         let importing = imp.importing;
@@ -9573,20 +9044,6 @@ fn import_right(
             imp.start_import_files(books);
         }
     });
-}
-
-/// 系统文件对话框里多选 EPUB（PC 专用，安卓没有可用的原生对话框）。
-#[cfg(not(target_os = "android"))]
-fn pick_epubs() -> Option<Vec<std::path::PathBuf>> {
-    let v = rfd::FileDialog::new()
-        .set_title("选择 EPUB（可多选）")
-        .add_filter("EPUB", &["epub"])
-        .pick_files()?;
-    if v.is_empty() {
-        None
-    } else {
-        Some(v)
-    }
 }
 
 fn page_label(cur: Option<usize>, total: Option<usize>) -> String {

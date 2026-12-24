@@ -8,7 +8,8 @@ use std::sync::Arc;
 
 use crate::epub::Book;
 use crate::layout::{BoxKind, InlineBox, Layout, LayoutEngine, StyleMap};
-use crate::text::{self, ReaderView, IMG_MARK};
+use crate::text::{self, IMG_MARK};
+pub use crate::text::ReaderView;
 
 /// 默认左右页边距（逻辑像素）。文本到页边的距离是排版属性，取固定值：
 /// iReader 的 `Padding` + `Margin` 是按设备屏幕宽度归一化的（phone35 0.18、
@@ -1113,6 +1114,53 @@ impl Reader {
         (title, cur, total_out)
     }
 
+    /// 任意书签位置的全书页码与全书百分比（书签列表显示「第 N 页 · xx.x%」用）。
+    /// 当前章用现成排版精确换算；其它章按需排一次版（调用方缓存结果，避免每帧重算）。
+    pub fn loc_page_pct(&mut self, ch: usize, off: usize) -> (Option<usize>, Option<usize>, Option<f32>) {
+        self.ensure_all_pages();
+        let n = self.book.chapters.len();
+        if n == 0 || ch >= n {
+            return (None, None, None);
+        }
+        let local = if ch == self.chapter {
+            self.page_no_at(off).0
+        } else {
+            let Some(source) = self.book.chapter_source(ch) else {
+                return (None, None, None);
+            };
+            let sheet = self.chapter_css(ch, &source);
+            let view = text::build_reader_view_with_indent(&source, &sheet, self.indent);
+            let lay = self.layout_view(&view);
+            let last = view.text.len().saturating_sub(1);
+            let y = lay.offset_y(off.min(last));
+            let p = lay.page_of_y(y, self.h, self.pad_y()) + 1;
+            p.min(self.page_counts.get(&ch).copied().unwrap_or(1).max(1))
+        };
+        let mut before = 0usize;
+        let mut before_ok = true;
+        for i in 0..ch {
+            match self.page_counts.get(&i).copied() {
+                Some(p) => before += p,
+                None => before_ok = false,
+            }
+        }
+        let mut total = 0usize;
+        let mut complete = true;
+        for i in 0..n {
+            match self.page_counts.get(&i).copied() {
+                Some(p) => total += p,
+                None => complete = false,
+            }
+        }
+        let global = before_ok.then_some(before + local);
+        let total_out = (complete && total > 0).then_some(total);
+        let pct = match (global, total_out) {
+            (Some(g), Some(t)) => Some((g as f32 / t as f32 * 100.0).clamp(0.0, 100.0)),
+            _ => None,
+        };
+        (global, total_out, pct)
+    }
+
     /// 全书阅读进度（按实时排版页数加权，跨章连续）。
     pub fn book_percent(&mut self) -> f32 {
         self.ensure_all_pages();
@@ -1187,6 +1235,43 @@ impl Reader {
         self.pages_sig != Some(sig)
     }
 
+    /// 全书页码缓存的排版签名（视口 / 行距 / 段距 / 边距 / 缩进 / 字体度量）。
+    pub fn pages_cache_sig(&self) -> String {
+        format!("{:016x}", self.layout_sig())
+    }
+
+    /// 恢复缓存的全书页数：签名与章节数都对上才认；命中即视为统计完成，
+    /// 不再重排整本（只以当前章真实页数校正当前章）。
+    pub fn restore_pages(&mut self, sig: &str, counts: &[usize]) -> bool {
+        if sig != self.pages_cache_sig() || counts.len() != self.book.chapters.len() {
+            return false;
+        }
+        self.page_counts.clear();
+        for (i, &c) in counts.iter().enumerate() {
+            self.page_counts.insert(i, c.max(1));
+        }
+        self.page_counts.insert(
+            self.chapter,
+            self.layout.page_tops(self.h, self.pad_y()).len().max(1),
+        );
+        self.pages_sig = Some((self.w.to_bits(), self.h.to_bits(), self.spacing.to_bits()));
+        self.pages_scan = None;
+        true
+    }
+
+    /// 全书页数统计完成后交出各章页数（尚未完成返回 None）。
+    pub fn pages_counts_final(&self) -> Option<Vec<usize>> {
+        if self.pages_pending() {
+            return None;
+        }
+        let n = self.book.chapters.len();
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            out.push(self.page_counts.get(&i).copied().unwrap_or(1).max(1));
+        }
+        Some(out)
+    }
+
     /// 拖动进度条排队的跳页是否已经落地（进度条滑钮据此交还真实进度）。
     pub fn seek_settled(&self) -> bool {
         self.seek_pending.is_none()
@@ -1202,7 +1287,7 @@ impl Reader {
     }
 
     pub fn zone_at(&self, x: f32) -> Zone {
-        let hw = (self.w * self.zone.clamp(0.03, 0.45)).max(8.0);
+        let hw = (self.w * self.zone.clamp(0.03, 0.50)).max(8.0);
         if x < hw {
             Zone::Left
         } else if x > self.w - hw {
@@ -1230,11 +1315,23 @@ impl Reader {
     }
 
     /// 本章当前页是否已有书签。
+    /// 按行区间归属判定（而不是偏移闭区间）：相邻页边界处上一页行尾偏移可能等于下一页行首，
+    /// 用 `<= end` 会把下一页的书签同时算到上一页，出现角标横跨两页。
     pub fn page_marked(&self, marks: &[crate::settings::Bookmark]) -> bool {
-        let (s, e) = self.page_offsets();
-        marks
-            .iter()
-            .any(|m| m.chapter == self.chapter && m.offset >= s && m.offset <= e.max(s))
+        let ranges = self.layout.page_line_ranges(self.h, self.pad_y());
+        let Some(&(a, b)) = ranges.get(self.page.min(ranges.len().saturating_sub(1))) else {
+            return false;
+        };
+        if b <= a {
+            return false;
+        }
+        marks.iter().any(|m| {
+            m.chapter == self.chapter
+                && self
+                    .layout
+                    .line_of_offset(m.offset)
+                    .is_some_and(|li| li >= a && li < b)
+        })
     }
 
     /// 邻页是否已有书签：翻页动画里角标跟着页面一起走，落位时不再突然跳出。
@@ -1281,10 +1378,13 @@ impl Reader {
             _ => return false,
         };
         let s = layout.lines.get(a).map(|l| l.start).unwrap_or(0);
-        let e = layout.lines.get(b).map(|l| l.end).unwrap_or(s);
-        marks
-            .iter()
-            .any(|m| m.chapter == ch && m.offset >= s && m.offset <= e.max(s))
+        let _ = s;
+        marks.iter().any(|m| {
+            m.chapter == ch
+                && layout
+                    .line_of_offset(m.offset)
+                    .is_some_and(|li| li >= a && li < b)
+        })
     }
 
     pub fn offset_at(&self, x: f32, y: f32) -> usize {
@@ -1351,6 +1451,11 @@ impl Reader {
             return None;
         }
         let (x, y) = (p.x, p.y);
+        // 图片长按放大：图片不是文字，先判图片命中（否则 hit_at 失败会直接吞掉长按）
+        if self.image_at(x, y).is_some() {
+            self.press.as_mut()?.long = true;
+            return Some((x, y));
+        }
         // 严格命中：长按落在行尾余白 / 空行 / 页边留白上时什么都不做，
         // 否则整行只有头几个字也能在后面的空白处唤出划线浮窗。
         // 命中失败时不算长按，后续拖动 / 轻点照常按手势处理。
@@ -2418,6 +2523,44 @@ mod tests {
         r.set_viewport(520.0, 720.0);
         r.jump_to(ch, off);
         check(&r, off, "重绘后跳转");
+    }
+
+    /// 书签角标只能属于一页：书签记在页首，相邻页边界不能因为上一页行尾偏移 == 下一页行首
+    /// 而同时命中两页（旧闭区间口径的横跨两页 bug）。
+    #[test]
+    fn bookmark_marker_belongs_to_single_page() {
+        let mut r = match reader_of(BOOK, 600.0, 800.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let ranges = r.layout.page_line_ranges(r.h, r.pad_y());
+        if ranges.len() < 2 {
+            return;
+        }
+        let ch = r.chapter;
+        for pg in 1..ranges.len().min(4) {
+            let (a, b) = ranges[pg];
+            if b <= a {
+                continue;
+            }
+            let off = r.layout.lines[a].start;
+            let marks = vec![crate::settings::Bookmark {
+                chapter: ch,
+                offset: off,
+                label: String::new(),
+                date: String::new(),
+            }];
+            r.page = pg;
+            assert!(r.page_marked(&marks), "第 {pg} 页应显示自己的书签");
+            if pg > 0 {
+                r.page = pg - 1;
+                assert!(!r.page_marked(&marks), "第 {} 页不应沾到第 {pg} 页的书签", pg - 1);
+            }
+            if pg + 1 < ranges.len() {
+                r.page = pg + 1;
+                assert!(!r.page_marked(&marks), "第 {} 页不应沾到第 {pg} 页的书签", pg + 1);
+            }
+        }
     }
 
     /// 全书页码：本章与前序章节统计完成后，当前页落在 [1, total] 内且随翻页递增。

@@ -5,7 +5,6 @@ pub mod app;
 pub mod budget;
 pub mod cli;
 pub mod epub;
-pub mod flip;
 pub mod importer;
 pub mod layout;
 pub mod library;
@@ -15,6 +14,7 @@ pub mod reader;
 pub mod render;
 pub mod settings;
 pub mod text;
+pub mod ui;
 
 /// 诊断用的堆计数分配器：`SUMIRE_MEM=1` 时统计存活字节数与峰值。
 /// 关掉时每次分配只多一次 relaxed 读，不会和计数原子抢同一条缓存行。

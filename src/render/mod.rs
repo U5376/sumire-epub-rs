@@ -1,6 +1,7 @@
 //! 页面合成：把 `Layout` 画进 `tiny_skia::Pixmap`（SPEC §7.1 的合成顺序）。
 
 pub mod glyph;
+pub mod peel;
 pub mod prefetch;
 pub mod theme;
 
@@ -737,15 +738,15 @@ pub fn hl_color_for(th: &theme::Theme, base: [u8; 3]) -> [u8; 3] {
 /// 行距压紧、划线被收回贴住字脚时空档不够，标记整体下移到上缘贴住字脚为止
 /// （宁可吊在线的下方，也不顶进本行字形）。尺寸固定，不因下行是注音或空档变窄而收窄。
 /// 绘制端与命中测试共用同一套几何，避免点不中。
-pub const NOTE_BADGE_W: f32 = 25.0;
-pub const NOTE_BADGE_H: f32 = 11.0;
+pub const NOTE_BADGE_W: f32 = 30.0;
+pub const NOTE_BADGE_H: f32 = 15.0;
 /// 标记里三个点的半径与点间距，按标记高度的比例给：改标记高度时点阵等比跟随。
 /// 原版量出来是点径 2.7dip、点距 4.7dip（比例 0.12 / 0.425），缩在 11 高的胶囊里
 /// 偏小偏挤，看着像糊成一团；这里放大到点径约 3.7、点距约 6.0，三点分明、留白匀称。
-pub const NOTE_BADGE_DOT_R: f32 = 0.17;
-pub const NOTE_BADGE_DOT_STEP: f32 = 0.55;
+pub const NOTE_BADGE_DOT_R: f32 = 0.15;
+pub const NOTE_BADGE_DOT_STEP: f32 = 0.42;
 /// 标记四角的圆角半径（未缩放排版像素）：原版 2dip，收得很轻。
-pub const NOTE_BADGE_RADIUS: f32 = 2.0;
+pub const NOTE_BADGE_RADIUS: f32 = 3.0;
 
 /// 波浪 / 点线两种划线样式与直线同粗：笔宽直接用划线粗细 `t`，
 /// 振幅与点径按 `t` 的比例给，改划线粗细时三种样式一起变，不会一个粗一个细。
@@ -1249,6 +1250,66 @@ impl Renderer {
         // 否则邻页那一行的划线会跟着坐标落到页底留白带（甚至压进底栏）里。
         let vis_offsets = visible_offsets(fr, visible.0, visible.1);
 
+        self.draw_highlights(&mut pm, fr);
+
+
+        let t_draw = std::time::Instant::now();
+        self.draw_images(&mut pm, fr, visible.0, visible.1, load);
+        let t_img = t_draw.elapsed();
+        let t_rules = std::time::Instant::now();
+        self.draw_rules(&mut pm, fr, visible.0, visible.1);
+        let t_r = t_rules.elapsed();
+        let t_text0 = std::time::Instant::now();
+        self.draw_text(&mut pm, fr, visible.0, visible.1);
+        let t_t = t_text0.elapsed();
+        let t_base0 = std::time::Instant::now();
+        self.draw_base(&mut pm, fr, visible.0, visible.1, load);
+        let t_b = t_base0.elapsed();
+        let t_rt0 = std::time::Instant::now();
+        self.draw_rt(&mut pm, fr, visible.0, visible.1);
+        let t_rt = t_rt0.elapsed();
+        let t_em0 = std::time::Instant::now();
+        self.draw_emph(&mut pm, fr, visible.0, visible.1);
+        let t_em = t_em0.elapsed();
+        let t_de0 = std::time::Instant::now();
+        self.draw_deco(&mut pm, fr, visible.0, visible.1);
+        let t_de = t_de0.elapsed();
+        let total = t_draw.elapsed();
+        if std::env::var_os("SUMIRE_TRACE").is_some() && total.as_millis() >= 8 {
+            eprintln!(
+                "page {}x{} lines={}..{} img={:.1} rules={:.1} text={:.1} base={:.1} rt={:.1} emph={:.1} deco={:.1} total={:.1}ms",
+                pw,
+                ph,
+                visible.0,
+                visible.1,
+                t_img.as_secs_f64() * 1000.0,
+                t_r.as_secs_f64() * 1000.0,
+                t_t.as_secs_f64() * 1000.0,
+                t_b.as_secs_f64() * 1000.0,
+                t_rt.as_secs_f64() * 1000.0,
+                t_em.as_secs_f64() * 1000.0,
+                t_de.as_secs_f64() * 1000.0,
+                total.as_secs_f64() * 1000.0
+            );
+        }
+        pm
+    }
+
+    /// 在已有底图（不含划线的页面渲染结果）上补画划线与选区高亮。
+    /// 切换划线颜色 / 样式时只需走这里，不必重排版重画整页文字。
+    pub fn draw_highlights(&self, pm: &mut Pixmap, fr: &Frame) {
+        let s = if fr.scale > 0.25 { fr.scale } else { 1.0 };
+        let scroll = fr.scroll;
+        let visible = match fr.page {
+            Some(r) => r,
+            None => fr
+                .layout
+                .visible_range(scroll, scroll + fr.height as f32),
+        };
+        if visible.1 < visible.0 || fr.layout.lines().is_empty() {
+            return;
+        }
+        let vis_offsets = visible_offsets(fr, visible.0, visible.1);
         if !fr.highlights.is_empty() {
             let mut paint = Paint::default();
             paint.anti_alias = true;
@@ -1356,9 +1417,9 @@ impl Renderer {
                         ..Paint::default()
                     };
                     dot.set_color(if luma > 0.72 {
-                        Color::from_rgba8(70, 70, 70, 255)
+                        Color::from_rgba8(40, 40, 40, 255)
                     } else {
-                        Color::from_rgba8(0xF6, 0xF6, 0xF6, 255)
+                        Color::from_rgba8(0xFF, 0xFF, 0xFF, 255)
                     });
                     let dr = (bh * NOTE_BADGE_DOT_R).max(0.7);
                     // 点距放大后，极短划线的小胶囊可能装不下三点：按胶囊实际宽度
@@ -1406,47 +1467,6 @@ impl Renderer {
                 }
             }
         }
-
-        let t_draw = std::time::Instant::now();
-        self.draw_images(&mut pm, fr, visible.0, visible.1, load);
-        let t_img = t_draw.elapsed();
-        let t_rules = std::time::Instant::now();
-        self.draw_rules(&mut pm, fr, visible.0, visible.1);
-        let t_r = t_rules.elapsed();
-        let t_text0 = std::time::Instant::now();
-        self.draw_text(&mut pm, fr, visible.0, visible.1);
-        let t_t = t_text0.elapsed();
-        let t_base0 = std::time::Instant::now();
-        self.draw_base(&mut pm, fr, visible.0, visible.1, load);
-        let t_b = t_base0.elapsed();
-        let t_rt0 = std::time::Instant::now();
-        self.draw_rt(&mut pm, fr, visible.0, visible.1);
-        let t_rt = t_rt0.elapsed();
-        let t_em0 = std::time::Instant::now();
-        self.draw_emph(&mut pm, fr, visible.0, visible.1);
-        let t_em = t_em0.elapsed();
-        let t_de0 = std::time::Instant::now();
-        self.draw_deco(&mut pm, fr, visible.0, visible.1);
-        let t_de = t_de0.elapsed();
-        let total = t_draw.elapsed();
-        if std::env::var_os("SUMIRE_TRACE").is_some() && total.as_millis() >= 8 {
-            eprintln!(
-                "page {}x{} lines={}..{} img={:.1} rules={:.1} text={:.1} base={:.1} rt={:.1} emph={:.1} deco={:.1} total={:.1}ms",
-                pw,
-                ph,
-                visible.0,
-                visible.1,
-                t_img.as_secs_f64() * 1000.0,
-                t_r.as_secs_f64() * 1000.0,
-                t_t.as_secs_f64() * 1000.0,
-                t_b.as_secs_f64() * 1000.0,
-                t_rt.as_secs_f64() * 1000.0,
-                t_em.as_secs_f64() * 1000.0,
-                t_de.as_secs_f64() * 1000.0,
-                total.as_secs_f64() * 1000.0
-            );
-        }
-        pm
     }
 
     fn draw_text(&mut self, pm: &mut Pixmap, fr: &Frame, a: usize, b: usize) {
@@ -1454,7 +1474,8 @@ impl Renderer {
         let bg = bg_u32(fr.theme.bg);
         let ink = Ink::new(fr.theme.fg, fr.theme.bg);
         // 弹注锚点文字按 iReader 样式上蓝色。
-        let note_ink = (!fr.view.noterefs.is_empty()).then(|| Ink::new(NOTE_BLUE, fr.theme.bg));
+        let has_blue = !fr.view.noterefs.is_empty() || !fr.view.links.is_empty();
+        let note_ink = has_blue.then(|| Ink::new(NOTE_BLUE, fr.theme.bg));
         for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
             let line = &fr.layout.lines()[li];
             for cell in &line.cells {
@@ -1477,7 +1498,8 @@ impl Renderer {
                         .view
                         .noterefs
                         .iter()
-                        .any(|&(na, nb, _)| off >= na && off < nb);
+                        .any(|&(na, nb, _)| off >= na && off < nb)
+                        || fr.view.links.iter().any(|&(na, nb, _)| off >= na && off < nb);
                     if !is_zero_w(ch) {
                         let (pen, sub) = subpixel(x * s);
                         if let Some(m) = self.fonts.mask_at(px * s, ch, bold, italic, sub) {
@@ -1662,7 +1684,12 @@ impl Renderer {
                 .view
                 .noterefs
                 .iter()
-                .any(|&(na, nb, _)| *start < nb && *end > na);
+                .any(|&(na, nb, _)| *start < nb && *end > na)
+                || fr
+                    .view
+                    .links
+                    .iter()
+                    .any(|&(na, nb, _)| *start < nb && *end > na);
             if is_note {
                 paint.set_color(Color::from_rgba8(NOTE_BLUE[0], NOTE_BLUE[1], NOTE_BLUE[2], 255));
             } else {
@@ -2245,6 +2272,47 @@ fn webp_rgba(bytes: &[u8], scaled: Option<(u32, u32)>) -> Option<(Vec<u8>, u32, 
     }
 }
 
+/// 按给定尺寸等比解码 WebP（`scaled=None` 为原尺寸）。libwebp 在 YUV→RGB 时顺带缩放，
+/// 输出尺寸由 libwebp 取整决定（调用方以返回的 `(w, h)` 为准）。
+pub fn webp_decode_auto(bytes: &[u8], scaled: Option<(u32, u32)>) -> Option<(Vec<u8>, u32, u32)> {
+    webp_rgba(bytes, scaled)
+}
+
+/// 只解码 WebP 的 `(x, y, w, h)` 区域（libwebp 裁剪解码），不缩放。
+pub fn webp_decode_region(bytes: &[u8], x: u32, y: u32, w: u32, h: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if !is_webp(bytes) || w == 0 || h == 0 {
+        return None;
+    }
+    unsafe {
+        let mut cfg = libwebp_sys::WebPDecoderConfig::new().ok()?;
+        cfg.output.colorspace = libwebp_sys::WEBP_CSP_MODE::MODE_RGBA;
+        cfg.options.use_cropping = 1;
+        cfg.options.crop_left = x as i32;
+        cfg.options.crop_top = y as i32;
+        cfg.options.crop_width = w as i32;
+        cfg.options.crop_height = h as i32;
+        cfg.options.use_threads = 1;
+        let status = libwebp_sys::WebPDecode(bytes.as_ptr(), bytes.len(), &mut cfg);
+        if status != libwebp_sys::VP8StatusCode::VP8_STATUS_OK {
+            return None;
+        }
+        let (dw, dh) = (cfg.output.width as u32, cfg.output.height as u32);
+        let buf = cfg.output.u.RGBA;
+        let stride = buf.stride as usize;
+        if buf.rgba.is_null() || dw == 0 || dh == 0 || stride < dw as usize * 4 {
+            libwebp_sys::WebPFreeDecBuffer(&mut cfg.output);
+            return None;
+        }
+        let mut out = Vec::with_capacity(dw as usize * dh as usize * 4);
+        for yy in 0..dh as usize {
+            let row = buf.rgba.add(yy * stride);
+            out.extend_from_slice(std::slice::from_raw_parts(row, dw as usize * 4));
+        }
+        libwebp_sys::WebPFreeDecBuffer(&mut cfg.output);
+        Some((out, dw, dh))
+    }
+}
+
 /// WebP 源图尺寸（不解码，只读文件头）。判断「缩小解码是否划算」用。
 pub fn webp_size(bytes: &[u8]) -> Option<(u32, u32)> {
     if !is_webp(bytes) {
@@ -2358,7 +2426,7 @@ mod hl_tests {
     fn hl_keeps_raw_color_on_image_and_dark_paper() {
         let paper = theme::DAY.iter().find(|t| t.name == "羊皮纸").unwrap();
         assert_eq!(hl_light_percent(paper), 0.0);
-        let dark = theme::custom([0x20, 0x20, 0x20], [0xE0, 0xE0, 0xE0]);
+        let dark = theme::custom([0x20, 0x20, 0x20], [0xE0, 0xE0, 0xE0], false);
         assert_eq!(hl_light_percent(&dark), 0.0);
         for pen in PENS {
             assert_eq!(hl_color_for(paper, pen), pen);
@@ -2369,15 +2437,18 @@ mod hl_tests {
     /// 夜间主题：亮度压到字色的一半，划线必须明显比日间暗。
     #[test]
     fn hl_night_dims_to_half_fg_lightness() {
-        let th = theme::night(0); // 深色：底 #1E1E1E / 字 #D4D4D4
+        let th = theme::night(1); // 默认夜间：蓝底 #0B1D3A / 浅字 #C9D6E8
         let pct = hl_light_percent(&th);
-        assert!((pct - 0.4157).abs() < 1e-2, "夜间亮度系数 {pct}");
+        let want = (hsl_l(th.fg) * 0.5).max(0.1);
+        assert!((pct - want).abs() < 1e-3, "夜间亮度系数 {pct} want {want}");
         for pen in PENS {
             let out = hl_color_for(&th, pen);
             assert!(hsl_l(out) <= 0.43, "{} 上 {pen:?} 没压暗：{out:?}", th.name);
         }
-        // 夜间主题最暗的「省电」（字 #222222）会撞到 0.1 的下限。
-        let dim = theme::night(7);
-        assert!((hl_light_percent(&dim) - 0.1).abs() < 1e-3);
+        // 夜间表里每一套都是「字色亮度的一半，下限 0.1」
+        for nt in theme::NIGHT.iter() {
+            let want = (hsl_l(nt.fg) * 0.5).max(0.1);
+            assert!((hl_light_percent(nt) - want).abs() < 1e-3, "{} 系数不对", nt.name);
+        }
     }
 }

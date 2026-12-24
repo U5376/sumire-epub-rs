@@ -40,6 +40,9 @@ pub const RULE_PH: char = '\u{FFFD}';
 /// 弹注锚点（`a[epub:type=noteref]` / zy-footnote 图标）与折叠标签摘要。
 pub const NOTEREF_START: char = '\u{E000}';
 pub const NOTEREF_END: char = '\u{E001}';
+/// 普通超链接（`<a href>`）内容起止标记：渲染端按 iReader 样式上蓝字 + 下划线。
+pub const LINK_START: char = '\u{E002}';
+pub const LINK_END: char = '\u{E003}';
 /// 标记序号编码起始码位（私有区，剥离前不参与排版）。
 pub const MARK_IDX_BASE: u32 = 0xE100;
 
@@ -49,7 +52,7 @@ pub fn mark_idx_char(i: usize) -> char {
 
 pub fn mark_idx_of(ch: char) -> Option<usize> {
     let v = ch as u32;
-    if v >= MARK_IDX_BASE && v < MARK_IDX_BASE + 0x100 {
+    if v >= MARK_IDX_BASE && v < MARK_IDX_BASE + 0x1000 {
         Some((v - MARK_IDX_BASE) as usize)
     } else {
         None
@@ -87,6 +90,8 @@ pub struct ReaderView {
     pub emph: Vec<(usize, usize)>,
     /// 弹注锚点：(起, 止, 注释正文)。
     pub noterefs: Vec<(usize, usize, String)>,
+    /// 超链接内容区间（蓝字 + 下划线）。
+    pub links: Vec<(usize, usize, String)>,
 }
 
 impl ReaderView {
@@ -189,6 +194,7 @@ pub fn build_reader_view_with_indent(
     // 这样注释内容不会混进正文流，点锚点时再按 id 取正文。
     let (src, footnotes) = blank_footnotes(&src);
     let mut note_srcs: Vec<String> = Vec::new();
+    let mut link_srcs: Vec<String> = Vec::new();
     let mut img_sizes: Vec<css::ImgSize> = Vec::new();
 
     let body_open = find_body_open(&src);
@@ -196,6 +202,7 @@ pub fn build_reader_view_with_indent(
     let mut raw_map: Vec<u32> = Vec::new();
     let mut ctx = tags::TransformCtx {
         notes: &mut note_srcs,
+        links: &mut link_srcs,
         css: sheet,
         elems: Vec::new(),
         img_sizes: &mut img_sizes,
@@ -246,9 +253,10 @@ pub fn build_reader_view_with_indent(
         deco,
         emph,
         noterefs: Vec::new(),
+        links: Vec::new(),
     };
     // 剥离内部标记并把标记区间换成真正的显示偏移。
-    strip_markers(&mut view, &note_srcs, &footnotes);
+    strip_markers(&mut view, &note_srcs, &footnotes, &link_srcs);
     view
 }
 
@@ -369,7 +377,12 @@ fn plain_text(seg: &[char]) -> String {
 }
 
 /// 剥离管线内部标记，生成弹注锚点与折叠标签摘要的显示区间，并同步修正所有偏移。
-fn strip_markers(view: &mut ReaderView, note_srcs: &[String], footnotes: &HashMap<String, String>) {
+fn strip_markers(
+    view: &mut ReaderView,
+    note_srcs: &[String],
+    footnotes: &HashMap<String, String>,
+    link_srcs: &[String],
+) {
     let n = view.text.len();
     let mut deleted: Vec<usize> = Vec::new();
     let mut noterefs: Vec<(usize, usize, String)> = Vec::new();
@@ -414,12 +427,69 @@ fn strip_markers(view: &mut ReaderView, note_srcs: &[String], footnotes: &HashMa
             i += 1;
         }
     }
+    let mut links: Vec<(usize, usize, String)> = Vec::new();
+    {
+        let mut i = 0usize;
+        while i < n {
+            if view.text[i] != LINK_START {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            let mut j = i + 1;
+            // 紧跟 LINK_START 的私用区字符是链接 href 序号：记下后一并删掉
+            let mut kidx: Option<usize> = None;
+            if j < n {
+                if let Some(k) = mark_idx_of(view.text[j]) {
+                    kidx = Some(k);
+                    deleted.push(j);
+                    j += 1;
+                }
+            }
+            let content_start = j;
+            let mut end_at: Option<usize> = None;
+            while j < n {
+                if view.text[j] == LINK_START {
+                    // 嵌套 / 未闭合：放弃外层，按内层重新起算
+                    deleted.push(start);
+                    i = j;
+                    break;
+                }
+                if view.text[j] == LINK_END {
+                    end_at = Some(j);
+                    break;
+                }
+                j += 1;
+            }
+            if i == start && end_at.is_none() && j < n && view.text[j] == LINK_START {
+                // 已按内层重新起算
+                continue;
+            }
+            match end_at {
+                Some(e) => {
+                    deleted.push(start);
+                    deleted.push(e);
+                    if e > content_start {
+                        let href = kidx.and_then(|k| link_srcs.get(k).cloned()).unwrap_or_default();
+                        links.push((start, e, href));
+                    }
+                    i = e + 1;
+                }
+                None => {
+                    if i == start {
+                        deleted.push(start);
+                        i += 1;
+                    }
+                }
+            }
+        }
+    }
     if deleted.is_empty() {
         return;
     }
     // 兜底：嵌套标记（如 summary 里的弹注锚点）残留的起止标记与序号一并删除。
     for i in 0..n {
-        if matches!(view.text[i], NOTEREF_START | NOTEREF_END) {
+        if matches!(view.text[i], NOTEREF_START | NOTEREF_END | LINK_START | LINK_END) {
             deleted.push(i);
             if i + 1 < n && mark_idx_of(view.text[i + 1]).is_some() {
                 deleted.push(i + 1);
@@ -443,6 +513,8 @@ fn strip_markers(view: &mut ReaderView, note_srcs: &[String], footnotes: &HashMa
                     c,
                     NOTEREF_START
                         | NOTEREF_END
+                        | LINK_START
+                        | LINK_END
                 ) {
                     has_mark = true;
                     k += 1;
@@ -531,6 +603,10 @@ fn strip_markers(view: &mut ReaderView, note_srcs: &[String], footnotes: &HashMa
         .into_iter()
         .map(|(a, b, t)| (shift(a), shift(b), t))
         .collect();
+    view.links = links
+        .into_iter()
+        .map(|(a, b, h)| (shift(a), shift(b), h))
+        .collect();
 }
 
 fn find_body_open(src: &[char]) -> Option<(usize, usize)> {
@@ -605,4 +681,36 @@ pub fn bisect_left_usize(arr: &[usize], v: usize) -> usize {
         }
     }
     lo
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 普通超链接：href 跟着 links 区间走（点击跳转用），标记字符全部剥离、原文与链接文字都在。
+    #[test]
+    fn link_markers_keep_href() {
+        let html = r#"<html><body><p>前文<a href="Section0004.xhtml#sigil_toc_id_1">链接文字</a>后文</p></body></html>"#;
+        let v = build_reader_view(html);
+        assert_eq!(v.links.len(), 1, "links={:?}", v.links);
+        let (a, b, href) = &v.links[0];
+        assert_eq!(href, "Section0004.xhtml#sigil_toc_id_1");
+        let shown: String = v.text[*a..*b].iter().collect();
+        assert!(shown.contains("链接文字"), "shown={shown:?}");
+        let all: String = v.text.iter().collect();
+        assert!(all.contains("前文") && all.contains("后文"), "all={all:?}");
+        assert!(
+            !v.text.iter().any(|c| *c == LINK_START || *c == LINK_END || mark_idx_of(*c).is_some()),
+            "标记字符未剥净"
+        );
+    }
+
+    /// 多个链接各自带自己的 href，序号不会串位。
+    #[test]
+    fn multiple_links_keep_order() {
+        let html = r##"<html><body><p><a href="#a1">一</a>中间<a href="ch2.xhtml">二</a></p></body></html>"##;
+        let v = build_reader_view(html);
+        let hrefs: Vec<&str> = v.links.iter().map(|(_, _, h)| h.as_str()).collect();
+        assert_eq!(hrefs, vec!["#a1", "ch2.xhtml"], "links={:?}", v.links);
+    }
 }

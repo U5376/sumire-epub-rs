@@ -453,91 +453,90 @@ pub fn collect_dir(path: &Path) -> Vec<Found> {
     out
 }
 
-/// 把任意图片转成书架用的封面母版（512x768 WebP，居中裁切保持 2:3）。
+/// 等比缩放到 `box_w × box_h` 盒子内（contain，不裁剪）：返回缩放后的尺寸。
+fn contain_size(w: u32, h: u32, box_w: u32, box_h: u32) -> (u32, u32) {
+    if w == 0 || h == 0 || box_w == 0 || box_h == 0 {
+        return (w.max(1), h.max(1));
+    }
+    // 等比缩到刚好贴住盒子的一条边（可缩小也可放大），另一条边按原比例。
+    let sx = box_w as f64 / w as f64;
+    let sy = box_h as f64 / h as f64;
+    let s = sx.min(sy);
+    let dw = ((w as f64 * s).round() as u32).max(1).min(box_w.max(1));
+    let dh = ((h as f64 * s).round() as u32).max(1).min(box_h.max(1));
+    (dw, dh)
+}
+
+/// 把任意图片转成书架用的封面母版（WebP）：完整保留原图比例，等比缩到
+/// `COVER_W × COVER_H` 盒子内（contain），不裁剪任何一边。书架绘制时再按
+/// 母版的实际宽高比等比铺到格子里，所以正方形 / 宽图 / 长条封面都不会被切掉。
 pub fn encode_cover(bytes: &[u8]) -> Option<Vec<u8>> {
-    // WebP 源直接按目标尺寸解码（libwebp 在 YUV→RGB 那步顺带缩放），
-    // 省掉整张原图解码 + 大图重采样这两笔开销。
     if let Some((w, h)) = crate::render::webp_size(bytes) {
         if w > 0 && h > 0 {
-            let (tw, th) = cover_fit(w, h);
-            if let Some((data, dw, dh)) = crate::render::webp_decode_scaled(bytes, tw, th) {
-                return finish_cover(data, dw, dh);
+            let (dw, dh) = contain_size(w, h, COVER_W, COVER_H);
+            // WebP 源：libwebp 在 YUV→RGB 时顺带等比缩小，省掉整张解码 + 重采样。
+            let scaled = if (dw, dh) != (w, h) {
+                Some((dw, dh))
+            } else {
+                None
+            };
+            if let Some((data, rw, rh)) = crate::render::webp_decode_auto(bytes, scaled) {
+                // libwebp 取整可能差一两个像素：直接按实际尺寸存，仍是原始比例。
+                return webp_encode_raw(&data, rw, rh);
             }
         }
     }
     let (data, w, h) = crate::render::decode_rgba(bytes)?;
-    finish_cover(data, w, h)
-}
-
-/// 按 2:3 解码封面到显示尺寸，供书架格子当纹理用。
-///
-/// 书架格子常见的物理像素宽度只有一两百到五百，直接上传 512x768 的母版
-/// 每本书要占 1.5MB 显存，而且缩小到 160 点时是 3 倍下采样，边缘容易出锯齿。
-/// 这里按格子实际像素解码：上屏基本 1:1，既清楚也不浪费。
-pub fn decode_cover(bytes: &[u8], w: u32, h: u32) -> Option<(Vec<u8>, u32, u32)> {
-    if w == 0 || h == 0 {
-        return None;
-    }
-    // 书库里的封面都是 WebP：让 libwebp 直接按目标尺寸解码，缩放融进 YUV→RGB 那一步。
-    if let Some(v) = crate::render::webp_decode_scaled(bytes, w, h) {
-        return Some(v);
-    }
-    // 兜底：书库里还没有 covers 文件、直接读的 EPUB 内嵌图。先按 2:3 裁切再缩，
-    // 免得把 3:4 的插画硬拉成 2:3 变形。
-    let (data, sw, sh) = crate::render::decode_rgba(bytes)?;
-    let img = image::RgbaImage::from_raw(sw, sh, data)?;
-    let (cw, ch) = cover_fit(sw, sh);
-    let crop = image::imageops::crop_imm(&img, (sw - cw) / 2, (sh - ch) / 2, cw, ch).to_image();
-    let scaled = if (cw, ch) == (w, h) {
-        crop
-    } else {
-        image::imageops::resize(&crop, w, h, image::imageops::FilterType::Lanczos3)
-    };
-    Some((scaled.into_raw(), w, h))
-}
-
-/// 解码结果 → 裁成 2:3 → 缩放到母版尺寸 → 编 WebP。
-fn finish_cover(data: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
-    if w == 0 || h == 0 {
-        return None;
-    }
     let img = image::RgbaImage::from_raw(w, h, data)?;
-    let (cw, ch) = cover_fit(w, h);
-    let x = (w - cw) / 2;
-    let y = (h - ch) / 2;
-    let crop = image::imageops::crop_imm(&img, x, y, cw, ch).to_image();
-    // 目标尺寸已经对齐就不用再重采样：封面多数本来就是 2:3，解码即成品。
-    let scaled = if (cw, ch) == (COVER_W, COVER_H) {
-        crop
+    let (dw, dh) = contain_size(w, h, COVER_W, COVER_H);
+    let scaled = if (dw, dh) == (w, h) {
+        img
     } else {
-        image::imageops::resize(&crop, COVER_W, COVER_H, image::imageops::FilterType::Triangle)
+        image::imageops::resize(&img, dw, dh, image::imageops::FilterType::Lanczos3)
     };
     webp_encode(&scaled)
 }
 
-/// 按 2:3 覆盖裁切算出的裁切尺寸（以母版尺寸为目标，最大不超过原图）。
-fn cover_fit(w: u32, h: u32) -> (u32, u32) {
-    // 宽高比 2:3：图比目标「宽」就按高裁，比目标「高」就按宽裁。
-    if w * COVER_H >= h * COVER_W {
-        let ch = h.min(COVER_H);
-        let cw = ((ch as u64 * COVER_W as u64) / COVER_H as u64).max(1) as u32;
-        (cw.min(w), ch)
-    } else {
-        let cw = w.min(COVER_W);
-        let ch = ((cw as u64 * COVER_H as u64) / COVER_W as u64).max(1) as u32;
-        (cw, ch.min(h))
+/// 把封面解码到 `box_w × box_h` 盒子内（contain）：保持源图宽高比完整解码，
+/// 输出尺寸 `(dw, dh)` 满足 `dw <= box_w && dh <= box_h` 且至少一边贴边。
+/// 书架按这个实际尺寸居中贴图并描边，所以不会裁剪也不会变形。
+pub fn decode_cover(bytes: &[u8], box_w: u32, box_h: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if box_w == 0 || box_h == 0 {
+        return None;
     }
+    if let Some((sw, sh)) = crate::render::webp_size(bytes) {
+        if sw > 0 && sh > 0 {
+            let (dw, dh) = contain_size(sw, sh, box_w, box_h);
+            let scaled = if (dw, dh) != (sw, sh) {
+                Some((dw, dh))
+            } else {
+                None
+            };
+            if let Some((data, rw, rh)) = crate::render::webp_decode_auto(bytes, scaled) {
+                return Some((data, rw, rh));
+            }
+        }
+    }
+    // 兜底：非 WebP（还没有 covers 缓存的 EPUB 内嵌图）整图解码后等比缩放。
+    let (data, sw, sh) = crate::render::decode_rgba(bytes)?;
+    let img = image::RgbaImage::from_raw(sw, sh, data)?;
+    let (dw, dh) = contain_size(sw, sh, box_w, box_h);
+    let scaled = if (dw, dh) == (sw, sh) {
+        img
+    } else {
+        image::imageops::resize(&img, dw, dh, image::imageops::FilterType::Lanczos3)
+    };
+    Some((scaled.into_raw(), dw, dh))
 }
 
-fn webp_encode(img: &image::RgbaImage) -> Option<Vec<u8>> {
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
+fn webp_encode_raw(data: &[u8], w: u32, h: u32) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || data.len() < (w as usize) * (h as usize) * 4 {
         return None;
     }
     let mut out: *mut u8 = std::ptr::null_mut();
     let n = unsafe {
         libwebp_sys::WebPEncodeRGBA(
-            img.as_raw().as_ptr(),
+            data.as_ptr(),
             w as i32,
             h as i32,
             (w * 4) as i32,
@@ -548,9 +547,13 @@ fn webp_encode(img: &image::RgbaImage) -> Option<Vec<u8>> {
     if n == 0 || out.is_null() {
         return None;
     }
-    let v = unsafe { std::slice::from_raw_parts(out, n as usize).to_vec() };
+    let v = unsafe { std::slice::from_raw_parts(out, n as usize) }.to_vec();
     unsafe { libwebp_sys::WebPFree(out.cast()) };
     Some(v)
+}
+
+fn webp_encode(img: &image::RgbaImage) -> Option<Vec<u8>> {
+    webp_encode_raw(img.as_raw(), img.dimensions().0, img.dimensions().1)
 }
 
 /// 后台导入的进度消息。
@@ -591,6 +594,10 @@ pub struct ImportUi {
     pub group_files: bool,
     /// 窄屏（手机竖屏）下两栏退化成标签页，这里记当前页：0 = 智能导入，1 = 目录浏览。
     pub tab: usize,
+    /// 从书籍详情位置条跳转过来时要定位并蓝框标出的书。
+    pub highlight: Option<PathBuf>,
+    /// 下一帧是否把列表滚到 `highlight` 那一行（只滚动一次）。
+    pub locate_scroll: bool,
     scan_rx: Option<Receiver<Vec<Found>>>,
     imp_rx: Option<Receiver<ImportMsg>>,
 }
@@ -637,6 +644,8 @@ impl ImportUi {
             group,
             group_files: false,
             tab: 0,
+            highlight: None,
+            locate_scroll: false,
             scan_rx: None,
             imp_rx: None,
         };
@@ -672,11 +681,28 @@ impl ImportUi {
         self.view = browse(&p);
         self.dir = p;
         self.dir_sel.clear();
+        self.highlight = None;
+        self.locate_scroll = false;
         self.group = self
             .dir
             .file_name()
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
+    }
+
+    /// 从书籍详情的「位置」条跳转：打开这本书所在目录的导入列表，定位到它并蓝框标出；
+    /// 若目录列表里没有（比如导入的是书库内副本），退回「智能导书」列表里定位。
+    pub fn locate(&mut self, path: &PathBuf) {
+        let parent = path.parent().map(|p| p.to_path_buf()).unwrap_or_else(browse_root);
+        self.navigate(parent);
+        if self.view.files.iter().any(|f| &f.path == path) {
+            self.tab = 1;
+        } else {
+            self.tab = 0;
+        }
+        self.dir_sel.clear();
+        self.highlight = Some(path.clone());
+        self.locate_scroll = true;
     }
 
     /// 收集当前选中项（左栏勾选的散书）。
@@ -846,13 +872,46 @@ mod tests {
     }
 
     #[test]
-    fn decode_cover_matches_requested_pixels() {
-        // 书架格子的纹理必须正好是格子像素数：小于它上屏会糊，大于它就是白占显存。
+    fn decode_cover_contains_requested_box() {
+        // 2:3 母版解码进 2:3 盒子：正好填满盒子像素数（等比）。
         let bytes = webp_encode(&solid(512, 768)).expect("encode");
         for (w, h) in [(192u32, 288u32), (512, 768), (640, 960)] {
             let (data, dw, dh) = decode_cover(&bytes, w, h).expect("decode");
             assert_eq!((dw, dh), (w, h));
             assert_eq!(data.len(), (w * h * 4) as usize);
+        }
+    }
+
+    #[test]
+    fn decode_cover_keeps_full_aspect_without_cropping() {
+        // 非 2:3 的源（正方形 / 宽图 / 长条）按比例完整放进盒子：不裁剪、不变形、不放大。
+        for (sw, sh) in [(300u32, 300u32), (600, 300), (200, 500), (100, 100)] {
+            let bytes = webp_encode(&solid(sw, sh)).expect("encode");
+            for (w, h) in [(192u32, 288u32), (384, 546)] {
+                let (data, dw, dh) = decode_cover(&bytes, w, h).expect("decode");
+                assert_eq!(data.len(), (dw * dh * 4) as usize);
+                assert!(dw <= w && dh <= h, "src {sw}x{sh} -> {dw}x{dh} box {w}x{h}");
+                // 至少一边贴住盒子（contain），且宽高比与源一致（误差 ≤ 1px 取整）
+                assert!(dw == w || dh == h, "src {sw}x{sh} -> {dw}x{dh} box {w}x{h}");
+                let src_r = sw as f32 / sh as f32;
+                let dst_r = dw as f32 / dh as f32;
+                assert!((src_r - dst_r).abs() <= 0.02, "src {sw}x{sh} -> {dw}x{dh}");
+            }
+        }
+    }
+
+    #[test]
+    fn encode_cover_preserves_source_aspect() {
+        use super::{encode_cover, COVER_H, COVER_W};
+        for (sw, sh) in [(300u32, 300u32), (600, 300), (200, 500)] {
+            let bytes = webp_encode(&solid(sw, sh)).expect("encode");
+            let cover = encode_cover(&bytes).expect("encode cover");
+            let (cw, ch) = super::super::render::webp_size(&cover).expect("size");
+            assert!(cw <= COVER_W && ch <= COVER_H);
+            assert!(cw == COVER_W || ch == COVER_H, "{sw}x{sh} -> {cw}x{ch}");
+            let src_r = sw as f32 / sh as f32;
+            let dst_r = cw as f32 / ch as f32;
+            assert!((src_r - dst_r).abs() <= 0.02, "{sw}x{sh} -> {cw}x{ch}");
         }
     }
 }

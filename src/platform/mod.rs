@@ -8,7 +8,6 @@
 //! 以及上屏接口 [`Presenter`]。具体后端在 `cpu`（通用）/ `android`（ANativeWindow）。
 
 pub mod cpu;
-pub mod raster;
 
 #[cfg(not(target_os = "android"))]
 pub mod desktop;
@@ -26,6 +25,11 @@ pub mod clip;
 
 /// Android 状态信息：阅读页页脚的时间与电量（走 JNI，带缓存）。
 #[cfg(target_os = "android")]
+pub mod status;
+
+/// 桌面端状态信息（时间 / 电量），与安卓端 status 暴露同一套接口。
+#[cfg(not(target_os = "android"))]
+#[path = "status_desktop.rs"]
 pub mod status;
 
 #[cfg(not(target_os = "android"))]
