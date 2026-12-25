@@ -173,42 +173,57 @@ impl<'a> Ui<'a> {
         let sw = self.surface.width() as usize;
         let stride = sw * 4;
         let data = self.surface.pixels_mut();
+        // 圆角之外、上下直边中段能 100% 覆盖的列区间（左右圆角帽仍逐像素按 SDF 覆盖率合成）。
+        let inner_x0 = rx0 + rad;
+        let inner_x1 = rx1 - rad;
         for py in cy0..cy1 {
             let cy = py as f32 + 0.5;
-            let (lx, rx) = rrect_row_span(cy, rx0, ry0, rx1, ry1, rad);
-            let fx0 = lx.max(cx0 as f32);
-            let fx1 = rx.min(cx1 as f32);
-            if fx1 <= fx0 {
+            if cy <= ry0 - 0.5 || cy >= ry1 + 0.5 {
                 continue;
             }
             let row = py as usize * stride;
-            // 全像素区间
-            let full0 = (fx0.ceil() as i32).max(cx0);
-            let full1 = (fx1.floor() as i32).min(cx1);
-            if full1 > full0 {
-                let a = row + full0 as usize * 4;
-                let b = row + full1 as usize * 4;
-                if pc[3] >= 255 {
-                    for px in data[a..b].chunks_exact_mut(4) {
-                        px.copy_from_slice(&pc);
-                    }
-                } else {
-                    for px in data[a..b].chunks_exact_mut(4) {
-                        blend_px(px, pc);
+            let (lx, rx) = rrect_row_span(cy, rx0, ry0, rx1, ry1, rad);
+            let p0 = ((lx.floor() as i32) - 1).max(cx0);
+            let p1 = ((rx.ceil() as i32) + 1).min(cx1);
+            if p1 <= p0 {
+                continue;
+            }
+            // 上下边界行（中心在 y 方向没有完全进入矩形）：整行逐像素 SDF 覆盖率，
+            // 否则上下直边会被整像素涂满，出现硬边和缩放锯齿。
+            let y_full = cy >= ry0 + 0.5 && cy <= ry1 - 0.5;
+            let full0 = (inner_x0.ceil() as i32).max(p0);
+            let full1 = (inner_x1.floor() as i32).min(p1);
+            if !y_full || full1 <= full0 {
+                for px in p0..p1 {
+                    let cov = (0.5 - rrect_sdf(px as f32 + 0.5, cy, rx0, ry0, rx1, ry1, rad)).clamp(0.0, 1.0);
+                    if cov > 0.002 {
+                        let o = row + px as usize * 4;
+                        blend_px(&mut data[o..o + 4], premul_cov(pc, cov));
                     }
                 }
+                continue;
             }
-            // 左右边界像素：按 SDF 覆盖率合成
-            if full0 > cx0 {
-                let px = full0 - 1;
+            // 中间直边段：完全覆盖，整段直接拷贝 / 混合。
+            let a = row + full0 as usize * 4;
+            let b = row + full1 as usize * 4;
+            if pc[3] >= 255 {
+                for px in data[a..b].chunks_exact_mut(4) {
+                    px.copy_from_slice(&pc);
+                }
+            } else {
+                for px in data[a..b].chunks_exact_mut(4) {
+                    blend_px(px, pc);
+                }
+            }
+            // 左右两侧（圆角帽 + 直边 AA）：按 SDF 覆盖率逐像素合成，每个像素只混一次。
+            for px in p0..full0 {
                 let cov = (0.5 - rrect_sdf(px as f32 + 0.5, cy, rx0, ry0, rx1, ry1, rad)).clamp(0.0, 1.0);
                 if cov > 0.002 {
                     let o = row + px as usize * 4;
                     blend_px(&mut data[o..o + 4], premul_cov(pc, cov));
                 }
             }
-            if full1 < cx1 && (full1 as f32) < rx {
-                let px = full1;
+            for px in full1..p1 {
                 let cov = (0.5 - rrect_sdf(px as f32 + 0.5, cy, rx0, ry0, rx1, ry1, rad)).clamp(0.0, 1.0);
                 if cov > 0.002 {
                     let o = row + px as usize * 4;
@@ -770,6 +785,150 @@ impl<'a> Ui<'a> {
                         let dofs = drow + px as usize * 4;
                         blend_px(&mut data[dofs..dofs + 4], c);
                     }
+                }
+            }
+            return;
+        }
+
+        // 双线性缩放快速路径：无圆角、整体不透明（图片放大 / 封面缩放都走这里）。
+// 用 16.16 定点权重 + 按列预计算 x 采样点，去掉逐像素 f32 与覆盖率判断；
+// 缩放时每个屏幕像素只做几次整数乘加，避免 1080p 全屏双线性把 UI 线程拖到 20ms+。
+if rad < 0.5 && a_global > 0.999 && pw > 0 && ph > 0 {
+            let dw = (fx1 - fx0).max(1.0);
+            let dh = (fy1 - fy0).max(1.0);
+            let base = cx0.max(fx0.floor() as i32);
+            let end = cx1.min(fx1.ceil() as i32);
+            if end > base {
+                // (sx0, sx1, wx, 1-wx) 按 16 位定点
+                let mut xtab: Vec<(usize, usize, u32, u32)> = Vec::with_capacity((end - base) as usize);
+                for px in base..end {
+                    let u = (((px as f32 + 0.5 - fx0) / dw) * pw as f32 - 0.5)
+                        .clamp(0.0, (pw - 1) as f32);
+                    let fx = (u * 65536.0).round() as u32;
+                    let sx0 = (fx >> 16) as usize;
+                    let sx1 = (sx0 + 1).min(pw - 1);
+                    let wx = fx & 0xffff;
+                    xtab.push((sx0, sx1, wx, 65536 - wx));
+                }
+                for py in cy0..cy1 {
+                    let v = (((py as f32 + 0.5 - fy0) / dh) * ph as f32 - 0.5)
+                        .clamp(0.0, (ph - 1) as f32);
+                    let fy = (v * 65536.0).round() as u32;
+                    let sy0 = (fy >> 16) as usize;
+                    let sy1 = (sy0 + 1).min(ph - 1);
+                    let wy = fy & 0xffff;
+                    let wy0 = 65536 - wy;
+                    let r0 = sy0 * pstride;
+                    let r1 = sy1 * pstride;
+                    let drow = py as usize * stride + (base as usize) * 4;
+                    for (i, &(sx0, sx1, wx, wx0)) in xtab.iter().enumerate() {
+                        let w00 = (wx0 as u64) * (wy0 as u64);
+                        let w01 = (wx as u64) * (wy0 as u64);
+                        let w10 = (wx0 as u64) * (wy as u64);
+                        let w11 = (wx as u64) * (wy as u64);
+                        let i00 = r0 + sx0 * 4;
+                        let i01 = r0 + sx1 * 4;
+                        let i10 = r1 + sx0 * 4;
+                        let i11 = r1 + sx1 * 4;
+                        let mut c = [0u8; 4];
+                        for ch in 0..4 {
+                            let acc = src[i00 + ch] as u64 * w00
+                                + src[i01 + ch] as u64 * w01
+                                + src[i10 + ch] as u64 * w10
+                                + src[i11 + ch] as u64 * w11;
+                            c[ch] = ((acc + (1u64 << 31)) >> 32) as u8;
+                        }
+                        let o = drow + i * 4;
+                        if c[3] >= 255 {
+                            data[o..o + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+                        } else {
+                            blend_px(&mut data[o..o + 4], c);
+                        }
+                    }
+                    }
+                return;
+            }
+        }
+
+        // 1:1 + 圆角快速路径：放大镜这类「像素尺寸刚好等于目标尺寸」的小图只做逐行
+        // 圆角跨度 + 直行整段拷贝，不再对每个像素重复 f32 双线性。圆角上下两小段
+        // 仍按有符号距离算覆盖率，保证圆角边缘平滑。
+        if rad >= 0.5
+            && (fx1 - fx0 - pw as f32).abs() < 0.75
+            && (fy1 - fy0 - ph as f32).abs() < 0.75
+        {
+            let dx = fx0.round() as i32;
+            let dy = fy0.round() as i32;
+            let blend_cov = |data: &mut [u8], px: i32, py: i32, sy: usize, cyc: f32| {
+                let sx = px - dx;
+                if sx < 0 || sx >= pw as i32 {
+                    return;
+                }
+                let cov = (0.5 - rrect_sdf(px as f32 + 0.5, cyc, fx0, fy0, fx1, fy1, rad)).clamp(0.0, 1.0);
+                let k = a_global * cov;
+                if k <= 0.002 {
+                    return;
+                }
+                let so = sy * pstride + sx as usize * 4;
+                let c = [
+                    (src[so] as f32 * k) as u8,
+                    (src[so + 1] as f32 * k) as u8,
+                    (src[so + 2] as f32 * k) as u8,
+                    (src[so + 3] as f32 * k) as u8,
+                ];
+                let dofs = py as usize * stride + px as usize * 4;
+                blend_px(&mut data[dofs..dofs + 4], c);
+            };
+            for py in cy0..cy1 {
+                let sy = py - dy;
+                if sy < 0 || sy >= ph as i32 {
+                    continue;
+                }
+                let cyc = py as f32 + 0.5;
+                let (lx, rx) = rrect_row_span(cyc, fx0, fy0, fx1, fy1, rad);
+                let xa = (lx.floor() as i32).max(cx0);
+                let xb = (rx.ceil() as i32).min(cx1);
+                if xb <= xa {
+                    continue;
+                }
+                let sy_usize = sy as usize;
+                if cyc < fy0 + rad || cyc > fy1 - rad {
+                    // 圆角上下弧段：像素数很少，逐像素按 SDF 覆盖率混合。
+                    for px in xa..xb {
+                        blend_cov(data, px, py, sy_usize, cyc);
+                    }
+                    continue;
+                }
+                // 中间直行：左右边缘按 SDF 覆盖率混合，中间整段直接拷贝。
+                let inner_a = (lx.ceil() as i32).max(xa).min(xb);
+                let inner_b = ((rx - 0.5).floor() as i32 + 1).min(xb).max(inner_a);
+                for px in xa..inner_a {
+                    blend_cov(data, px, py, sy_usize, cyc);
+                }
+                if inner_b > inner_a && a_global > 0.999 {
+                    let so = sy_usize * pstride + (inner_a - dx) as usize * 4;
+                    let dofs = py as usize * stride + inner_a as usize * 4;
+                    let len = (inner_b - inner_a) as usize * 4;
+                    data[dofs..dofs + len].copy_from_slice(&src[so..so + len]);
+                } else {
+                    for px in inner_a..inner_b {
+                        let sx = px - dx;
+                        if sx < 0 || sx >= pw as i32 {
+                            continue;
+                        }
+                        let so = sy_usize * pstride + sx as usize * 4;
+                        let c = [
+                            (src[so] as f32 * a_global) as u8,
+                            (src[so + 1] as f32 * a_global) as u8,
+                            (src[so + 2] as f32 * a_global) as u8,
+                            (src[so + 3] as f32 * a_global) as u8,
+                        ];
+                        let dofs = py as usize * stride + px as usize * 4;
+                        blend_px(&mut data[dofs..dofs + 4], c);
+                    }
+                }
+                for px in inner_b..xb {
+                    blend_cov(data, px, py, sy_usize, cyc);
                 }
             }
             return;

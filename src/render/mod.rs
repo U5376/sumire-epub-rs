@@ -29,6 +29,83 @@ type CharInkMap = Arc<Mutex<HashMap<CharInkKey, (f32, f32, f32, f32)>>>;
 /// 弹注锚点（iReader 风格）的蓝色：文字与下划线同色。
 pub const NOTE_BLUE: [u8; 3] = [26, 106, 194];
 
+/// 整页主题底图的跨线程共享缓存：UI 与两条预取线程共用同一份铺好的底图（约 7~8MB），
+/// 既避免每个 Renderer 各自解码/缩放一次（首次约 100ms），也不重复占内存。
+type BgCache = HashMap<String, (Option<Arc<Pixmap>>, bool)>;
+static BG_CACHE: std::sync::OnceLock<std::sync::Mutex<BgCache>> = std::sync::OnceLock::new();
+
+fn bg_cache_key(bg: theme::BgImg, pw: u32, ph: u32) -> String {
+    format!(
+        "#bg|{:x}|{}x{}|{}",
+        bg.bytes.as_ptr() as usize,
+        pw,
+        ph,
+        bg.tile as u8
+    )
+}
+
+/// 主题底图铺成整页大小：小纹理平铺、整页图按画布尺寸重采样。结果跨 Renderer 共享缓存。
+/// 返回 (底图及是否不透明, 是否命中缓存)。
+fn background_pixmap(bg: theme::BgImg, pw: u32, ph: u32) -> (Option<(Arc<Pixmap>, bool)>, bool) {
+    let key = bg_cache_key(bg, pw, ph);
+    let cache = BG_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some((v, opaque)) = g.get(&key) {
+            return (v.clone().map(|pm| (pm, *opaque)), true);
+        }
+    }
+    let p = decode_pixmap(bg.bytes, None)
+        .and_then(|base| {
+            let base_opaque = base.pixels().iter().all(|px| px.alpha() == 255);
+            if !bg.tile {
+                let mut out = resize_pixmap(&base, pw, ph)?;
+                // 不透明整页底图：缩放插值会把少数像素 alpha 舍入成 254，导致「opaque」判断失败，
+                // 之后每页退化成全幅双线性 draw_pixmap（实测 65~80ms/页）。直接收正 alpha 为 255，
+                // 保住整块 memcpy 的快速路径。
+                if base_opaque {
+                    for px in out.data_mut().chunks_exact_mut(4) {
+                        px[3] = 255;
+                    }
+                }
+                return Some(out);
+            }
+            let mut out = Pixmap::new(pw, ph)?;
+            let (bw, bh) = (base.width() as usize, base.height() as usize);
+            if bw == 0 || bh == 0 {
+                return None;
+            }
+            // 目标初始全透明，把贴图按行整段拷贝与「逐块 draw_pixmap」结果一致，
+            // 但省掉几万次绘制调用：平铺一次只要几毫秒。
+            let src = base.data();
+            let (pw_u, ph_u) = (pw as usize, ph as usize);
+            let dst = out.data_mut();
+            for y in 0..ph_u {
+                let sy = y % bh;
+                let src_row = &src[sy * bw * 4..(sy + 1) * bw * 4];
+                let row_off = y * pw_u * 4;
+                let mut x = 0usize;
+                while x < pw_u {
+                    let n = bw.min(pw_u - x);
+                    let d0 = row_off + x * 4;
+                    dst[d0..d0 + n * 4].copy_from_slice(&src_row[..n * 4]);
+                    x += n;
+                }
+            }
+            Some(out)
+        })
+        .map(Arc::new);
+    let opaque = p
+        .as_ref()
+        .is_some_and(|pm| pm.pixels().iter().all(|px| px.alpha() == 255));
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 4 {
+            g.clear();
+        }
+        g.insert(key, (p.clone(), opaque));
+    }
+    (p.map(|pm| (pm, opaque)), false)
+}
+
 /// 横向亚像素定位：把笔位量化到 1/4 像素，返回整像素基准 + 0~3 档位。
 ///
 /// 亚像素档位只影响贴图位置，字距仍按真实 advance 累加，避免逐字取整后整行漂移。
@@ -179,7 +256,8 @@ pub struct ImgStore {
     /// 一张图落地（或确认无图）时唤醒等它的线程。
     done: Condvar,
     /// 常驻字节上限；测试里可缩小到几 KB，把「超预算即淘汰」跑成秒级用例。
-    budget: usize,
+    /// 用原子量是为了运行时内存控制切换档位时，UI 与预载线程共享的缓存能立即收紧。
+    budget: std::sync::atomic::AtomicUsize,
 }
 
 struct ImgStoreInner {
@@ -216,15 +294,35 @@ impl ImgStore {
                 running: HashSet::new(),
             }),
             done: Condvar::new(),
-            budget: img_budget(),
+            budget: std::sync::atomic::AtomicUsize::new(img_budget()),
+        }
+    }
+
+    /// 运行时切换内存档位：更新上限并立即淘汰超额条目。
+    pub fn set_budget(&self, budget: usize) {
+        self.budget.store(budget.max(1), Ordering::Relaxed);
+        self.trim();
+    }
+
+    fn trim(&self) {
+        let budget = self.budget.load(Ordering::Relaxed).max(1);
+        let mut g = self.lock();
+        while g.bytes > budget && g.order.len() > 1 {
+            let old = g.order.remove(0);
+            if let Some(Some(pm)) = g.images.remove(&old) {
+                g.bytes = g
+                    .bytes
+                    .saturating_sub(pm.width() as usize * pm.height() as usize * 4);
+            }
+            g.flags.remove(&old);
         }
     }
 
     /// 指定预算构造：只给测试用，验证「超预算按插入顺序淘汰」确实生效。
     #[cfg(test)]
     fn with_budget(budget: usize) -> Self {
-        let mut s = Self::new();
-        s.budget = budget;
+        let s = Self::new();
+        s.budget.store(budget.max(1), Ordering::Relaxed);
         s
     }
 
@@ -326,7 +424,8 @@ impl ImgStore {
         }
         g.flags.insert(key.clone(), opaque);
         g.images.insert(key, pix);
-        while g.bytes > self.budget && g.order.len() > 1 {
+        let budget = self.budget.load(Ordering::Relaxed).max(1);
+        while g.bytes > budget && g.order.len() > 1 {
             let old = g.order.remove(0);
             if let Some(Some(pm)) = g.images.remove(&old) {
                 g.bytes = g
@@ -357,11 +456,6 @@ pub struct Renderer {
     /// 后台插图交付代数：每收到一批新图 +1。缺图页据此判断「图是不是已经到位」，
     /// 不依赖谁先调用 `poll_images`（渲染路径自己也会顺手收图）。
     img_gen: u64,
-    /// 已铺满整页的底图（按画布尺寸缓存，独立于正文插图缓存：
-    /// 插图一多就把 images 清空的话，底图会每页重算一遍，翻页直接卡住）。
-    bg_cache: HashMap<String, Option<Arc<Pixmap>>>,
-    /// 已铺满整页的底图是否完全不透明：不透明时直接整块拷贝，省掉一次全页重采样。
-    bg_flags: HashMap<String, bool>,
 }
 
 /// 后台解码任务：字节在 UI 线程读出（zip 解压很快），解码与缩放留在工作线程。
@@ -476,6 +570,15 @@ impl ImgQueue {
                 Err(e) => e.into_inner(),
             };
         }
+    }
+
+    /// 清掉尚未开始解码的排队任务（返回书架/换书时调用），正在解码的最多每线程一张会自然结束。
+    fn cancel_pending(&self) -> Vec<ImgJob> {
+        let mut q = match self.q.lock() {
+            Ok(q) => q,
+            Err(e) => e.into_inner(),
+        };
+        q.drain(..).map(|(_, _, j)| j).collect()
     }
 
     /// 关掉队列：返回还没开始解码的任务，供调用方撤销它们在共享缓存里的认领。
@@ -776,16 +879,21 @@ pub fn note_badge_rect(
     // 上边界是本行实测字脚：`under_gap` 就是划线到墨迹下缘的距离。
     let ink_bottom = uy - lines[li].under_gap;
     let next = lines[li + 1..].iter().find(|l| l.ink_top.is_some());
-    // 尺寸固定：下行是注音（注音带压在行顶那一层）时也不收窄——缩小只会变成一个
-    // 看不出内容的小点，固定尺寸反而更接近原版。
-    let bh = NOTE_BADGE_H;
-    // 以划线中心线为轴上下居中；上方空档不够（行距压紧把划线收回到字脚上）时
-    // 整体下移，上缘顶到本行字脚为止，绝不压进本行字形。
+    // 尺寸优先取满高；标记放在本行文本（含上方 rt 注音）下方的字脚之后。
+    let mut bh = NOTE_BADGE_H;
+    // 空间够时以划线中心线为轴上下居中（上缘仍不高于本行字脚）。
     let mut by = (uy - bh * 0.5).max(ink_bottom);
-    // 下行墨迹还在划线下方时，再夹一次下缘；下行墨迹已经越过划线（极限压紧叠字）
-    // 就没有可让的空间，保持「贴本行字脚」优先。
     if let Some(top) = next.and_then(|l| l.ink_top) {
-        if top - bh > ink_bottom {
+        let gap = top - ink_bottom;
+        if gap < bh {
+            // 行距压紧、下行带 rt 注音等极端情况：没有足够的行间空档时收紧高度，
+            // 贴着本行字脚下方放，宁可标记扁一点也不压住下一行的注音 / 正文。
+            bh = gap.clamp(0.0, NOTE_BADGE_H);
+            by = ink_bottom;
+            if bh < 1.5 {
+                return None;
+            }
+        } else {
             by = by.min(top - bh);
         }
     }
@@ -865,8 +973,6 @@ impl Renderer {
             img_ready: Arc::new(Mutex::new(Vec::new())),
             img_pending: Vec::new(),
             img_gen: 0,
-            bg_cache: HashMap::new(),
-            bg_flags: HashMap::new(),
         }
     }
 
@@ -961,6 +1067,21 @@ impl Renderer {
     /// 还有插图在后台解码：缺图页该继续等，别急着按「无图」重画。
     pub fn img_busy(&self) -> bool {
         !self.img_pending.is_empty()
+    }
+
+    /// 返回书架 / 换书时取消尚未开始的插图解码任务，清空等待名单与旧书结果，
+    /// 避免后台线程继续解码大图、和书架绘制抢 CPU / 磁盘。
+    pub fn cancel_pending_images(&mut self) {
+        if let Some(q) = &self.img_q {
+            for job in q.cancel_pending() {
+                self.store.unmark_pending(&job.key);
+            }
+        }
+        if let Ok(mut r) = self.img_ready.lock() {
+            r.clear();
+        }
+        self.img_pending.clear();
+        self.img_missed = false;
     }
 
     /// 换字体族（字形位图缓存挂在字体库上，随新字体库一起换掉；样式需由调用方重建）。
@@ -1151,90 +1272,64 @@ impl Renderer {
         }
     }
 
-    /// 主题底图铺成整页大小：小纹理平铺（原版背景图都是无缝贴图），
-    /// 整页图按画布尺寸重采样。结果按 (图源, 画布尺寸) 缓存，翻页重绘不重复解码。
-    fn background(&mut self, bg: theme::BgImg, pw: u32, ph: u32) -> Option<(Arc<Pixmap>, bool)> {
-        let key = format!(
-            "#bg|{:x}|{}x{}|{}",
-            bg.bytes.as_ptr() as usize,
-            pw,
-            ph,
-            bg.tile as u8
-        );
-        if let Some(v) = self.bg_cache.get(&key) {
-            let opaque = self.bg_flags.get(&key).copied().unwrap_or(false);
-            return v.clone().map(|pm| (pm, opaque));
-        }
-        let p = decode_pixmap(bg.bytes, None)
-            .and_then(|base| {
-                if !bg.tile {
-                    return resize_pixmap(&base, pw, ph);
-                }
-                let mut out = Pixmap::new(pw, ph)?;
-                let (bw, bh) = (base.width() as usize, base.height() as usize);
-                if bw == 0 || bh == 0 {
-                    return None;
-                }
-                // 目标初始全透明，把贴图按行整段拷贝与「逐块 draw_pixmap」结果一致，
-                // 但省掉几万次绘制调用：平铺一次只要几毫秒。
-                let src = base.data();
-                let (pw_u, ph_u) = (pw as usize, ph as usize);
-                let dst = out.data_mut();
-                for y in 0..ph_u {
-                    let sy = y % bh;
-                    let src_row = &src[sy * bw * 4..(sy + 1) * bw * 4];
-                    let row_off = y * pw_u * 4;
-                    let mut x = 0usize;
-                    while x < pw_u {
-                        let n = bw.min(pw_u - x);
-                        let d0 = row_off + x * 4;
-                        dst[d0..d0 + n * 4].copy_from_slice(&src_row[..n * 4]);
-                        x += n;
-                    }
-                }
-                Some(out)
-            })
-            .map(Arc::new);
-        // 生成时顺手量一次透明度：后续每页都靠这个标记决定能不能整块拷贝。
-        let opaque = p
-            .as_ref()
-            .is_some_and(|pm| pm.pixels().iter().all(|px| px.alpha() == 255));
-        if self.bg_cache.len() > 8 {
-            self.bg_cache.clear();
-            self.bg_flags.clear();
-        }
-        self.bg_flags.insert(key.clone(), opaque);
-        self.bg_cache.insert(key, p.clone());
-        p.map(|pm| (pm, opaque))
-    }
-
     pub fn render(&mut self, fr: &Frame, load: &dyn Fn(&str) -> Option<Vec<u8>>) -> Pixmap {
+        let trace_on = std::env::var_os("SUMIRE_TRACE").is_some();
+        let t_pre0 = std::time::Instant::now();
         let s = if fr.scale > 0.25 { fr.scale } else { 1.0 };
         let pw = ((fr.width as f32) * s).round().max(1.0) as u32;
         let ph = ((fr.height as f32) * s).round().max(1.0) as u32;
         let mut pm = Pixmap::new(pw, ph).unwrap();
-        pm.fill(Color::from_rgba8(
-            fr.theme.bg[0],
-            fr.theme.bg[1],
-            fr.theme.bg[2],
-            255,
-        ));
+        let t_alloc = t_pre0.elapsed();
+        let bg_rgba = [fr.theme.bg[0], fr.theme.bg[1], fr.theme.bg[2], 255];
         // 日间主题的底图：小纹理平铺、整页图拉伸，先铺满整张画布再画字。
+        // 不透明且尺寸一致的底图会整块覆盖整张画布，此时不必先用主题底色 fill 一遍
+        //（tiny-skia 的全幅 fill 在 O2 下实测很慢，白白多花几十 ms）。
+        let mut painted = false;
+        let mut bg_hit = true;
+        let mut bg_op = None;
+        let mut t_fill = 0.0f64;
         if let Some(bg) = fr.theme.bg_img {
-            if let Some((img, opaque)) = self.background(bg, pw, ph) {
+            let (bgres, hit) = background_pixmap(bg, pw, ph);
+            bg_hit = hit;
+            if let Some((img, opaque)) = bgres {
+                bg_op = Some(opaque);
                 if opaque && img.width() == pw && img.height() == ph {
                     // 尺寸一致且完全不透明：整块内存拷贝，比全页双线性重采样快两个数量级。
                     pm.data_mut().copy_from_slice(img.data());
+                    painted = true;
                 } else {
+                    for px in pm.data_mut().chunks_exact_mut(4) {
+                        px.copy_from_slice(&bg_rgba);
+                    }
                     let pp = PixmapPaint {
                         quality: tiny_skia::FilterQuality::Bilinear,
                         ..PixmapPaint::default()
                     };
                     pm.draw_pixmap(0, 0, img.as_ref().as_ref(), &pp, Transform::identity(), None);
+                    painted = true;
+                    t_fill = t_pre0.elapsed().as_secs_f64() * 1000.0;
                 }
             }
         }
-
+        if !painted {
+            let f0 = std::time::Instant::now();
+            for px in pm.data_mut().chunks_exact_mut(4) {
+                px.copy_from_slice(&bg_rgba);
+            }
+            t_fill = f0.elapsed().as_secs_f64() * 1000.0;
+        }
+        if trace_on {
+            eprintln!(
+                "pre alloc={:.1} fill={:.1} total={:.1} bg_hit={} bg_op={:?} painted={}",
+                t_alloc.as_secs_f64() * 1000.0,
+                t_fill,
+                t_pre0.elapsed().as_secs_f64() * 1000.0,
+                bg_hit,
+                bg_op,
+                painted
+            );
+        }
+        let t_pre = t_pre0.elapsed().as_secs_f64() * 1000.0;
         let scroll = fr.scroll;
         let visible = match fr.page {
             Some(r) => r,
@@ -1275,11 +1370,13 @@ impl Renderer {
         self.draw_deco(&mut pm, fr, visible.0, visible.1);
         let t_de = t_de0.elapsed();
         let total = t_draw.elapsed();
-        if std::env::var_os("SUMIRE_TRACE").is_some() && total.as_millis() >= 8 {
+        if trace_on && total.as_micros() >= 2000 {
             eprintln!(
-                "page {}x{} lines={}..{} img={:.1} rules={:.1} text={:.1} base={:.1} rt={:.1} emph={:.1} deco={:.1} total={:.1}ms",
+                "page {}x{} pre={:.1} bg_hit={} lines={}..{} img={:.1} rules={:.1} text={:.1} base={:.1} rt={:.1} emph={:.1} deco={:.1} total={:.1}ms",
                 pw,
                 ph,
+                t_pre,
+                bg_hit,
                 visible.0,
                 visible.1,
                 t_img.as_secs_f64() * 1000.0,
@@ -1988,6 +2085,85 @@ fn inkify(data: &mut [u8], w: u32, h: u32, fg: [u8; 3], bg: [u8; 3]) {
 ///
 /// 参考实现是先把图解码/缩放成显示规格再 1:1 绘制；这里同样预缩放，
 /// 避免绘制时用双线性拉伸（gaiji 之类小图放大会明显发糊）。
+/// 预乘 RGBA 的快速双线性重采样（16.16 定点权重）。用于图片放大缩放的显示纹理：
+/// 不追求 Lanczos 静态画质，优先每帧几毫秒内完成；输入输出均为预乘 RGBA8888。
+pub fn fast_resize_rgba(src: &[u8], w: usize, h: usize, tw: usize, th: usize) -> Option<Vec<u8>> {
+    if w == 0 || h == 0 || tw == 0 || th == 0 || src.len() < w * h * 4 {
+        return None;
+    }
+    if w == tw && h == th {
+        return Some(src[..w * h * 4].to_vec());
+    }
+    let (mut data, mut w, mut h) = (src.to_vec(), w, h);
+    // 缩小比超过 2 倍时先做整数倍 2x2 面积平均，再双线性，避免闪烁/混叠。
+    let kx = w / tw;
+    let ky = h / th;
+    if kx >= 2 || ky >= 2 {
+        let fx = kx.max(1);
+        let fy = ky.max(1);
+        if let Some((d, nw, nh)) = box_reduce(&data, w, h, fx, fy) {
+            data = d;
+            w = nw;
+            h = nh;
+        }
+    }
+    if w == tw && h == th {
+        return Some(data[..w * h * 4].to_vec());
+    }
+    let mut out = vec![0u8; tw * th * 4];
+    let sstride = w * 4;
+    let dstride = tw * 4;
+    // x 采样表：16.16 定点源坐标 + 双线性权重
+    let mut xtab: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(tw);
+    for tx in 0..tw {
+        let u = (((tx as f32 + 0.5) / tw as f32) * w as f32 - 0.5).clamp(0.0, (w - 1) as f32);
+        let fx = (u * 65536.0).round() as u32;
+        let sx0 = (fx >> 16) as usize;
+        let sx1 = (sx0 + 1).min(w - 1);
+        let wx = fx & 0xffff;
+        xtab.push((sx0, sx1, wx, 65536 - wx));
+    }
+    for ty in 0..th {
+        let v = (((ty as f32 + 0.5) / th as f32) * h as f32 - 0.5).clamp(0.0, (h - 1) as f32);
+        let fy = (v * 65536.0).round() as u32;
+        let sy0 = (fy >> 16) as usize;
+        let sy1 = (sy0 + 1).min(h - 1);
+        let wy = fy & 0xffff;
+        let wy0 = 65536 - wy;
+        let r0 = sy0 * sstride;
+        let r1 = sy1 * sstride;
+        let drow = ty * dstride;
+        for (tx, &(sx0, sx1, wx, wx0)) in xtab.iter().enumerate() {
+            let w00 = (wx0 as u64) * (wy0 as u64);
+            let w01 = (wx as u64) * (wy0 as u64);
+            let w10 = (wx0 as u64) * (wy as u64);
+            let w11 = (wx as u64) * (wy as u64);
+            let i00 = r0 + sx0 * 4;
+            let i01 = r0 + sx1 * 4;
+            let i10 = r1 + sx0 * 4;
+            let i11 = r1 + sx1 * 4;
+            let o = drow + tx * 4;
+            for ch in 0..4 {
+                let acc = data[i00 + ch] as u64 * w00
+                    + data[i01 + ch] as u64 * w01
+                    + data[i10 + ch] as u64 * w10
+                    + data[i11 + ch] as u64 * w11;
+                out[o + ch] = ((acc + (1u64 << 31)) >> 32) as u8;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// 预乘 RGBA 的 2x2 面积平均降采样（构建缩放查看的 mip 链）。
+pub fn mip_half(src: &[u8], w: usize, h: usize) -> Option<(Vec<u8>, u32, u32)> {
+    if w < 4 || h < 4 || src.len() < w * h * 4 {
+        return None;
+    }
+    let (d, nw, nh) = box_reduce(src, w, h, 2, 2)?;
+    Some((d, nw as u32, nh as u32))
+}
+
 pub fn resize_pixmap(p: &Pixmap, tw: u32, th: u32) -> Option<Pixmap> {
     let (w, h) = (p.width(), p.height());
     if w == tw && h == th {

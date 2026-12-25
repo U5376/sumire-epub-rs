@@ -128,10 +128,13 @@ fn copy_region(
     for y in 0..r.h as usize {
         let s_row = (r.y as usize + y) * src_stride + r.x as usize * 4;
         let d_row = (r.y as usize + y) * dst_stride + r.x as usize;
-        for x in 0..r.w as usize {
-            let p = s_row + x * 4;
-            // 预乘 RGBA 直接丢掉 alpha：等于与黑底合成，正是 0RGB 要的结果。
-            dst[d_row + x] = ((src[p] as u32) << 16) | ((src[p + 1] as u32) << 8) | src[p + 2] as u32;
+        let src_row = &src[s_row..s_row + r.w as usize * 4];
+        let dst_row = &mut dst[d_row..d_row + r.w as usize];
+        // 预乘 RGBA 直接丢掉 alpha：等于与黑底合成，正是 0RGB 要的结果。
+        // 按 4 字节块紧循环写，去掉逐像素下标边界检查，O3 下能自动向量化；
+        // 翻页动画每帧整屏上屏一次，这是除页面合成外最大的固定开销。
+        for (p, o) in src_row.chunks_exact(4).zip(dst_row.iter_mut()) {
+            *o = ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | p[2] as u32;
         }
     }
     true

@@ -1,8 +1,8 @@
 //! 阅读页：CPU 画布直绘 + iReader 翻页动画（仿真 / 滑动 / 覆盖 / 无）
 //! + 顶底栏 + 底部设置面板（覆在页面上） + 目录抽屉 + 选区笔记 + 整屏搜索。
 
-use super::{ease_out, mark_label_at, page_label, wid, ACCENT};
-use crate::app::{App, CanvasPress, DragTurn, NoteEdit, ReleaseAnim, TurnAnim};
+use super::{ease_out, ease_smooth, mark_label_at, page_label, wid, ACCENT};
+use crate::app::{App, CanvasPress, DragTurn, NoteEdit, ReleaseAnim, TurnAnim, ZoomView};
 use crate::reader::Zone;
 use crate::render::theme::Theme;
 use crate::render::Frame;
@@ -38,6 +38,63 @@ fn truncate_chars(s: &str, max: usize) -> String {
     let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
     out.push('…');
     out
+}
+
+/// 从当前页画布里裁一块区域做双线性放大，供选字放大镜使用。
+/// `cx/cy` 为源图物理像素中心，`zoom` 为相对原尺寸的放大倍数（输出像素步长 = 1/zoom 源像素）。
+fn magnifier_pic(src: &Pic, cx: f32, cy: f32, out_w: u32, out_h: u32, zoom: f32) -> Option<Pic> {
+    if src.w == 0 || src.h == 0 || out_w == 0 || out_h == 0 {
+        return None;
+    }
+    let sw = src.w as i32;
+    let sh = src.h as i32;
+    let (ow, oh) = (out_w as usize, out_h as usize);
+    let mut data = vec![0u8; ow * oh * 4];
+    let zoom = zoom.max(0.25);
+    let ox0 = ow as f32 * 0.5;
+    let oy0 = oh as f32 * 0.5;
+    let stride = sw as usize * 4;
+    // x 方向的源列与 8 位定点权重只跟输出列有关，整块预计算一次；
+    // 像素内循环改成整数乘加，避免每帧对 4 万多个输出像素逐通道做 f32 双线性。
+    let mut xtab: Vec<(usize, usize, u32, u32)> = Vec::with_capacity(ow);
+    for ox in 0..ow {
+        let u = cx + (ox as f32 + 0.5 - ox0) / zoom - 0.5;
+        let x0 = u.floor() as i32;
+        let fx = u - x0 as f32;
+        let xa = x0.clamp(0, sw - 1) as usize;
+        let xb = (x0 + 1).clamp(0, sw - 1) as usize;
+        let wx = (fx.clamp(0.0, 1.0) * 256.0).round() as u32;
+        xtab.push((xa * 4, xb * 4, 256 - wx, wx));
+    }
+    for oy in 0..oh {
+        let v = cy + (oy as f32 + 0.5 - oy0) / zoom - 0.5;
+        let y0 = v.floor() as i32;
+        let fy = (v - y0 as f32).clamp(0.0, 1.0);
+        let ya = y0.clamp(0, sh - 1) as usize * stride;
+        let yb = (y0 + 1).clamp(0, sh - 1) as usize * stride;
+        let wy = (fy * 256.0).round() as u32;
+        let wy0 = 256 - wy;
+        let row = oy * ow * 4;
+        for (ox, &(xa4, xb4, wx0, wx)) in xtab.iter().enumerate() {
+            let w00 = wx0 * wy0;
+            let w01 = wx * wy0;
+            let w10 = wx0 * wy;
+            let w11 = wx * wy;
+            let i00 = ya + xa4;
+            let i01 = ya + xb4;
+            let i10 = yb + xa4;
+            let i11 = yb + xb4;
+            let d = row + ox * 4;
+            for ch in 0..4 {
+                let acc = src.data[i00 + ch] as u32 * w00
+                    + src.data[i01 + ch] as u32 * w01
+                    + src.data[i10 + ch] as u32 * w10
+                    + src.data[i11 + ch] as u32 * w11;
+                data[d + ch] = ((acc + 32768) >> 16) as u8;
+            }
+        }
+    }
+    Some(Pic::new(out_w, out_h, data))
 }
 
 /// 顶底栏自绘图标：0 目录 / 1 书签 / 2 搜索 / 3 置顶 / 4 设置 / 5 太阳 / 6 月牙。
@@ -114,6 +171,7 @@ const DRAG_START: f32 = 6.0;
 
 #[allow(clippy::too_many_arguments)]
 fn page_key_of(
+    book_id: &str,
     chapter: usize,
     lines: usize,
     scroll: f32,
@@ -128,6 +186,7 @@ fn page_key_of(
 ) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hh = std::collections::hash_map::DefaultHasher::new();
+    book_id.hash(&mut hh);
     epoch.hash(&mut hh);
     chapter.hash(&mut hh);
     ((scroll * 4.0) as i64).hash(&mut hh);
@@ -150,6 +209,7 @@ fn page_key(
     scale: f32,
 ) -> u64 {
     page_key_of(
+        &r.book.id,
         r.chapter,
         r.layout.lines.len(),
         scroll,
@@ -280,6 +340,15 @@ impl App {
         crate::budget::current().page_bytes
     }
 
+    fn release_prefetch_key(&mut self, key: u64) {
+        if let Some(p) = &mut self.prefetcher {
+            p.release(key);
+        }
+        if let Some(pos) = self.prefetch_slots.iter().position(|k| *k == key) {
+            self.prefetch_slots.remove(pos);
+        }
+    }
+
     fn cached_page(&mut self, key: u64) -> Option<Arc<Pic>> {
         let pos = self.page_cache.iter().position(|(k, _)| *k == key)?;
         let (k, p) = self.page_cache.remove(pos);
@@ -288,11 +357,39 @@ impl App {
         Some(out)
     }
 
+    /// 页缓存未命中时，直接从后台预载的「已完成」队列里按页键取成品：
+    /// 翻页动画期间会暂停批量回收（避免整页拷贝抢帧），这时起手 / 落地的邻页
+    /// 必须能从成品队列直接拿，不能看不到又同步重画一遍。
+    fn cached_or_take(&mut self, key: u64) -> Option<Arc<Pic>> {
+        if let Some(p) = self.cached_page(key) {
+            return Some(p);
+        }
+        let d = self.prefetcher.as_ref()?.take_key(key)?;
+        self.release_prefetch_key(d.key);
+        match d.pic {
+            Some(pic) => {
+                self.put_cache(d.key, pic.clone());
+                Some(pic)
+            }
+            None => {
+                if self.prefetch_fail.len() < 32 {
+                    self.prefetch_fail.push(d.key);
+                }
+                None
+            }
+        }
+    }
+
     fn put_cache(&mut self, key: u64, pic: Arc<Pic>) {
         if self.page_cache.iter().any(|(k, _)| *k == key) {
             return;
         }
         self.page_cache.push((key, pic));
+        self.trim_page_cache();
+    }
+
+    /// 按当前内存预算收紧页纹理缓存（切到省内存档位时立即淘汰最旧页）。
+    pub fn trim_page_cache(&mut self) {
         let bytes = |p: &Arc<Pic>| p.data.len();
         let mut total: usize = self.page_cache.iter().map(|(_, p)| bytes(p)).sum();
         while self.page_cache.len() > Self::cache_pages()
@@ -304,7 +401,7 @@ impl App {
     }
 
     fn stash_canvas(&mut self) {
-        if self.canvas_missing.is_some() {
+        if self.canvas_missing.is_some() || self.canvas_transient {
             return;
         }
         let Some(key) = self.canvas_key else { return };
@@ -316,25 +413,30 @@ impl App {
         }
     }
 
-    /// 当前章的本章划线（含笔记编辑时正在输入的预览色）。
+    /// 当前章的本章划线（含已激活的笔记编辑预览色）。
+    /// 注意：只有「点已有划线进入编辑」(carried) 才移除 seed 对应的旧线并由预览线替代；
+    /// 新选区只是继承重合划线的颜色样式，seed 不能把原划线从画面里抹掉。
     fn hl_ranges(&self, ch: usize) -> Vec<(usize, usize, [u8; 3], u8, bool)> {
         let mut hl = self.notes.ranges(&self.cur_key, ch);
         if let Some(ne) = &self.note_edit {
-            if ne.ch == ch {
-                if let Some((a, b)) = ne.seed {
-                    hl.retain(|h| !(h.0 == a && h.1 == b));
+            // 新选区默认只是选中文字：点了样式（active）之后才画预览划线。
+            if ne.ch == ch && ne.active {
+                if ne.carried {
+                    if let Some((a, b)) = ne.seed {
+                        hl.retain(|h| !(h.0 == a && h.1 == b));
+                    }
                 }
-                // 正在编辑的划线（新划 / 改已有）都要在页面上实时看到预览，不能因为 seed 是 Some 就漏画
                 if ne.b > ne.a {
-                    let (pa, pb) = self.preview_span(ch, ne).unwrap_or((ne.a, ne.b));
-                    hl.push((pa, pb, ne.color, ne.style, !ne.text.buf.trim().is_empty()));
+                    if let Some((pa, pb)) = self.preview_span(ch, ne) {
+                        hl.push((pa, pb, ne.color, ne.style, !ne.text.buf.trim().is_empty()));
+                    }
                 }
             }
         }
         hl
     }
 
-    fn chapter_page_info(&self, target: usize, last: bool, scale: f32) -> Option<ChapterPage> {
+    fn chapter_page_at(&self, target: usize, page: usize, scale: f32) -> Option<ChapterPage> {
         let theme_key = self.settings.theme_key();
         let reader = self.reader.as_ref()?;
         let pad_y = reader.pad_y();
@@ -350,9 +452,12 @@ impl App {
             Some(p) if p.chapter == target => p,
             _ => return None,
         };
-        let tops = p.layout.page_tops(reader.h, pad_y);
         let ranges = p.layout.page_line_ranges(reader.h, pad_y);
-        let pg = if last { ranges.len().saturating_sub(1) } else { 0 };
+        if ranges.is_empty() {
+            return None;
+        }
+        let pg = page.min(ranges.len() - 1);
+        let tops = p.layout.page_tops(reader.h, pad_y);
         let top = *tops.get(pg)?;
         let range = ranges
             .get(pg)
@@ -361,6 +466,7 @@ impl App {
             .map(|(a, b)| (a, b - 1));
         let hl = self.notes.ranges(&self.cur_key, target);
         let key = page_key_of(
+            &reader.book.id,
             target,
             p.layout.lines.len(),
             top,
@@ -382,6 +488,25 @@ impl App {
         })
     }
 
+    fn chapter_page_info(&self, target: usize, last: bool, scale: f32) -> Option<ChapterPage> {
+        let reader = self.reader.as_ref()?;
+        let pre = if target < reader.chapter {
+            reader.pre_prev.as_ref()
+        } else {
+            reader.pre_next.as_ref()
+        };
+        let p = match pre {
+            Some(p) if p.chapter == target => p,
+            _ => return None,
+        };
+        let ranges = p.layout.page_line_ranges(reader.h, reader.pad_y());
+        if ranges.is_empty() {
+            return None;
+        }
+        let pg = if last { ranges.len() - 1 } else { 0 };
+        self.chapter_page_at(target, pg, scale)
+    }
+
     fn render_page_raw(
         &mut self,
         src: PageSrc,
@@ -393,6 +518,8 @@ impl App {
         scale: f32,
         lazy: bool,
     ) -> Option<Arc<Pic>> {
+        let prof = std::env::var_os("SUMIRE_T").is_some();
+        let t0 = prof.then(std::time::Instant::now);
         let th = self.settings.theme();
         let reader = self.reader.as_ref()?;
         let renderer = self.renderer.as_mut()?;
@@ -446,6 +573,9 @@ impl App {
         let missed = renderer.take_img_missed();
         renderer.async_imgs = false;
         if missed {
+            if let Some(t0) = t0 {
+                eprintln!("render_page_raw missed lazy={lazy} {:.1}ms", t0.elapsed().as_secs_f64() * 1000.0);
+            }
             return None;
         }
         // 画布尺寸必须和屏幕物理像素严格一致：高分屏下 r.w/r.h 可能是小数，
@@ -470,10 +600,26 @@ impl App {
             }
             pic = Pic::new(tw, th_px, data);
         }
+        if let Some(t0) = t0 {
+            let ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ms > 4.0 {
+                let ch = match src {
+                    PageSrc::Cur => reader.chapter,
+                    PageSrc::Pre(c) => c,
+                };
+                eprintln!(
+                    "render_page_raw ch={ch} ms={ms:.1} lazy={lazy} hl={} range={:?}",
+                    hl.len(),
+                    range
+                );
+            }
+        }
         Some(Arc::new(pic))
     }
 
     /// 在「无划线底图」上叠画当前划线与选区：克隆底图像素 + 画矢量线，比重排整页文字快一个量级。
+    /// `reuse`：把上一次实时预览画布的像素缓冲原地拿来复用（拖选区手柄 / 切颜色时省一次
+    /// 7MB 新分配 + 二次整页拷贝，也避免反复分配释放把堆打碎）。
     fn compose_highlights(
         &mut self,
         base: &Pic,
@@ -481,13 +627,13 @@ impl App {
         w_dp: f32,
         h_dp: f32,
         scale: f32,
+        reuse: bool,
     ) -> Option<Arc<Pic>> {
         let th = self.settings.theme();
         let reader = self.reader.as_ref()?;
         let renderer = self.renderer.as_ref()?;
         let range = reader.page_range();
         let size = tiny_skia::IntSize::from_wh(base.w, base.h)?;
-        let mut pm = tiny_skia::Pixmap::from_vec(base.data.clone(), size)?;
         let fr = Frame {
             layout: &*reader.layout,
             view: &reader.view,
@@ -500,8 +646,30 @@ impl App {
             scale,
             highlights: hl,
         };
+        if reuse {
+            if let Some(arc) = self.canvas.as_mut() {
+                if let Some(pic) = Arc::get_mut(arc) {
+                    if pic.w == base.w && pic.h == base.h && pic.data.len() == base.data.len() {
+                        let mut data = std::mem::take(&mut pic.data);
+                        data.copy_from_slice(&base.data);
+                        if let Some(pm) = tiny_skia::Pixmap::from_vec(data, size) {
+                            return {
+                                let mut pm = pm;
+                                renderer.draw_highlights(&mut pm, &fr);
+                                pic.data = pm.take();
+                                Some(arc.clone())
+                            };
+                        }
+                        // 理论上不会走到；恢复缓冲后让下面重新分配。
+                        pic.data = base.data.clone();
+                        return None;
+                    }
+                }
+            }
+        }
+        let mut pm = tiny_skia::Pixmap::from_vec(base.data.clone(), size)?;
         renderer.draw_highlights(&mut pm, &fr);
-        Some(Arc::new(Pic::from_pixmap(&pm)))
+        Some(Arc::new(Pic::from_pixmap_owned(pm)))
     }
 
     /// 当前页画布：命中缓存直接复用，否则渲染一页（缺图时保留旧画布并等后台图）。
@@ -516,13 +684,26 @@ impl App {
             let base_key = page_key(r, r.scroll, theme_key, &[], scale);
             (key, base_key, r.w, r.h, (r.w * scale).round() as u32, (r.h * scale).round() as u32, hl)
         };
+        let transient = self.note_edit.is_some();
         if self.canvas_key == Some(key) && self.canvas.is_some() {
             return self.canvas.clone();
         }
-        if let Some(p) = self.cached_page(key) {
+        if let Some(p) = self.cached_or_take(key) {
+            // 缓存页可能来自预取（带/不带划线）；无划线时它本身就是底图，同步更新 canvas_base，
+            // 否则下一页打开划线/笔记浮窗时仍拿上一页的底图去比对、失配后整页重画甚至错位。
+            if hl.is_empty() {
+                self.canvas_base = Some((base_key, p.clone()));
+            } else if self
+                .canvas_base
+                .as_ref()
+                .is_some_and(|(k, _)| *k != base_key)
+            {
+                self.canvas_base = None;
+            }
             self.canvas = Some(p.clone());
             self.canvas_key = Some(key);
             self.canvas_missing = None;
+            self.canvas_transient = transient;
             return Some(p);
         }
         // 排版参数刚改、防抖还没生效：先接着显示旧画布，别闪白。
@@ -534,7 +715,7 @@ impl App {
         // 1) 取无划线底图（同一页反复切划线颜色 / 样式时直接命中）
         let base: Option<Arc<Pic>> = match &self.canvas_base {
             Some((k, p)) if *k == base_key => Some(p.clone()),
-            _ => match self.cached_page(base_key) {
+            _ => match self.cached_or_take(base_key) {
                 Some(p) => {
                     self.canvas_base = Some((base_key, p.clone()));
                     Some(p)
@@ -560,13 +741,25 @@ impl App {
         let pic = if hl.is_empty() {
             base
         } else {
-            self.compose_highlights(&base, &hl, w_dp, h_dp, scale).unwrap_or(base)
+            let reuse = self.canvas_transient && self.canvas.is_some();
+            let t_c = std::env::var_os("SUMIRE_T").is_some().then(std::time::Instant::now);
+            let p = self.compose_highlights(&base, &hl, w_dp, h_dp, scale, reuse).unwrap_or(base);
+            if let Some(t0) = t_c {
+                eprintln!(
+                    "compose_hl reuse={reuse} hl={} ms={:.2}",
+                    hl.len(),
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+            p
         };
-        if self.canvas_key.is_some() {
+        // 带实时预览的画布每帧 key 都可能变：不能塞进页缓存，否则会把正常页挤掉。
+        if self.canvas_key.is_some() && !self.canvas_transient {
             self.stash_canvas();
         }
         self.canvas = Some(pic.clone());
         self.canvas_key = Some(key);
+        self.canvas_transient = transient;
         self.canvas_missing = None;
         Some(pic)
     }
@@ -625,6 +818,8 @@ impl App {
 
     /// 邻页位图：先查缓存（预载 / 刚翻过），没有再同步渲染一页，并放进缓存。
     pub(crate) fn ensure_neighbor_pic(&mut self, dir: i8, scale: f32, lazy: bool) -> Option<(u64, Arc<Pic>)> {
+        let prof = std::env::var_os("SUMIRE_T").is_some();
+        let t0 = prof.then(std::time::Instant::now);
         let mut info = self.neighbor_info(dir, scale);
         if info.is_none() {
             if let Some(r) = &mut self.reader {
@@ -633,7 +828,13 @@ impl App {
             info = self.neighbor_info(dir, scale);
         }
         let info = info?;
-        if let Some(p) = self.cached_page(info.key) {
+        if let Some(p) = self.cached_or_take(info.key) {
+            if let Some(t0) = t0 {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                if ms > 4.0 {
+                    eprintln!("neighbor dir={dir} hit=true same={} {ms:.1}ms", info.same_chapter);
+                }
+            }
             return Some((info.key, p));
         }
         let pic = if info.same_chapter {
@@ -667,7 +868,72 @@ impl App {
             }
         };
         self.put_cache(info.key, pic.clone());
+        if let Some(t0) = t0 {
+            eprintln!(
+                "neighbor dir={dir} hit=false same={} sync {:.1}ms",
+                info.same_chapter,
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
         Some((info.key, pic))
+    }
+
+    /// 只查内存页缓存 / 后台成品队列，不做同步渲染；拖动换向等热路径先用它。
+    fn neighbor_take_cached(&mut self, dir: i8, scale: f32) -> (Option<Arc<Pic>>, Option<u64>) {
+        match self.neighbor_info(dir, scale) {
+            Some(info) => (self.cached_or_take(info.key), Some(info.key)),
+            None => (None, None),
+        }
+    }
+
+    /// 翻页起手 / 拖动换向取邻页：
+    /// 1) 内存 / 预载成品命中直接返回；
+    /// 2) 这一页正在后台预载时短暂等它画完（条件变量，不空转），避免 UI 再同步画一遍
+    ///    ——图片页重复解码+缩放会卡几十毫秒，正是点按起手/换向掉帧的来源；
+    /// 3) 没排上或超时才现场渲染兜底（跨章邻章版面未就绪也走这条老路）。
+    fn neighbor_wait_pic(&mut self, dir: i8, scale: f32, wait_ms: u64) -> (Option<Arc<Pic>>, Option<u64>) {
+        let Some(info) = self.neighbor_info(dir, scale) else {
+            return match self.ensure_neighbor_pic(dir, scale, false) {
+                Some((k, p)) => (Some(p), Some(k)),
+                None => (None, None),
+            };
+        };
+        let key = info.key;
+        if let Some(p) = self.cached_or_take(key) {
+            return (Some(p), Some(key));
+        }
+        if wait_ms > 0 && !self.prefetch_fail.contains(&key) {
+            if let Some(pf) = self.prefetcher.as_ref() {
+                if pf.queued.contains(&key) {
+                    if let Some(d) =
+                        pf.wait_key(key, std::time::Duration::from_millis(wait_ms))
+                    {
+                        self.release_prefetch_key(d.key);
+                        if let Some(pic) = d.pic {
+                            self.put_cache(d.key, pic.clone());
+                            return (Some(pic), Some(key));
+                        }
+                        if self.prefetch_fail.len() < 32 {
+                            self.prefetch_fail.push(d.key);
+                        }
+                    }
+                }
+            }
+        }
+        match self.ensure_neighbor_pic(dir, scale, false) {
+            Some((k, p)) => (Some(p), Some(k)),
+            None => (None, Some(key)),
+        }
+    }
+
+    /// 页眉 / 页脚切到目标页（章节名 + 全书页码），翻页动画真正开始时才调用。
+    fn set_turn_labels(&mut self, dir: i8) {
+        if let Some(r) = self.reader.as_mut() {
+            let (t, c, tot) = r.neighbor_labels(dir as i32);
+            self.nb_lbl = Some((dir, t, page_label(c, tot), false));
+        } else {
+            self.nb_lbl = None;
+        }
     }
 
     pub(crate) fn chapter_now(&self) -> usize {
@@ -730,9 +996,10 @@ impl App {
         self.persist();
         self.prefetch_last = 0.0;
         // 翻页落地后给「点划线」加一个短冷却（约 0.22s）：连续翻页时手指抖动 / 连点不会误弹划线笔记窗。
-        self.turn_tap_guard = self.time + 0.22;
+        self.turn_tap_guard = self.time + 0.40;
         self.marks_loc.clear();
-        self.redraw();
+        // 这里不再 request_redraw：调用点都在本帧 build_ui/ui_tick 内，本帧紧接着就会
+        // 画新页；多排一帧会让落地后马上重复上屏一次同画面，随后空等一帧（落地顿挫）。
     }
 
     fn start_turn(&mut self, dir: i8) -> bool {
@@ -744,33 +1011,40 @@ impl App {
             self.apply_turn(dir);
             return true;
         }
-        // 先把邻页画好再起动画：第一帧就有东西在动，不会出现空白。
+        // 先把邻页拿到再起动画：第一帧就有东西在动，不会出现空白。
+        // 正在后台预载的邻页直接等成品，不再在 UI 线程重复画一遍；拿到后把
+        // 动画起点取为「现在」，避免同步/等待耗时吃掉动画前几帧造成顿挫。
         let scale = self.density.max(0.5);
-        let n = self.ensure_neighbor_pic(dir, scale, false);
-        let (neighbor, neighbor_key) = match n {
-            Some((k, p)) => (Some(p), Some(k)),
-            None => (None, None),
-        };
-        // 页眉 / 页脚立刻换成目标页（章节名 + 全书页码），不等动画结束才跳变
-        if let Some(r) = self.reader.as_mut() {
-            let (t, c, tot) = r.neighbor_labels(dir as i32);
-            self.nb_lbl = Some((dir, t, page_label(c, tot), false));
+        let (neighbor, neighbor_key) = self.neighbor_wait_pic(dir, scale, 80);
+        let t0 = self.time.max(self.now());
+        self.time = t0;
+        if neighbor.is_some() {
+            self.set_turn_labels(dir);
         } else {
             self.nb_lbl = None;
         }
         self.turn = Some(TurnAnim {
             dir,
-            t0: self.time,
-            // 仿真：纵向卷轴剥页 220~250ms ease-out（手册 §4.2 实测）；滑动 0.22s
-            dur: if self.settings.anim == 1 { 0.24 } else { 0.22 },
+            t0,
+            // 仿真：纵向卷轴剥页 220~250ms ease-out（手册 §4.2 实测）；滑动 0.24s smoothstep
+            dur: 0.24,
             neighbor,
             neighbor_key,
+            wait_start: t0,
         });
         self.bars_shown = false;
         self.show_panel = false;
-        // 注意：这里不能把 canvas_key 清空。清空会让下一帧 ensure_canvas 认为当前页没有渲染结果，
+        // 立即把下一页之后的一页发给后台（动画期间也喂任务），快速连点不用回退同步现画。
+        // 先把旧窗口里还没开工的任务清掉，两条后台线程只留给接下来要翻到的页。
+        if let Some(p) = self.prefetcher.as_mut() {
+            p.clear_pending();
+        }
+        self.prefetch_last = 0.0;
+        // 注意 1：这里不能把 canvas_key 清空。清空会让下一帧 ensure_canvas 认为当前页没有渲染结果，
         // 在动画第一帧同步整页重绘（数十 ms），造成「点一下先卡一下再开始滑」。
-        self.redraw();
+        // 注意 2：这里不要 request_redraw：本帧 paint_pages 就会画动画首帧；再请求一次会让
+        // 下一帧几乎零间隔地重复画一遍、随后空等 16ms，起手看起来就是一次掉帧。
+        // 后续帧由 needs_frame + about_to_wait 的 60Hz 节拍驱动。
         true
     }
 
@@ -828,20 +1102,102 @@ impl App {
         scale: f32,
         theme_key: u16,
     ) -> bool {
-        let (top, range, key, hl) = {
+        // delta 是「线性翻页步数」：越过章末 / 章首时自动映射到邻章首页 / 末页，
+        // 这样章节交界处 ±3 页的窗口也能在后台预渲染，跨章来回翻不再落回 UI 线程现画。
+        let (key, chapter, page, top, hl, range, pad_x, path, base, is_cur) = {
             let Some(r) = self.reader.as_ref() else { return false };
             if r.sel.is_some() {
                 return false;
             }
+            let n = r.page_count() as i32;
             let target = r.page as i32 + delta;
-            if target < 0 || target as usize >= r.page_count() {
-                return false;
+            if target >= 0 && target < n {
+                let tp = target as usize;
+                let Some((top, range)) = r.page_frame(tp) else { return false };
+                let hl = self.notes.ranges(&self.cur_key, r.chapter);
+                let key = page_key(r, top, theme_key, &hl, scale);
+                let ab = match range {
+                    Some(v) => v,
+                    None => r.layout.visible_range(top, top + r.h),
+                };
+                let base = crate::epub::container::dir_of(
+                    r.book.chapters.get(r.chapter).map(|c| c.name.as_str()).unwrap_or(""),
+                );
+                (
+                    key,
+                    r.chapter,
+                    tp,
+                    top,
+                    hl,
+                    ab,
+                    r.layout.pad_x,
+                    r.book.path.clone(),
+                    base,
+                    true,
+                )
+            } else if target >= n {
+                let target_ch = r.chapter + 1;
+                if target_ch >= r.chapter_count() {
+                    return false;
+                }
+                let next_pg = (target - n) as usize;
+                let Some(cp) = self.chapter_page_at(target_ch, next_pg, scale) else { return false };
+                let Some(pre) = r.pre_next.as_ref().filter(|p| p.chapter == target_ch) else { return false };
+                let ab = match cp.range {
+                    Some(v) => v,
+                    None => pre.layout.visible_range(cp.top, cp.top + r.h),
+                };
+                let base = crate::epub::container::dir_of(
+                    r.book.chapters.get(target_ch).map(|c| c.name.as_str()).unwrap_or(""),
+                );
+                (
+                    cp.key,
+                    target_ch,
+                    next_pg,
+                    cp.top,
+                    cp.hl,
+                    ab,
+                    pre.layout.pad_x,
+                    r.book.path.clone(),
+                    base,
+                    false,
+                )
+            } else {
+                if r.chapter == 0 {
+                    return false;
+                }
+                let target_ch = r.chapter - 1;
+                let Some(pre) = r.pre_prev.as_ref().filter(|p| p.chapter == target_ch) else { return false };
+                let total = pre.layout.page_line_ranges(r.h, r.pad_y()).len() as i32;
+                let prev_pg = total + target;
+                if prev_pg < 0 {
+                    return false;
+                }
+                let prev_pg = prev_pg as usize;
+                let Some(cp) = self.chapter_page_at(target_ch, prev_pg, scale) else { return false };
+                let ab = match cp.range {
+                    Some(v) => v,
+                    None => pre.layout.visible_range(cp.top, cp.top + r.h),
+                };
+                let base = crate::epub::container::dir_of(
+                    r.book.chapters.get(target_ch).map(|c| c.name.as_str()).unwrap_or(""),
+                );
+                (
+                    cp.key,
+                    target_ch,
+                    prev_pg,
+                    cp.top,
+                    cp.hl,
+                    ab,
+                    pre.layout.pad_x,
+                    r.book.path.clone(),
+                    base,
+                    false,
+                )
             }
-            let Some((top, range)) = r.page_frame(target as usize) else { return false };
-            let hl = self.notes.ranges(&self.cur_key, r.chapter);
-            let key = page_key(r, top, theme_key, &hl, scale);
-            (top, range, key, hl)
         };
+        // 先做缓存/队列/失败表检查；已经预取过的页不再克隆整页行文本与高亮列表，
+        // 翻页时每个 tick 扫 ±3 窗口只有真正缺的 1~2 页会构造 PageJob。
         if self.page_cache.iter().any(|(k, _)| *k == key) {
             return false;
         }
@@ -851,37 +1207,49 @@ impl App {
         if self.prefetch_fail.contains(&key) {
             return false;
         }
-        let (lines, pad_x, path, base, chapter, page, view) = {
+        let lines = {
             let Some(r) = self.reader.as_ref() else { return false };
-            let (a, b) = match range {
-                Some(v) => v,
-                None => r.layout.visible_range(top, top + r.h),
+            if is_cur {
+                crate::render::prefetch::slice_lines(&r.layout.lines, range.0, range.1)
+            } else {
+                let pre = if chapter < r.chapter {
+                    r.pre_prev.as_ref()
+                } else {
+                    r.pre_next.as_ref()
+                };
+                match pre {
+                    Some(p) if p.chapter == chapter => {
+                        crate::render::prefetch::slice_lines(&p.layout.lines, range.0, range.1)
+                    }
+                    _ => return false,
+                }
+            }
+        };
+        let view = if is_cur {
+            let hit = match &self.prefetch_view {
+                Some((c, v)) if *c == chapter => Some(v.clone()),
+                _ => None,
             };
-            let lines = crate::render::prefetch::slice_lines(&r.layout.lines, a, b);
-            let base = crate::epub::container::dir_of(
-                r.book
-                    .chapters
-                    .get(r.chapter)
-                    .map(|c| c.name.as_str())
-                    .unwrap_or(""),
-            );
-            let view = match self.prefetch_view.as_ref() {
-                Some((c, v)) if *c == r.chapter => v.clone(),
-                _ => {
+            match hit {
+                Some(v) => v,
+                None => {
+                    let Some(r) = self.reader.as_ref() else { return false };
                     let v = Arc::new(r.view.clone());
-                    self.prefetch_view = Some((r.chapter, v.clone()));
+                    self.prefetch_view = Some((chapter, v.clone()));
                     v
                 }
+            }
+        } else {
+            let Some(r) = self.reader.as_ref() else { return false };
+            let pre = if chapter < r.chapter {
+                r.pre_prev.as_ref()
+            } else {
+                r.pre_next.as_ref()
             };
-            (
-                lines,
-                r.layout.pad_x,
-                r.book.path.clone(),
-                base,
-                r.chapter,
-                (r.page as i32 + delta) as usize,
-                view,
-            )
+            match pre {
+                Some(p) if p.chapter == chapter => Arc::new(p.view.clone()),
+                _ => return false,
+            }
         };
         let job = crate::render::prefetch::PageJob {
             key,
@@ -912,19 +1280,20 @@ impl App {
         ok
     }
 
-    fn collect_prefetched(&mut self) {
+    pub(crate) fn collect_prefetched(&mut self) {
+        // 翻页动画（点击 / 拖动松手补完）期间不做整页成品拷贝与纹理上传：
+        // 每张成品要复制一份整屏像素，抢在动画帧里会造成明显掉帧；结果留在后台完成队列，
+        // 起手 / 落地真正需要的页由 `cached_or_take` 按页键单独取走，其余等动画结束再收。
+        if self.turn.is_some() || self.drag_turn.is_some() {
+            return;
+        }
         const PER_CALL: usize = 4;
         for _ in 0..PER_CALL {
             let d = match self.prefetcher.as_ref().and_then(|p| p.take_one()) {
                 Some(d) => d,
                 None => break,
             };
-            if let Some(p) = &mut self.prefetcher {
-                p.release(d.key);
-            }
-            if let Some(pos) = self.prefetch_slots.iter().position(|k| *k == d.key) {
-                self.prefetch_slots.remove(pos);
-            }
+            self.release_prefetch_key(d.key);
             let (ch, pg) = match self.reader.as_ref() {
                 Some(r) => (r.chapter, r.page),
                 None => break,
@@ -933,15 +1302,16 @@ impl App {
                 if (d.chapter as i64 - ch as i64).abs() > 1 {
                     continue;
                 }
-            } else if (d.page as i64 - pg as i64).abs() > 4 {
+            } else if (d.page as i64 - pg as i64).abs() > 3 {
+                // 只收当前 ±3 页窗口内的结果；更早发出的旧窗口结果直接丢弃，
+                // 否则会挤占刚铺好的新窗口缓存，来回翻页时命中率反而下降（内容闪一下重画）。
                 continue;
             }
             if self.page_cache.iter().any(|(k, _)| *k == d.key) {
                 continue;
             }
-            match d.pm {
-                Some(pm) => {
-                    let pic = Arc::new(Pic::from_pixmap(&pm));
+            match d.pic {
+                Some(pic) => {
                     self.put_cache(d.key, pic);
                 }
                 None => {
@@ -953,6 +1323,62 @@ impl App {
         }
     }
 
+    /// 接收邻章后台预载结果；签名 / 章节 / 请求序号对不上就丢弃。
+    pub fn poll_chapter_preloads(&mut self) -> bool {
+        let mut done = Vec::new();
+        if let Some(pf) = self.chapter_prefetch.as_ref() {
+            while let Some(d) = pf.try_take() {
+                done.push(d);
+            }
+        }
+        if done.is_empty() {
+            return false;
+        }
+        let mut adopted = false;
+        for d in done {
+            let Some(pos) = self.pre_pending.iter().position(|(seq, _, _, _)| *seq == d.seq) else {
+                continue;
+            };
+            let (_, dir, target, sig) = self.pre_pending.remove(pos);
+            if target != d.chapter || sig != d.sig {
+                continue;
+            }
+            if let Some(r) = &mut self.reader {
+                if r.adopt_preload(d, dir) {
+                    adopted = true;
+                }
+            }
+        }
+        adopted
+    }
+
+    /// 把尚未就绪的邻章排版交给后台线程，UI 线程不再在空闲帧里同步 preload_neighbor。
+    fn request_chapter_preload(&mut self, dir: i32) {
+        let Some(r) = self.reader.as_ref() else { return };
+        let target = r.chapter as i32 + dir;
+        if target < 0 || target as usize >= r.book.chapters.len() {
+            return;
+        }
+        let target = target as usize;
+        let sig = r.layout_sig();
+        if r.neighbor_ready(dir) {
+            return;
+        }
+        if self
+            .pre_pending
+            .iter()
+            .any(|(_, d, t, s)| *d == dir && *t == target && *s == sig)
+        {
+            return;
+        }
+        let Some(job) = crate::reader::chprefetch::neighbor_job(r, target, sig) else { return };
+        let Some(pf) = self.chapter_prefetch.as_mut() else { return };
+        let seq = pf.submit(job);
+        if seq != 0 {
+            self.pre_pending.push((seq, dir, target, sig));
+        }
+    }
+
     /// 空闲帧在后台线程预渲染邻页 + 预载邻章版面（每帧收几张成品）。
     pub fn prefetch_pages(&mut self) {
         if self.reader.is_none() || self.renderer.is_none() {
@@ -961,39 +1387,73 @@ impl App {
         if self.show_search || self.exit_anim.is_some() || !self.reading {
             return;
         }
-        self.collect_prefetched();
+        // 划线笔记编辑 / 拖选区手柄期间不做邻页预取：预览画布每帧在变，
+        // 这时抢后台线程只会让拖动手柄和放大镜掉帧。
+        if self.note_edit.is_some() {
+            return;
+        }
+        // 翻页动画期间：不批量收成品（避免抢帧），但继续给后台工作线程喂下一页 / 下两页，
+        // 这样快速连点 / 连划时下一拍的邻页已在后台画好，不会在按键那一帧同步现画（卡帧根因）。
+        let animating = self.turn.is_some() || self.drag_turn.is_some();
+        if !animating {
+            self.poll_chapter_preloads();
+            self.collect_prefetched();
+        }
         let now = self.time;
-        if now - self.prefetch_last < 0.08 {
+        let gap = if animating { 0.05 } else { 0.08 };
+        if now - self.prefetch_last < gap {
             return;
         }
         self.prefetch_last = now;
-        if self.turn.is_some() || self.drag_turn.is_some() || self.typo_dirty || self.canvas_missing.is_some() || self.canvas_key.is_none() {
+        if self.typo_dirty || self.canvas_missing.is_some() || self.canvas_key.is_none() {
             return;
         }
-        let (w_dp, h_dp, ch_page, ch_count) = match self.reader.as_ref() {
+        // 清掉换章 / 改排版后已失效的邻章请求记录（结果回来时没有匹配 seq 会直接丢弃）。
+        let (cur_ch, cur_sig) = match self.reader.as_ref() {
+            Some(r) => (r.chapter as i32, r.layout_sig()),
+            None => return,
+        };
+        self.pre_pending
+            .retain(|(_, d, t, s)| *s == cur_sig && cur_ch + *d == *t as i32);
+        let (w_dp, h_dp, _ch_page, _ch_count) = match self.reader.as_ref() {
             Some(r) => (r.w, r.h, r.page, r.chapter_count()),
             None => return,
         };
-        let _ = ch_page;
-        if let Some(r) = &mut self.reader {
-            r.preload_neighbor(1);
-            r.preload_neighbor(-1);
+        // 邻章预载改为异步：只发请求，不在 UI 线程里读/解析/排版。
+        if !animating {
+            self.request_chapter_preload(1);
+            self.request_chapter_preload(-1);
         }
         let scale = self.density.max(0.5);
         let theme_key = self.settings.theme_key();
-        for (delta, prio) in [(1i32, 0u8), (-1, 1), (2, 2), (-2, 3)] {
+        // 前后各 3 页（当前页 + 6 邻页共 7 页）：桌面默认页缓存 12 页，留出急速来回翻时的旧页余量，
+        // 7/8 页刚好挤满时不会互相淘汰导致落页重画闪一下；翻页方向决定优先级，
+        // 往回连翻时 -1/-2 先画，不能还让正向 +2 抢在它前面占住工作线程。
+        let bias = if let Some(t) = self.turn.as_ref() {
+            t.dir
+        } else if let Some(d) = self.drag_turn.as_ref() {
+            d.dir
+        } else {
+            self.nav_dir
+        };
+        let order: [(i32, u8); 6] = if bias < 0 {
+            [(-1, 0), (1, 1), (-2, 2), (2, 3), (-3, 4), (3, 5)]
+        } else {
+            [(1, 0), (-1, 1), (2, 2), (-2, 3), (3, 4), (-3, 5)]
+        };
+        let jobs: &[(i32, u8)] = if animating { &order[..3] } else { &order[..] };
+        for (delta, prio) in jobs.iter().copied() {
             self.submit_page_job(delta, prio, w_dp, h_dp, scale, theme_key);
         }
-        // 跨章邻页也预渲染（页面为哨兵 usize::MAX）
-        let _ = ch_count;
     }
 
     // ---------------- 手势 ----------------
 
     fn reader_gesture(&mut self, inp: &crate::ui::Input, w: f32, h: f32) {
         // 浮层打开时画布不接手势（由浮层自己的遮罩处理）
+        // 注意：note_edit 不再一律挡住画布——对照旧 egui 版，浮窗开着时仍可拖动选区手柄 / 拖选
+        // （选区存在时），点浮窗内或选区外仍由 draw_note_edit 自己处理（点外自动保存）。
         if self.zoom.is_some()
-            || self.note_edit.is_some()
             || self.settings_open
             || self.show_search
             || self.sidebar
@@ -1006,6 +1466,20 @@ impl App {
                     r.press = None;
                 }
             }
+            return;
+        }
+        // 刚点浮窗外把划线笔记提交掉：这一次按压的余下过程都不再落成点击/划词。
+        if self.note_closed {
+            if inp.down {
+                if self.press.is_some() {
+                    self.press = None;
+                    if let Some(r) = &mut self.reader {
+                        r.press = None;
+                    }
+                }
+                return;
+            }
+            self.note_closed = false;
             return;
         }
         // 简易笔记弹窗打开时：再点一下任意位置关闭（不翻页、不误触其它手势）
@@ -1039,6 +1513,27 @@ impl App {
 
         // 新按压（翻页动画进行中也接受：动中再点/拖动——热区点击走 turn_by_tap 快速连点，拖动不打断动画）
         if inp.press_started && self.press.is_none() && self.exit_anim.is_none() {
+            // 上一次跟手翻页松手补完还在跑（0.22s）就再次按下：快速把旧翻页按阈值落位，
+            // 不能让旧 ReleaseAnim 和新手势共用同一个 drag_turn——否则 fx 一帧被拖动写、
+            // 一帧被松手动画写，快速连划时会来回闪。
+            let mut flushed_drag = false;
+            if self.drag_turn.as_ref().is_some_and(|d| d.release.is_some()) {
+                if let Some(d) = self.drag_turn.take() {
+                    let commit = d.release.as_ref().is_some_and(|r| r.commit);
+                    self.nb_lbl = None;
+                    if commit {
+                        self.apply_turn(d.dir);
+                        flushed_drag = true;
+                    }
+                }
+            }
+            if self.note_edit.is_some()
+                && self.note_rect.is_some_and(|r| r.contains(inp.press_pos))
+            {
+                // 按在笔记浮窗本体上（按钮 / 标题栏 / 输入区）：画布不接手势。
+                return;
+            }
+            let note_open = self.note_edit.is_some();
             let sel_present = self.reader.as_ref().is_some_and(|r| r.sel.is_some());
             let mut layer = 0u8;
             let mut hl_idx = None;
@@ -1051,8 +1546,8 @@ impl App {
             if sel_present {
                 if let Some(r) = self.reader.as_mut() {
                     if let Some(((x0, y0), (x1, y1))) = r.handle_points() {
-                        let sy0 = y0 + r.scroll;
-                        let sy1 = y1 + r.scroll;
+                        let sy0 = y0 - r.scroll;
+                        let sy1 = y1 - r.scroll;
                         let d0 = ((lx - x0).powi(2) + (ly - sy0).powi(2)).sqrt();
                         let d1 = ((lx - x1).powi(2) + (ly - sy1).powi(2)).sqrt();
                         if d0 <= HANDLE_HIT && d0 <= d1 {
@@ -1073,16 +1568,23 @@ impl App {
                         if off >= a && off <= b && r.hit_at(lx, ly).is_some() {
                             r.begin_press_select(lx, ly, now);
                             layer = 3;
+                            handled = true;
+                        } else if note_open {
+                            // 笔记浮窗开着且按在选区外：不接画布手势，留给浮窗「点外自动保存」。
                         } else {
                             r.sel = None;
                             r.anchor = None;
                             layer = 5;
+                            handled = true;
                         }
-                        handled = true;
                     }
                 }
             }
             if !handled {
+                if note_open {
+                    // 浮窗内 / 浮窗外都交给 draw_note_edit：按钮照常点，点外面自动保存提交。
+                    return;
+                }
                 // 点中已有链接 / 划线 → 松手时跳转 / 打开笔记编辑或简易笔记弹窗。
                 let ch = self.chapter_now();
                 let hl = self.notes.ranges(&self.cur_key, ch);
@@ -1128,6 +1630,12 @@ impl App {
                     layer = 0;
                 }
             }
+            if flushed_drag && matches!(layer, 0 | 4) {
+                // 旧翻页已在这次按下时落位：这次若只是轻点不要再算成翻页/点划线；
+                // 若接着拖动仍按 layer 5 正常跟手翻页。
+                layer = 5;
+                hl_idx = None;
+            }
             if layer != 2 {
                 self.sel_handle = None;
                 self.sel_fixed = None;
@@ -1158,6 +1666,7 @@ impl App {
                         if let (Some(r), Some(fixed)) = (self.reader.as_mut(), self.sel_fixed) {
                             r.drag_handle(fixed, lx, ly);
                         }
+                        self.sync_note_range();
                     }
                     if let Some(pp) = self.press.as_mut() {
                         pp.moved = moved;
@@ -1165,8 +1674,13 @@ impl App {
                     return;
                 }
                 if p.layer == 3 {
-                    if let Some(r) = self.reader.as_mut() {
-                        r.drag_to(lx, ly);
+                    // 按住选区时只有真的拖动了才改选区：否则在选区里轻点一下，
+                    // 下一帧就会把整段选区裁成「锚点→手指」只剩半截。
+                    if dist > 1.5 {
+                        if let Some(r) = self.reader.as_mut() {
+                            r.drag_to(lx, ly);
+                        }
+                        self.sync_note_range();
                     }
                     if let Some(pp) = self.press.as_mut() {
                         pp.moved = moved;
@@ -1178,6 +1692,7 @@ impl App {
                         if let Some(r) = self.reader.as_mut() {
                             r.drag_to(lx, ly);
                         }
+                        self.sync_note_range();
                     }
                     return;
                 }
@@ -1198,6 +1713,10 @@ impl App {
                         }
                         if let Some(src) = zoom_src {
                             self.open_zoom(&src);
+                            // 放大视图接管后清掉按压态，松手时不要再落成选区 / 点击（旧 egui 同逻辑）
+                            self.press = None;
+                            self.long_sel = false;
+                            return;
                         }
                         if fire {
                             if let Some(pp) = self.press.as_mut() {
@@ -1223,17 +1742,26 @@ impl App {
                     }
                 }
                 if axis == 1 && matches!(p.layer, 0 | 4 | 5) {
-                    let dir = if dx < 0.0 { 1i8 } else { -1i8 };
                     if self.drag_turn.is_none() {
-                        if self.can_turn(dir) && self.turn.is_none() {
+                        let dir = if dx < 0.0 { 1i8 } else { -1i8 };
+                        // 连点 / 快划衔接：上一拍点击动画还没落位就起拖时，先按阈值落位，
+                        // 再从新页起手拖动，避免快速连续翻页时第二次拖动被动画挡住。
+                        if let Some(t) = self.turn.take() {
+                            self.apply_turn(t.dir);
+                        }
+                        if self.can_turn(dir) {
                             let scale = self.density.max(0.5);
-                            let (neighbor, key) = match self.ensure_neighbor_pic(dir, scale, false) {
-                                Some((k, pic)) => (Some(pic), Some(k)),
-                                None => (None, None),
-                            };
-                            self.turn = None;
-                            self.bars_shown = false;
+                            // 邻页正在后台画就复用成品，避免起手同步重画一遍卡住手指。
+                            let (neighbor, key) = self.neighbor_wait_pic(dir, scale, 40);
+                            // 反方向邻页先看内存/已完成队列（不阻塞），拖动中途拖回起点另一侧时直接换向。
+                            let (alt, alt_key) = self.neighbor_take_cached(-dir, scale);
+                            let nt = self.time.max(self.now());
+                            self.time = nt;
                             self.nb_lbl = None;
+                            if let Some(p) = self.prefetcher.as_mut() {
+                                p.clear_pending();
+                            }
+                            self.prefetch_last = 0.0;
                             self.drag_turn = Some(DragTurn {
                                 dir,
                                 fx: 0.0,
@@ -1246,10 +1774,45 @@ impl App {
                                 is_bottom: false,
                                 neighbor,
                                 neighbor_key: key,
+                                alt,
+                                alt_key,
+                                switched: false,
+                                wait_start: nt,
                                 release: None,
                             });
-                        } else {
-                            axis = 3;
+                        }
+                        // 当前方向到边（首/末页）时不锁死整次手势：不建 drag_turn，但保持 axis=1，
+                        // 手指反向滑到另一侧就能直接拖另一页（旧 egui 每帧按 dx 符号决定方向）。
+                    }
+                    // 已起拖：手指越过起点另一侧 2dp 就换向（旧 egui FLIP_BACK_SLOP），
+                    // 「前一页 / 后一页随便拖」而不需要在边沿松手重来。
+                    let want = match self.drag_turn.as_ref() {
+                        Some(d) if d.dir > 0 => {
+                            if dx > 2.0 { Some(-1i8) } else { None }
+                        }
+                        Some(d) if d.dir < 0 => {
+                            if dx < -2.0 { Some(1i8) } else { None }
+                        }
+                        Some(_) => None,
+                        None => None,
+                    };
+                    if let Some(want) = want {
+                        if self.can_turn(want) {
+                            let nt = self.time.max(self.now());
+                            self.time = nt;
+                            if let Some(d) = self.drag_turn.as_mut() {
+                                d.dir = want;
+                                std::mem::swap(&mut d.neighbor, &mut d.alt);
+                                std::mem::swap(&mut d.neighbor_key, &mut d.alt_key);
+                                d.apex = 0.0;
+                                d.vx = 0.0;
+                                d.switched = true;
+                                d.release = None;
+                                d.wait_start = nt;
+                            }
+                            // 下一帧 paint 末尾的 prefetch_pages 会按新方向优先发邻页任务。
+                            self.prefetch_last = 0.0;
+                            self.nb_lbl = None;
                         }
                     }
                     if let Some(d) = self.drag_turn.as_mut() {
@@ -1348,11 +1911,23 @@ impl App {
     fn settle_canvas_drags(&mut self, p: CanvasPress, dx: f32, dy: f32, w: f32, h: f32, now: f64) -> bool {
         if let Some(mut d) = self.drag_turn.take() {
             let w = w.max(1.0);
+            if d.neighbor.is_none() {
+                // 换向后另一方向还没就绪：松手补完前再取一次（优先后台成品），保证补完动画不空页。
+                let nt = self.time.max(self.now());
+                self.time = nt;
+                let scale = self.density.max(0.5);
+                let (n, k) = self.neighbor_wait_pic(d.dir, scale, 50);
+                if n.is_some() {
+                    d.neighbor = n;
+                    d.neighbor_key = k;
+                }
+            }
             let dist = d.fx.abs();
             // 一旦页面已经跟手出动画，松手就翻页（只有明显回拉超过 50dp 才取消）。
             // 微微滑动（过了起拖阈值）松手即完成翻页；滑动 / 仿真统一这条手感。
+            // 换向后刚过起点就松手不算翻页（避免指头稍微越界就误翻反方向）。
             let pulled_back = d.apex.abs() - dist > 50.0;
-            let commit = !pulled_back && dist > 0.5;
+            let commit = !pulled_back && dist > 0.5 && (!d.switched || dist >= 8.0);
             let _ = w;
             let pr = (dist / w).clamp(0.0, 1.0);
             // 仿真（纵向卷轴剥页）：完成时折线继续加速滑出屏外，终点 = 位移 ±(屏宽 + 末端带宽)；
@@ -1477,23 +2052,54 @@ impl App {
         // 点按翻页动画
         if self.turn.is_some() {
             let now = self.time;
-            let mut refresh: Option<u64> = None;
-            if let Some(t) = self.turn.as_ref() {
-                if t.neighbor.is_none() {
-                    refresh = t.neighbor_key;
+            let scale = self.density.max(0.5);
+            let miss = self
+                .turn
+                .as_ref()
+                .map(|t| (t.dir, t.neighbor_key, t.wait_start, t.neighbor.is_none()));
+            if let Some((dir, key, wait_start, true)) = miss {
+                let mut got: Option<(u64, Arc<Pic>)> = None;
+                if let Some(k) = key {
+                    if let Some(p) = self.cached_or_take(k) {
+                        got = Some((k, p));
+                    }
                 }
-            }
-            if let Some(k) = refresh {
-                let p = self.cached_page(k);
-                if let Some(t) = self.turn.as_mut() {
-                    t.neighbor = p;
+                let failed = key.is_some_and(|k| self.prefetch_fail.contains(&k));
+                let timed_out = now - wait_start >= 0.12;
+                if got.is_none() && (timed_out || failed) {
+                    if let Some((k, p)) = self.ensure_neighbor_pic(dir, scale, false) {
+                        got = Some((k, p));
+                    }
+                }
+                match got {
+                    Some((k, p)) => {
+                        if let Some(t) = self.turn.as_mut() {
+                            t.neighbor = Some(p);
+                            t.neighbor_key = Some(k);
+                            // 邻页到位才真正开始计时：此前一直停在静页，不会出现半截动画/回抖。
+                            t.t0 = now;
+                            t.wait_start = now;
+                        }
+                        self.set_turn_labels(dir);
+                    }
+                    None => {
+                        if timed_out {
+                            // 同步兜底也拿不到：取消这次翻页，保持当前页不动。
+                            self.turn = None;
+                            self.nb_lbl = None;
+                        }
+                        paint_static(ui, &cur, 0, 0);
+                        return;
+                    }
                 }
             }
             let t = self.turn.as_ref().unwrap();
             let p = ((now - t.t0) / t.dur).clamp(0.0, 1.0) as f32;
-            let e = ease_out(p);
             let dir = t.dir;
             let anim = self.settings.anim;
+            // 点按翻页从静止开始，统一用 smoothstep：起步/落地都有缓冲，不会像 ease-out 那样首帧就跳 20% 屏宽。
+            // 跟手拖动的松手补完仍用 ease-out（延续手指甩出的末速度）。
+            let e = ease_smooth(p);
             if anim == 0 {
                 // 滑动：两页一起横移
                 let shift = (e * w_px as f32).round() as i32;
@@ -1523,17 +2129,41 @@ impl App {
             return;
         }
         // 跟手翻页
-        if let Some(d) = self.drag_turn.as_ref() {
-            if d.neighbor.is_none() {
-                if let Some(k) = d.neighbor_key {
-                    let p = self.cached_page(k);
+        if self.drag_turn.is_some() {
+            let now = self.time;
+            let scale = self.density.max(0.5);
+            let miss = self
+                .drag_turn
+                .as_ref()
+                .map(|d| (d.dir, d.neighbor_key, d.wait_start, d.neighbor.is_none()));
+            if let Some((dir, key, wait_start, true)) = miss {
+                let mut got: Option<(u64, Arc<Pic>)> = None;
+                if let Some(k) = key {
+                    if let Some(p) = self.cached_or_take(k) {
+                        got = Some((k, p));
+                    }
+                }
+                let failed = key.is_some_and(|k| self.prefetch_fail.contains(&k));
+                let timed_out = now - wait_start >= 0.10;
+                if got.is_none() && (timed_out || failed) {
+                    if let Some((k, p)) = self.ensure_neighbor_pic(dir, scale, false) {
+                        got = Some((k, p));
+                    }
+                }
+                if let Some((k, p)) = got {
                     if let Some(d) = self.drag_turn.as_mut() {
-                        d.neighbor = p;
+                        d.neighbor = Some(p);
+                        d.neighbor_key = Some(k);
                     }
                 }
             }
         }
         if let Some(d) = self.drag_turn.as_ref() {
+            // 换向后另一方向邻页还在后台画：先保持当前页不动（不闪白页），到位后按当前手指位移继续跟手。
+            if d.neighbor.is_none() {
+                paint_static(ui, &cur, 0, 0);
+                return;
+            }
             let fx_px = (d.fx * ui.scale).round() as i32;
             let peeled = fx_px.abs().min(w_px);
             let anim = self.settings.anim;
@@ -1592,10 +2222,11 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
             }
         }
         let ink = Color::rgb(th.rt_fg[0], th.rt_fg[1], th.rt_fg[2]);
-        // 菜单展开时页脚压在深灰工具栏（#2C2C2C）上，用白色；页眉由顶栏承载，不在纸上画
-        let bars_hidden = !self.bars_shown && self.bars_t <= 0.02;
-        let foot_col = if bars_hidden { ink } else { Color::white() };
+        // 页脚始终沿用纸面文字色：底栏展开时会被深灰底盖住，不需要提前切成白色，
+        // 否则栏体滑出的一瞬间纸面页脚会闪成白字。
+        let foot_col = ink;
         // 上下边距被压进文字带时页眉页脚跟着淡出（菜单展开时不淡出）
+        let bars_hidden = !self.bars_shown && self.bars_t <= 0.02;
         let band_k = if bars_hidden {
             let py = self.reader.as_ref().map(|r| r.pad_y()).unwrap_or(24.0);
             ((py - 18.0) / 6.0).clamp(0.0, 1.0)
@@ -1648,8 +2279,8 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
         draw_one(ui, 0.0, Some(full), &title0, &pages0, marked0);
     }
 
-    /// 选区：高亮底色 + 两个手柄 + 拖动时的放大镜（旧版行为；操作入口在浮窗不在底栏）。
-    fn draw_selection(&mut self, ui: &mut Ui, th: &Theme, st: &Style) {
+    /// 选区底色（画在正文下面一层；手柄与放大镜见 `draw_selection_overlay`，最后画在最上层）。
+    fn draw_selection(&mut self, ui: &mut Ui, th: &Theme, _st: &Style) {
         let z = self.settings.ui_scale.clamp(0.5, 3.0);
         let Some(r) = self.reader.as_ref() else { return };
         let Some((a, b)) = r.sel else { return };
@@ -1662,34 +2293,48 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
             }
             ui.fill_rect(ur, sel_col);
         }
-        // 手柄（拖选区时显示；未拖动时也保留起点/终点手柄，方便微调）
-        let mut handle_ui: Option<[f32; 4]> = None;
-        if let Some(((x0, y0), (x1, y1))) = r.handle_points() {
-            let p0 = (x0 / z, (y0 - r.scroll) / z);
-            let p1 = (x1 / z, (y1 - r.scroll) / z);
-            handle_ui = Some([p0.0, p0.1, p1.0, p1.1]);
-            for (i, (hx, hy)) in [p0, p1].iter().enumerate() {
-                let active = self.sel_handle == Some(i as u8);
-                ui.fill_round_rect(Rect::new(*hx - 1.5, *hy - 14.0, 3.0, 14.0), 1.5, ACCENT);
-                ui.fill_circle(*hx, *hy, if active { 8.0 } else { 6.5 }, ACCENT);
-                ui.fill_circle(*hx, *hy, 2.6, Color::white());
+    }
+
+    /// 选区手柄 + 拖动时的放大镜（对照旧 egui 版）：手柄画在浮窗之上，放大镜里是
+    /// 当前页面的实际像素（2.2 倍）并带居中竖线，而不是只把单个字放大成气泡。
+    pub(super) fn draw_selection_overlay(&mut self, ui: &mut Ui, _th: &Theme) {
+        let z = self.settings.ui_scale.clamp(0.5, 3.0);
+        let Some(r) = self.reader.as_ref() else { return };
+        if r.sel.is_none() {
+            return;
+        }
+        let Some(((x0, y0), (x1, y1))) = r.handle_points() else { return };
+        let p0 = (x0 / z, (y0 - r.scroll) / z);
+        let p1 = (x1 / z, (y1 - r.scroll) / z);
+        // 手柄：白色圆环 + 主题蓝圆心 + 向上小竖线（旧版样式）。
+        for (i, (hx, hy)) in [p0, p1].iter().enumerate() {
+            let active = self.sel_handle == Some(i as u8);
+            ui.line(*hx, *hy - 9.5, *hx, *hy, 1.8, ACCENT);
+            ui.fill_circle(*hx, *hy, 7.4, Color::white());
+            ui.fill_circle(*hx, *hy, if active { 6.2 } else { 5.6 }, ACCENT);
+        }
+        // 拖动放大镜：手柄上方显示 2.2 倍局部画面 + 居中竖线。
+        let Some(h) = self.sel_handle else { return };
+        let (hx, hy) = if h == 0 { p0 } else { p1 };
+        const MW: f32 = 150.0;
+        const MH: f32 = 58.0;
+        const MZ: f32 = 2.2;
+        let s = ui.scale.max(0.1);
+        let dx = (hx - MW * 0.5).clamp(4.0, (ui.w - MW - 4.0).max(4.0));
+        let dy = (hy - MH - 20.0).clamp(4.0, (ui.h - MH - 4.0).max(4.0));
+        let out_w = (MW * s).round().max(1.0) as u32;
+        let out_h = (MH * s).round().max(1.0) as u32;
+        if let Some(src) = self.canvas.clone() {
+            if let Some(mag) = magnifier_pic(&src, hx * s, (hy - MH * 0.12) * s, out_w, out_h, MZ) {
+                ui.draw_pic(&mag, Rect::new(dx, dy, MW, MH), 12.0, 1.0);
             }
         }
-        // 拖动放大镜：手柄上方显示当前字
-        if let Some(h) = self.sel_handle {
-            if let Some(hp) = handle_ui {
-                let hx = if h == 0 { hp[0] } else { hp[2] };
-                let hy = if h == 0 { hp[1] } else { hp[3] };
-                let off = if h == 0 { a } else { b.saturating_sub(1) };
-                let ch = r.view.text.get(off).copied().unwrap_or(' ');
-                let lx = (hx).clamp(34.0, ui.w - 34.0);
-                let ly = (hy - 52.0).clamp(30.0, ui.h - 30.0);
-                ui.fill_circle(lx, ly, 26.0, Color::rgba(40, 40, 46, 235));
-                ui.stroke_circle(lx, ly, 26.0, 2.0, ACCENT);
-                ui.text_center(&ch.to_string(), lx, ly, 26.0, Color::white(), false);
-            }
-        }
-        let _ = st;
+        let cx = dx + MW * 0.5;
+        ui.line(cx, dy + 7.0, cx, dy + MH - 7.0, 1.6, ACCENT);
+        let r = Rect::new(dx, dy, MW, MH);
+        ui.stroke_round_rect(Rect::new(r.x - 1.2, r.y - 1.2, r.w + 2.4, r.h + 2.4), 13.2, 2.2, Color::white());
+        ui.stroke_round_rect(Rect::new(r.x - 2.4, r.y - 2.4, r.w + 4.8, r.h + 4.8), 14.4, 1.2, Color::rgba(0, 0, 0, 90));
+        ui.stroke_round_rect(r, 12.0, 1.0, Color::rgba(0, 0, 0, 70));
     }
 
     /// 点中已有划线：点笔记小标记 → 简易笔记弹窗（note_peek）；点划线本体 → 编辑浮窗。
@@ -1853,11 +2498,13 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
             style: h.style,
             scroll: 0.0,
             carried: true,
+            active: true,
         });
         self.note_pos = pos;
         self.note_win = None;
         self.note_peek = None;
         self.note_focus = false;
+        self.note_cursor_t = self.time;
         self.bars_shown = false;
         self.show_panel = false;
         self.redraw();
@@ -1893,14 +2540,33 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
             style,
             scroll: 0.0,
             carried,
+            // 新选区默认只选中文字；点样式栏任意一格后才激活成划线。
+            active: carried,
         });
         self.note_pos = pos;
         self.note_win = None;
         self.note_peek = None;
         self.note_focus = false;
+        self.note_cursor_t = self.time;
         self.bars_shown = false;
         self.show_panel = false;
         self.redraw();
+    }
+
+    /// 划线笔记浮窗开着时，拖选区手柄 / 在选区里拖动后把最新选区同步给浮窗，
+                /// 和旧 egui 版 `sync_note_range` 一样：预览划线、提交区间都跟着实时变。
+    fn sync_note_range(&mut self) {
+        if self.note_edit.is_none() {
+            return;
+        }
+        let ch = self.chapter_now();
+        let sel = self.reader.as_ref().and_then(|r| r.sel);
+        if let (Some(ne), Some((a, b))) = (self.note_edit.as_mut(), sel) {
+            if ne.ch == ch && b > a && (ne.a, ne.b) != (a, b) {
+                ne.a = a;
+                ne.b = b;
+            }
+        }
     }
 
     /// 这条待保存划线最终会落在哪一段：从选区里挖掉已有划线占的段，取剩下最长的一段
@@ -1960,12 +2626,13 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
         self.note_pos = None;
         self.note_win = None;
         self.note_focus = false;
+        self.note_cursor_t = self.time;
         self.invalidate_canvas();
         let ch = match &self.reader {
             Some(r) => r.chapter,
             None => return,
         };
-        if n.b > n.a {
+        if n.active && n.b > n.a {
             let key = self.cur_key.clone();
             // 点划线开出来的编辑：区间被微调过仍算同一条划线，附注跟着一起挪。
             if n.carried {
@@ -1980,7 +2647,7 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
                 if self.notes.add(&key, ch, a, b, text, n.color, n.style) {
                     self.settings.hl_color = n.color;
                     self.settings.hl_style = n.style;
-                    self.settings.save();
+                    self.queue_settings_save();
                 }
             }
         }
@@ -2002,29 +2669,253 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
         let Some(pm) = bytes.and_then(|b| crate::render::decode_pixmap(&b, Some((t.fg, t.bg)))) else {
             return;
         };
-        let pic = Arc::new(Pic::from_pixmap(&pm));
-        self.zoom = Some((pic, self.time));
+        let (w, h) = (pm.width(), pm.height());
+        if w == 0 || h == 0 {
+            return;
+        }
+        // 默认按物理像素 1:1 显示：一个图像像素铺满一颗屏幕物理像素，不放大也不缩小；
+        // 只有超出屏幕的大图才等比缩到能完整显示（沿用旧 egui open_zoom 逻辑）。
+        let ppp = (self.density * self.settings.ui_scale.clamp(0.5, 3.0)).max(1.0);
+        let unit = 1.0 / ppp;
+        let (sw, sh) = self
+            .gfx
+            .as_ref()
+            .map(|g| g.surface.size())
+            .unwrap_or((0, 0));
+        let (vw, vh) = (sw as f32 / ppp, sh as f32 / ppp);
+        let fit = w as f32 * unit > vw || h as f32 * unit > vh;
+        self.zoom = Some(ZoomView {
+            src: Arc::new(pm),
+            tex: None,
+            tex_size: (0, 0),
+            mips: Vec::new(),
+            natural: (w, h),
+            scale: unit,
+            fit,
+            offset: (0.0, 0.0),
+            ui_until: self.time + 1.0,
+            bar_shown: true,
+            await_release: true,
+        });
         self.bars_shown = false;
         self.show_panel = false;
         self.redraw();
     }
 
-    /// 图片放大：黑底 + 等比适配屏幕 + 0.18s 淡入；点任意处 / 返回关闭。
+    /// 图片放大视图（1:1 复刻旧 egui）：滚轮缩放、拖动平移、底部工具栏
+    /// （－ / ＋ / 原尺寸 / 适配窗口 / 百分比 / 关闭），点图片刷新工具条、点图外 / 返回关闭。
     pub fn draw_zoom(&mut self, ui: &mut Ui, _st: &Style) {
-        ui.fill(Color::rgb(12, 12, 14));
-        let resp = ui.blocker(wid("zoom_bg", 0), Rect::new(0.0, 0.0, ui.w, ui.h));
-        if resp.clicked || ui.input.back {
+        let Some(mut z) = self.zoom.take() else { return };
+        let now = ui.input.time;
+        let base = Rect::new(0.0, 0.0, ui.w, ui.h);
+        ui.fill(Color::rgb(0x53, 0x53, 0x53));
+
+        let ppp = ui.scale.max(1.0);
+        let unit = 1.0 / ppp;
+        let max_scale = unit * 8.0;
+        let min_scale = unit * 0.05;
+        let (nw, nh) = (z.natural.0.max(1) as f32, z.natural.1.max(1) as f32);
+        if z.fit {
+            // 只缩不放：大图等比缩到正好铺满屏幕；小图保持物理像素 1:1。
+            z.scale = (ui.w / nw).min(ui.h / nh).min(unit);
+            z.offset = (0.0, 0.0);
+        }
+
+        let mut show_bar = now < z.ui_until;
+        let mut next_scale: Option<f32> = None;
+        let mut do_fit = false;
+        let mut close = false;
+        // 长按打开时指针尚未抬起：松手这一帧也不算「点图刷新」，避免工具条被拖长到数秒。
+        let release_guard = z.await_release;
+        if release_guard && !ui.input.down {
+            z.await_release = false;
+        }
+
+        // 整屏拖拽/点击层；工具栏按钮随后登记，位于它上层。
+        let resp = ui.blocker(wid("zoom_bg", 0), base);
+        if ui.input.back {
             self.zoom = None;
             return;
         }
-        let Some((pic, t0)) = self.zoom.clone() else { return };
-        let a = ((self.time - t0) / 0.18).clamp(0.0, 1.0) as f32;
-        let box_r = Rect::new(8.0, 28.0, ui.w - 16.0, ui.h - 56.0);
-        let dst = Ui::pic_contain(box_r, &pic);
-        ui.draw_pic(&pic, dst, 0.0, a);
-        let hint = ui.fit_text("点任意处关闭", ui.w - 32.0, 12.0, false);
-        ui.text_center(&hint, ui.w * 0.5, ui.h - 16.0, 12.0, Color::rgba(255, 255, 255, (170.0 * a) as u8), false);
-        let _ = self.time;
+        if !release_guard && resp.dragging && (resp.drag_dx != 0.0 || resp.drag_dy != 0.0) {
+            z.offset.0 += resp.drag_dx;
+            z.offset.1 += resp.drag_dy;
+            z.fit = false;
+            z.ui_until = now + 1.0;
+            show_bar = true;
+        }
+        if !release_guard && resp.hover {
+            let wheel = -ui.input.scroll;
+            if wheel.abs() > 0.5 {
+                // 滚轮缩放当场应用到本帧（不等下一次输入事件），缩放才跟手。
+                z.scale = (z.scale * (1.0 + wheel * 0.002)).clamp(min_scale, max_scale);
+                z.fit = false;
+                z.ui_until = now + 1.0;
+                show_bar = true;
+            }
+        }
+        let cur_scale = z.scale;
+
+        // 显示纹理按当前缩放尺寸用快速双线性重采样（原图 1/2、1/4… mip 链上取最贴近的一层），
+// 只在变化超过 ±8% 时重算；不再每档从原图跑 Lanczos（大图一帧上百 ms，滚轮缩放明显卡）。
+        let want = (
+            ((nw * cur_scale * ppp).round() as u32).clamp(1, z.natural.0.max(1)),
+            ((nh * cur_scale * ppp).round() as u32).clamp(1, z.natural.1.max(1)),
+        );
+        let (tw, th) = z.tex_size;
+        let stale = tw == 0
+            || th == 0
+            || want.0 > (tw as f32 * 1.08) as u32
+            || want.1 > (th as f32 * 1.08) as u32
+            || want.0 < (tw as f32 * 0.92) as u32
+            || want.1 < (th as f32 * 0.92) as u32;
+        if stale {
+            let want_w = want.0 as usize;
+            let want_h = want.1 as usize;
+            let nat_w = z.natural.0 as usize;
+            let nat_h = z.natural.1 as usize;
+            let mut made = false;
+            if want_w.saturating_mul(2) <= nat_w && want_h.saturating_mul(2) <= nat_h {
+                if z.mips.is_empty() {
+                    if let Some((d, mw, mh)) = crate::render::mip_half(z.src.data(), nat_w, nat_h) {
+                        z.mips.push(Arc::new(Pic::new(mw, mh, d)));
+                    }
+                }
+                // 目标更小时继续往下建 1/2 层；只保留到「刚好不小于目标尺寸」的一层。
+                while let Some(last) = z.mips.last().cloned() {
+                    let lw = last.w as usize;
+                    let lh = last.h as usize;
+                    if lw / 2 >= want_w && lh / 2 >= want_h && lw / 2 >= 4 && lh / 2 >= 4 {
+                        if let Some((d, mw, mh)) = crate::render::mip_half(&last.data, lw, lh) {
+                            z.mips.push(Arc::new(Pic::new(mw, mh, d)));
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if let Some(m) = z
+                    .mips
+                    .iter()
+                    .rev()
+                    .find(|m| m.w as usize >= want_w && m.h as usize >= want_h)
+                {
+                    if let Some(out) = crate::render::fast_resize_rgba(
+                        &m.data,
+                        m.w as usize,
+                        m.h as usize,
+                        want_w,
+                        want_h,
+                    ) {
+                        z.tex = Some(Arc::new(Pic::new(want.0, want.1, out)));
+                        z.tex_size = want;
+                        made = true;
+                    }
+                }
+            }
+            if !made {
+                if let Some(out) =
+                    crate::render::fast_resize_rgba(z.src.data(), nat_w, nat_h, want_w, want_h)
+                {
+                    z.tex = Some(Arc::new(Pic::new(want.0, want.1, out)));
+                    z.tex_size = want;
+                }
+            }
+        }
+
+        // 位置/尺寸贴物理像素网格：1:1 显示时落在半像素上会被双线性糊掉。
+        let cx = ui.w * 0.5 + z.offset.0;
+        let cy = ui.h * 0.5 + z.offset.1;
+        let (rw, rh) = (nw * cur_scale, nh * cur_scale);
+        let snap = |v: f32| (v / unit).round() * unit;
+        let dst = Rect::new(
+            snap(cx - rw * 0.5),
+            snap(cy - rh * 0.5),
+            snap(rw),
+            snap(rh),
+        );
+        if let Some(tex) = &z.tex {
+            ui.push_clip(base);
+            ui.draw_pic(tex, dst, 0.0, 1.0);
+            ui.pop_clip();
+        }
+        if !release_guard && resp.clicked {
+            // 点图片内只刷新工具条；点图片外关闭。
+            if dst.contains(ui.input.tap_pos) {
+                z.ui_until = now + 1.0;
+                show_bar = true;
+            } else {
+                close = true;
+            }
+        }
+
+        // 底部工具条位置：悬停到屏幕底部区域时自动唤出，并在鼠标停在工具条上时保持显示。
+        let bw = (ui.w - 16.0).clamp(240.0, 420.0);
+        let bar = Rect::new((ui.w - bw) * 0.5, ui.h - 39.0, bw, 26.0);
+        let hover_bottom = Rect::new(0.0, ui.h - 64.0, ui.w, 64.0);
+        if !release_guard && !ui.input.down && hover_bottom.contains(ui.input.ptr) {
+            z.ui_until = now + 1.0;
+            show_bar = true;
+        }
+        if show_bar && bar.contains(ui.input.ptr) {
+            z.ui_until = now + 1.0;
+        }
+
+        if show_bar {
+            let bid = wid("zoom_bar", 0);
+            let _ = ui.blocker(bid, bar);
+            let btn_bg = Color::rgba(0, 0, 0, 165);
+            let btn_fg = Color::rgba(255, 255, 255, 245);
+            let (bh, gap, pad) = (26.0, 4.0, 6.0);
+            let mut x = bar.x + pad;
+            let by = bar.y;
+            let make = |ui: &mut Ui, x: &mut f32, id: u64, label: &str, w: f32| -> bool {
+                let r = Rect::new(*x, by, w, bh);
+                *x += w + gap;
+                ui.button(id, r, label, btn_bg, btn_fg, 12.0, 4.0)
+            };
+
+            if make(ui, &mut x, wid("zoom_minus", 0), "－", 34.0) {
+                next_scale = Some((cur_scale - unit * 0.10).max(min_scale));
+            }
+            if make(ui, &mut x, wid("zoom_plus", 0), "＋", 34.0) {
+                next_scale = Some((cur_scale + unit * 0.10).min(max_scale));
+            }
+            if make(ui, &mut x, wid("zoom_native", 0), "原尺寸", 62.0) {
+                next_scale = Some(unit);
+            }
+            if make(ui, &mut x, wid("zoom_fit", 0), "适配窗口", 74.0) {
+                do_fit = true;
+            }
+            // 百分比标签：浅灰底签、深字，不可点，不响应悬停。
+            let txt = format!("{}%", (cur_scale / unit * 100.0).round() as i32);
+            let pr = Rect::new(x, by, 54.0, bh);
+            x += 54.0 + gap;
+            ui.fill_round_rect(pr, 4.0, Color::rgb(0xDC, 0xDC, 0xDC));
+            ui.text_center(&txt, pr.x + pr.w * 0.5, pr.y + pr.h * 0.5, 12.0, Color::rgb(0x26, 0x26, 0x26), false);
+            if make(ui, &mut x, wid("zoom_close", 0), "关闭", 46.0) {
+                close = true;
+            }
+        }
+
+        if let Some(s) = next_scale {
+            z.scale = s;
+            z.fit = false;
+            z.ui_until = now + 1.0;
+            show_bar = true;
+            self.redraw();
+        }
+        if do_fit {
+            z.fit = true;
+            z.ui_until = now + 1.0;
+            show_bar = true;
+            self.redraw();
+        }
+        if close {
+            self.zoom = None;
+            return;
+        }
+        z.bar_shown = show_bar;
+        self.zoom = Some(z);
     }
 
     // ---------------- 顶栏 / 底栏 ----------------
@@ -2119,13 +3010,13 @@ fn draw_bars(&mut self, ui: &mut Ui, _th: &Theme, _st: &Style) {
             bar_icon(ui, 3, pin_r.cx(), ty + BAR_TOP_H * 0.5, if pinned { sel } else { fg });
             if pr.clicked {
                 self.settings.top = !self.settings.top;
-                self.settings.save();
+                self.queue_settings_save();
                 self.apply_top();
             }
             // PC 端：右键「置顶」按钮切换无标题栏（保持当前页面大小不变；长按拖动可移动窗口）
             if ui.input.right_click.is_some_and(|p| pin_r.contains(p)) {
                 self.settings.borderless = !self.settings.borderless;
-                self.settings.save();
+                self.queue_settings_save();
                 self.apply_window_border();
                 self.toast(if self.settings.borderless {
                     "已隐藏标题栏（长按拖动可移动窗口，右键置顶恢复）"
@@ -2381,7 +3272,7 @@ fn draw_bars(&mut self, ui: &mut Ui, _th: &Theme, _st: &Style) {
 
         pub(crate) fn toggle_night(&mut self) {
         self.settings.night_mode = !self.settings.night_mode;
-        self.settings.save();
+        self.queue_settings_save();
         self.page_cache.clear();
         self.canvas = None;
         self.invalidate_canvas();

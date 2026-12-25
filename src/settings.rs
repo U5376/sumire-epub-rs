@@ -8,7 +8,7 @@ pub const FONT_SIZE_MIN: f32 = 8.0;
 pub const FONT_SIZE_MAX: f32 = 24.0;
 /// 阅读亮度：0.25..=1.0 压暗，1.0..=1.5 提亮（叠白蒙层）。
 pub const BRIGHT_MIN: f32 = 0.25;
-pub const BRIGHT_MAX: f32 = 1.5;
+pub const BRIGHT_MAX: f32 = 1.0;
 /// 行距（字身行高的倍数）。小于 1 时压缩行高：字身行高（ascent + descent）
 /// 比字形墨迹高出一截，压到墨迹高度之前都不会叠字，所以 1 以下还有可压空间
 /// （真正的下限由排版按墨迹高度兜底，见 `layout::LineBuilder::finish_line`）。
@@ -219,6 +219,8 @@ pub struct Settings {
     pub custom_nfg: [u8; 3],
     /// 书架列数（默认 3 列，可在「我的」里调，2..=6）。
     pub shelf_cols: u8,
+    /// 内存控制档位：0 自动 / 1 省内存 / 2 均衡 / 3 大内存（可在「我的」里切换）。
+    pub mem_mode: u8,
     /// 自定义主题槽（日间 / 夜间各 3 个），与排版方案一样按槽保存。
     pub theme_slots_day: Vec<ThemeSlot>,
     pub theme_slots_night: Vec<ThemeSlot>,
@@ -279,6 +281,7 @@ impl Default for Settings {
             custom_nbg: [0x1E, 0x1E, 0x1E],
             custom_nfg: [0xC8, 0xC8, 0xC8],
             shelf_cols: SHELF_COLS_DEFAULT,
+            mem_mode: 0,
             theme_slots_day: vec![ThemeSlot::default(); THEME_SLOTS],
             theme_slots_night: vec![ThemeSlot::default(); THEME_SLOTS],
             theme_slot: 0,
@@ -638,6 +641,16 @@ pub fn backup_root() -> PathBuf {
     let dir = user_dir().join("backup");
     let _ = fs::create_dir_all(&dir);
     dir
+}
+
+/// 只计算展示路径、不做任何目录创建 / 文件系统调用（供「设置」页每帧绘制使用）。
+pub fn backup_display() -> PathBuf {
+    user_root(&data_dir()).join("backup")
+}
+
+/// 同 `fonts_dirs().first()` 的纯路径版本：首项恒为数据目录下的 fonts，不创建目录。
+pub fn first_fonts_display() -> PathBuf {
+    data_dir().join("fonts")
 }
 
 /// 备份需要复制的文件 / 目录（不含 books：导入不再拷贝，书本体不在数据目录里）。
@@ -1422,6 +1435,11 @@ impl Settings {
                             s.shelf_cols = x.clamp(SHELF_COLS_MIN, SHELF_COLS_MAX);
                         }
                     }
+                    "mem_mode" => {
+                        if let Ok(x) = v.parse::<u8>() {
+                            s.mem_mode = x.min(crate::budget::MEM_MODE_COUNT - 1);
+                        }
+                    }
                     "night" => {
                         if let Ok(x) = v.parse::<u8>() {
                             s.night = x.min(crate::render::theme::NIGHT.len() as u8);
@@ -1569,6 +1587,7 @@ impl Settings {
             s.custom_nfg = s.custom_fg;
         }
         s.shelf_cols = s.shelf_cols.clamp(SHELF_COLS_MIN, SHELF_COLS_MAX);
+        s.mem_mode = s.mem_mode.min(crate::budget::MEM_MODE_COUNT - 1);
         s
     }
 
@@ -1621,7 +1640,7 @@ impl Settings {
             }
         }
         let txt = format!(
-            "ver=10\nsize={}\nspacing={}\nindent={}\npara_gap={}\nctypo={},{},{},{},{}\ntypo_custom={}\npad_x={}\npad_y={}\n{}panel_page={}\ntheme={}\nnight={}\nnight_mode={}\ncustom_bg={},{},{}\ncustom_fg={},{},{}\ncustom_nbg={},{},{}\ncustom_nfg={},{},{}\nshelf_cols={}\n{}theme_slot={}\ntop={}\nswipe_back={}\nzone={}\nui_scale={}\nhl_color={},{},{}\nhl_style={}\nbright={}\nsys_bright={}\nanim={}\nwin={}\nborderless={}\nfont={}\ntoc_w={}\ntoc_collapsed={}\n",
+            "ver=11\nsize={}\nspacing={}\nindent={}\npara_gap={}\nctypo={},{},{},{},{}\ntypo_custom={}\npad_x={}\npad_y={}\n{}panel_page={}\ntheme={}\nnight={}\nnight_mode={}\ncustom_bg={},{},{}\ncustom_fg={},{},{}\ncustom_nbg={},{},{}\ncustom_nfg={},{},{}\nshelf_cols={}\nmem_mode={}\n{}theme_slot={}\ntop={}\nswipe_back={}\nzone={}\nui_scale={}\nhl_color={},{},{}\nhl_style={}\nbright={}\nsys_bright={}\nanim={}\nwin={}\nborderless={}\nfont={}\ntoc_w={}\ntoc_collapsed={}\n",
             self.size,
             self.spacing,
             self.indent,
@@ -1652,6 +1671,7 @@ impl Settings {
             self.custom_nfg[1],
             self.custom_nfg[2],
             self.shelf_cols.clamp(SHELF_COLS_MIN, SHELF_COLS_MAX),
+            self.mem_mode.min(crate::budget::MEM_MODE_COUNT - 1),
             cslots,
             self.theme_slot,
             if self.top { 1 } else { 0 },
@@ -1677,6 +1697,7 @@ impl Settings {
 
 pub struct Progress {
     map: HashMap<String, (usize, usize, f32)>,
+    dirty: bool,
 }
 
 impl Progress {
@@ -1697,7 +1718,7 @@ impl Progress {
                 }
             }
         }
-        Progress { map }
+        Progress { map, dirty: false }
     }
 
     pub fn get(&self, id: &str) -> Option<(usize, usize)> {
@@ -1708,10 +1729,18 @@ impl Progress {
         self.map.get(id).map(|v| v.2)
     }
 
+    /// 只更新内存并标脏；落盘由 App 的延迟写盘流程合并执行（返回书架 / 退出时不再同步写盘卡一下）。
     pub fn set(&mut self, id: &str, chapter: usize, offset: usize, percent: f32) {
         self.map
             .insert(id.to_string(), (chapter, offset, percent.clamp(0.0, 1.0)));
-        self.save();
+        self.dirty = true;
+    }
+
+    pub fn flush(&mut self) {
+        if self.dirty {
+            self.dirty = false;
+            self.save();
+        }
     }
 
     fn save(&self) {

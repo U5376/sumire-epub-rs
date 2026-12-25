@@ -9,6 +9,32 @@ pub fn sel_range(anchor: usize, focus: usize) -> Option<(usize, usize)> {
     Some((anchor.min(focus), anchor.max(focus)))
 }
 
+fn is_indent_space(ch: char) -> bool {
+    matches!(ch, ' ' | '\t' | '\u{3000}' | '\u{a0}')
+}
+
+/// 选区不包含行首缩进空格：起点落在某行行首的整段空白里（或正好从行首开始）时，
+/// 把起点推到这段缩进后的第一个字；只影响行首缩进，不动行内空格。
+pub fn trim_line_lead(text: &[char], a: usize, b: usize) -> (usize, usize) {
+    if b <= a || a >= text.len() {
+        return (a, b);
+    }
+    let mut ls = a;
+    while ls > 0 && text[ls - 1] != '\n' {
+        ls -= 1;
+    }
+    if text[ls..a].iter().all(|&c| is_indent_space(c)) {
+        let mut t = a;
+        while t < b && t < text.len() && is_indent_space(text[t]) {
+            t += 1;
+        }
+        if t < b {
+            return (t, b);
+        }
+    }
+    (a, b)
+}
+
 /// 双击选词：西文按词边界，CJK 取单字。
 pub fn word_at(text: &[char], off: usize) -> (usize, usize) {
     if text.is_empty() {
@@ -84,4 +110,27 @@ pub fn selection_text(view: &ReaderView, sel: (usize, usize)) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn trim_line_lead_drops_paragraph_indent_only() {
+        let text: Vec<char> = "\u{3000}\u{3000}第一段 a b\n\u{3000}\u{3000}第二段".chars().collect();
+        // 从行首 / 缩进内部开始：起点推到第一个字
+        let (a, b) = trim_line_lead(&text, 0, 10);
+        assert_eq!(a, 2);
+        assert_eq!(b, 10);
+        // 第二段行首缩进也排除
+        let ls = text.iter().position(|&c| c == '\n').unwrap() + 1;
+        let (a, b) = trim_line_lead(&text, ls, text.len());
+        assert_eq!(a, ls + 2);
+        assert_eq!(b, text.len());
+        // 行内空格不受影响
+        let mid = text.iter().position(|&c| c == 'a').unwrap();
+        let (a, b) = trim_line_lead(&text, mid, mid + 4);
+        assert_eq!((a, b), (mid, mid + 4));
+    }
 }

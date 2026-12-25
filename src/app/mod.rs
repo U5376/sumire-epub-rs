@@ -8,6 +8,8 @@
 //! 界面代码在 `app::ui` 下按屏幕拆开：书架 / 阅读器 / 设置 / 导入 / 公共组件。
 
 pub mod ui;
+#[cfg(windows)]
+mod winborder;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -17,10 +19,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalPosition;
+use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::event::{ElementState, Ime, MouseScrollDelta, TouchPhase, WindowEvent};
 #[cfg(not(target_os = "android"))]
-use winit::dpi::LogicalSize;
-use winit::event::{ElementState, Ime, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent};
+use winit::event::MouseButton;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
 use winit::window::{Window, WindowId, WindowLevel};
@@ -75,6 +77,9 @@ pub struct ShelfDrag {
     /// 浮层当前左上角（UI 点）。
     pub x: f32,
     pub y: f32,
+    /// 拿起瞬间的浮层原点：`moved` 用相对它累计位移判断，慢速多步拖拽也能触发。
+    pub start_x: f32,
+    pub start_y: f32,
     pub moved: bool,
     pub start: f64,
 }
@@ -105,6 +110,9 @@ pub struct NoteEdit {
     pub scroll: f32,
     /// 由点中已有划线打开的编辑（区间可变，提交时把旧区间撤掉）；长按新划线为 false。
     pub carried: bool,
+    /// 新选区是否已经通过点击样式「激活」成划线：
+    /// false = 默认只选中内容，不画预览线、点外面直接取消选中不保存。
+    pub active: bool,
 }
 
 /// 手指按在阅读画布上的一次按压（跨帧）。
@@ -137,6 +145,14 @@ pub struct DragTurn {
     pub is_bottom: bool,
     pub neighbor: Option<Arc<Pic>>,
     pub neighbor_key: Option<u64>,
+    /// 反方向邻页：拖回起点另一侧时直接换向（旧 egui 的 tex/alt 互换），
+    /// 无需松手重新起拖，也不会在边沿锁死整次手势。
+    pub alt: Option<Arc<Pic>>,
+    pub alt_key: Option<u64>,
+    /// 换向过：回弹/提交阈值要更严格，避免刚过起点 1~2dp 松手就误翻反方向。
+    pub switched: bool,
+    /// 等待邻页纹理就绪的起始时间（后台还没画完时先冻住画面，超时再同步兜底）。
+    pub wait_start: f64,
     pub release: Option<ReleaseAnim>,
 }
 
@@ -157,6 +173,29 @@ pub struct TurnAnim {
     pub dur: f64,
     pub neighbor: Option<Arc<Pic>>,
     pub neighbor_key: Option<u64>,
+    /// 邻页还没就绪时的等待起点：等待期间不推进动画，避免起手跳帧/图片回抖。
+    pub wait_start: f64,
+}
+
+/// 图片放大视图状态：原图 + 按显示尺寸 Lanczos 重采样的纹理 + 缩放/平移位置（沿用旧 egui 逻辑）。
+pub struct ZoomView {
+    pub src: Arc<tiny_skia::Pixmap>,
+    pub tex: Option<Arc<Pic>>,
+    pub tex_size: (u32, u32),
+    /// 原图的 1/2、1/4… 预缩放层（懒构建）。缩放时从最接近目标尺寸的一层做快速重采样，
+    /// 不再每次从原图整张跑 Lanczos，避免滚轮/按钮缩放卡顿。
+    pub mips: Vec<Arc<Pic>>,
+    pub natural: (u32, u32),
+    /// UI 点 / 图像像素；1/ui.scale 时与屏幕物理像素 1:1。
+    pub scale: f32,
+    pub fit: bool,
+    pub offset: (f32, f32),
+    pub ui_until: f64,
+    /// 底部工具栏当前是否显示（用于到期后只唤醒一帧把它收起）。
+    pub bar_shown: bool,
+    /// 长按打开时手指还按在屏幕上：松手前不响应拖动 / 点击，也不借松手那次点击续时，
+    /// 避免工具条被长按残余输入反复刷新到数秒后才收起。
+    pub await_release: bool,
 }
 
 pub struct App {
@@ -185,10 +224,17 @@ pub struct App {
     pub canvas: Option<Arc<Pic>>,
     pub canvas_key: Option<u64>,
     pub canvas_missing: Option<u64>,
+    /// 当前画布是否带「划线笔记实时预览」：这种画布每拖一下选区就变一次，不能进页缓存，
+    /// 也不能让旧帧把正常页挤掉，否则拖手柄会反复整页重组 + 淘汰缓存。
+    pub canvas_transient: bool,
     /// 无划线底图缓存：`(base_key, 图)`。切划线颜色/样式时只在这张底图上叠画划线，不必重排版整页文字。
     pub canvas_base: Option<(u64, Arc<Pic>)>,
     pub page_cache: Vec<(u64, Arc<Pic>)>,
     pub prefetcher: Option<PagePrefetcher>,
+    /// 邻章后台预载线程：HTML/CSS 解析、图片尺寸探测、排版都不再占 UI 线程。
+    pub chapter_prefetch: Option<reader::chprefetch::ChapterPrefetcher>,
+    /// 已发出的邻章预载请求：`(seq, 方向 ±1, 目标章, 排版签名)`，用于丢弃过期结果。
+    pub pre_pending: Vec<(u64, i32, usize, u64)>,
     pub prefetch_slots: Vec<u64>,
     pub prefetch_fail: Vec<u64>,
     pub prefetch_view: Option<(usize, Arc<reader::ReaderView>)>,
@@ -248,6 +294,20 @@ pub struct App {
     pub panel_scroll: f32,
     /// 笔记编辑框是否持有输入法焦点。
     pub note_focus: bool,
+    /// 笔记编辑框光标闪烁计时基准（最近一次聚焦/输入的时间）。
+    pub note_cursor_t: f64,
+    /// 上一帧笔记光标是否可见（用于到期唤醒后只在相位翻转时补一帧）。
+    pub note_cursor_shown: bool,
+    /// 界面缩放步进防抖：连续点击时只更新待应用值，空闲 80ms 后一次性改 `settings.ui_scale`，
+    /// 避免每一下点击都重栅格化整页字形 / 重排界面。
+    pub ui_scale_pending: Option<f32>,
+    pub ui_scale_pending_at: f64,
+    /// 设置 / 阅读进度延迟落盘：交互停止约 0.35s 后由 about_to_wait 合并写一次，
+    /// 连点开关、亮度 ±、拖动滑条时不再每一下都同步写盘。
+    pub settings_dirty_at: Option<f64>,
+    pub progress_dirty_at: Option<f64>,
+    /// 重绘请求计数（仅用于回归验证「点击后在同一帧里请求了下一帧」，无窗口的 harness 也能测）。
+    pub redraw_requests: std::cell::Cell<u64>,
     /// 进度条拖动中的预览进度 (0..=1)。
     pub seek_drag: Option<f32>,
     /// 拖动进度条跳转前的位置 (章, 页, 时间)，用于松手后的「返回」浮窗。
@@ -300,7 +360,7 @@ pub struct App {
     pub press: Option<CanvasPress>,
     pub note_edit: Option<NoteEdit>,
     pub aside: Option<(String, f64)>,
-    pub zoom: Option<(Arc<Pic>, f64)>,
+    pub zoom: Option<ZoomView>,
 
     // ---- 翻页动画 / 手势 ----
     pub turn: Option<TurnAnim>,
@@ -360,13 +420,29 @@ pub struct App {
     pub folder_rename: Option<(String, cpui::Edit)>,
     pub folder_rename_focus: bool,
     /// 文件夹页底图快照（压暗的静态书架背景），避免每帧重画整排封面。
+    /// 只存顶部 20% 的物理像素条（文件夹内容区 80% 是不透明底色，全屏存图既慢又浪费内存）。
     pub folder_bg: Option<(String, u32, u32, Arc<Pic>)>,
+    /// 点击文件夹进入时请求：等主书架这一帧完整画完（含顶栏/底栏）再截顶部背景条，
+    /// 省掉进入文件夹那一帧再整页重画一次主书架。
+    pub folder_snap_req: Option<String>,
+    /// 文件夹页整尺寸封面批量预解码的上次触发键（文件夹名、物理宽高）：只在切换文件夹 / 改窗口尺寸时跑一次。
+    pub folder_sched_key: Option<(String, u32, u32)>,
+    /// 拖拽悬停在可合并 / 可移入目标上的停留时长（秒）与目标键 `(hi, 是否文件夹)`：
+    /// 默认落点是调整顺序；在目标上停住一小会儿才切换成「移入文件夹 / 合并为文件夹」。
+    pub shelf_drag_dwell: f32,
+    pub shelf_drag_dwell_key: Option<(usize, bool)>,
     /// 文件夹页正常状态的整帧快照（改名输入时贴它，封面不消失且打字不重画封面）
     pub folder_frame: Option<(String, u32, u32, Arc<Pic>)>,
     /// 拖拽挤出位置动画：每个顶层/文件夹内条目当前与目标槽位（相对内容原点 x,y）。
     pub drag_slots: Vec<(f32, f32, f32, f32)>,
     pub my_scroll: f32,
-    pub covers: HashMap<String, (u32, Option<Arc<Pic>>)>,
+    pub covers: crate::app::ui::cover::CoverCache,
+    /// 已消费到的封面缓存写入序号：后台解出新封面后驱动补帧。
+    pub covers_seen: u64,
+    /// 上一次因封面到货触发的重绘时刻：限频（~50ms）补帧，避免解码期间 60fps 连续整屏重绘。
+    pub cover_last_redraw: Option<Instant>,
+    /// 最近一次窗口尺寸变化时刻：封面解码防抖，拖动缩放期间不逐帧重解。
+    pub resize_t0: Option<Instant>,
     pub view: View,
     pub view_scroll: f32,
     pub del_file: bool,
@@ -408,25 +484,14 @@ impl App {
         crate::mem_stage("系统字体库");
         let db = Arc::new(db);
         let settings = Settings::load();
+        // 内存控制档位先落到全局缓存预算，后面创建渲染器 / 预载线程 / 封面缓存都按它初始化。
+        crate::budget::set_mode(crate::budget::MemMode::from_u8(settings.mem_mode));
         let (tx, rx) = channel();
+        // 冷启动只做一次书库扫描；封面不再在启动线程里逐本打开 EPUB 全量预提取，
+        // 改为书架可见时由封面解码线程按需懒提取，避免启动期间后台长时间抢 CPU。
         std::thread::spawn(move || {
             let lib = Library::scan();
-            let _ = tx.send(lib.clone());
-            let empty = crate::settings::covers_dir()
-                .read_dir()
-                .map(|d| d.count() == 0)
-                .unwrap_or(false);
-            if empty && !lib.entries.is_empty() {
-                let mut changed = false;
-                for e in &lib.entries {
-                    if crate::library::ensure_cover(&e.path) {
-                        changed = true;
-                    }
-                }
-                if changed {
-                    let _ = tx.send(Library::scan());
-                }
-            }
+            let _ = tx.send(lib);
         });
         let fonts_list = ui::font_families(&db);
         let settings_page = settings.panel_page.min(3) as usize;
@@ -453,9 +518,12 @@ impl App {
             canvas: None,
             canvas_key: None,
             canvas_missing: None,
+            canvas_transient: false,
             canvas_base: None,
             page_cache: Vec::new(),
             prefetcher: None,
+            chapter_prefetch: None,
+            pre_pending: Vec::new(),
             prefetch_slots: Vec::new(),
             prefetch_fail: Vec::new(),
             prefetch_view: None,
@@ -503,6 +571,13 @@ impl App {
             slot_focus: None,
             panel_scroll: 0.0,
             note_focus: false,
+            note_cursor_t: 0.0,
+            note_cursor_shown: false,
+            ui_scale_pending: None,
+            ui_scale_pending_at: 0.0,
+            settings_dirty_at: None,
+            progress_dirty_at: None,
+            redraw_requests: std::cell::Cell::new(0),
             seek_drag: None,
             seek_from: None,
             panel_prev: 0,
@@ -575,10 +650,17 @@ impl App {
             folder_rename: None,
             folder_rename_focus: false,
             folder_bg: None,
+            folder_snap_req: None,
+            folder_sched_key: None,
+            shelf_drag_dwell: 0.0,
+            shelf_drag_dwell_key: None,
             folder_frame: None,
             drag_slots: Vec::new(),
             my_scroll: 0.0,
-            covers: HashMap::new(),
+            covers: crate::app::ui::cover::CoverCache::new(),
+            covers_seen: 0,
+            cover_last_redraw: None,
+            resize_t0: None,
             view: View::Shelf,
             view_scroll: 0.0,
             del_file: false,
@@ -613,9 +695,27 @@ impl App {
     }
 
     pub fn redraw(&self) {
+        self.redraw_requests.set(self.redraw_requests.get().wrapping_add(1));
         if let Some(w) = &self.window {
             w.request_redraw();
         }
+    }
+
+    /// 窗口尺寸变化后的封面临时缩放期（约 120ms）：期间使用已有缓存顶替，不发起新的解码。
+    pub fn covers_resizing(&self) -> bool {
+        self.resize_t0.is_some_and(|t| t.elapsed().as_secs_f64() < 0.12)
+    }
+
+    /// 当前是否正显示会用到封面缓存的页面（主书架 / 文件夹页，且不处于「设置」页）。
+    pub fn covers_visible(&self) -> bool {
+        !self.reading
+            && ((matches!(self.view, View::Shelf) && self.shelf_tab == 0)
+                || matches!(self.view, View::Folder(_)))
+    }
+
+    /// 书架/文件夹页仍有封面在后台解码：只做低频轮询唤醒，不驱动重绘。
+    pub fn covers_poll_pending(&self) -> bool {
+        self.covers_visible() && self.covers.has_pending()
     }
 
     /// 输入框聚焦状态同步给系统输入法（安卓软键盘 / 桌面 IME）。
@@ -636,11 +736,26 @@ impl App {
         }
     }
 
+    /// 切换内存控制档位（「我的 → 内存控制」）：更新全局预算，并立即收紧当前缓存。
+    pub fn set_mem_mode(&mut self, mode: u8) {
+        let mode = mode.min(crate::budget::MEM_MODE_COUNT - 1);
+        self.settings.mem_mode = mode;
+        crate::budget::set_mode(crate::budget::MemMode::from_u8(mode));
+        let b = crate::budget::current();
+        if let Some(r) = &self.renderer {
+            r.store.set_budget(b.img_bytes);
+        }
+        self.trim_page_cache();
+        self.covers.trim();
+        self.redraw();
+    }
+
     /// 桌面端窗口外观：`borderless` 打开时去掉系统标题栏，但保留 `WS_THICKFRAME`
     /// 细边框；切换前后**客户区（正在显示的页面）的屏幕位置与宽高严格不变**，
     /// 只让窗口外框随标题栏有无自然伸缩，避免阅读页重排/改变大小。
     pub fn apply_window_border(&self) {
         let Some(w) = &self.window else { return };
+        let _ = w; // 安卓端只有空实现，显式消费避免 unused warning
         #[cfg(windows)]
         let before_client = {
             use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -682,7 +797,7 @@ impl App {
         };
         #[cfg(not(windows))]
         let before_client: Option<(i32, i32, i32, i32)> = None;
-        #[cfg(not(target_os = "android"))]
+        #[cfg(all(not(windows), not(target_os = "android")))]
         {
             let _ = w.set_decorations(!self.settings.borderless);
         }
@@ -776,6 +891,9 @@ impl App {
                         );
                     }
                 }
+                // 无标题栏：客户区最外缘 2px 隐形缩放热区（系统光标 + 原生拖拽缩放）。
+                winborder::set_enabled(self.settings.borderless);
+                winborder::install(hwnd);
             }
         }
         let _ = before_client;
@@ -902,11 +1020,15 @@ impl App {
     /// 进入阅读：打开 EPUB、恢复进度、排版。
     pub fn open_path(&mut self, path: &Path) {
         crate::mem_stage("open_path 入口");
-        if self.lib_rx.is_some() {
-            self.lib_rx = None;
-            self.lib = Library::scan();
-        }
-        let path = if path.starts_with(books_dir()) {
+        // 阅读页不需要封面预解码；未开始的封面任务直接丢弃，不跟开书抢 CPU。
+        self.covers.cancel_pending();
+        self.resize_t0 = None;
+        // 不再因为后台书库扫描没结束就在 UI 线程同步重扫（大书库会明显卡死）；
+        // 后台结果到了由 poll_library 接管即可，本文直接用当前书库条目继续开书。
+        // 外部引用的书（已在 library.txt 里登记、但不在 books/ 目录）不能每次点开都重新 add()
+        // ——add() 会重复 import + ensure_cover + 全量 Library::scan()，这也是「立即点进书籍」的卡顿源。
+        let known = self.lib.entries.iter().any(|e| e.path == path);
+        let path = if path.starts_with(books_dir()) || known {
             path.to_path_buf()
         } else {
             match self.lib.add(path) {
@@ -942,6 +1064,7 @@ impl App {
             }
             _ => (480.0, 800.0),
         };
+        let prev_key = self.cur_key.clone();
         let id = book.id.clone();
         self.cur_key = if id.is_empty() {
             path.file_name()
@@ -950,6 +1073,7 @@ impl App {
         } else {
             id.clone()
         };
+        let same_book = prev_key == self.cur_key;
         let mut reader = Reader::new(book, styles, w.max(1.0), h.max(1.0));
         reader.spacing = self.settings.spacing;
         reader.para_gap = self.settings.para_gap;
@@ -970,12 +1094,25 @@ impl App {
             reader.restore_pages(&pages_sig, &counts);
         }
         self.reader = Some(reader);
+        // 上一本书遗留的后台预载 / 插图解码任务立刻停掉：否则返回书架后它们还在后台抢 CPU / 磁盘。
+        self.stop_reading_bg();
+        // 预载线程绑定当前 renderer 字体与图片库；每次开书重建，旧书任务随旧对象一起丢弃。
+        self.prefetcher = self
+            .renderer
+            .as_ref()
+            .map(|r| PagePrefetcher::new(r.fonts.clone(), r.store.clone()));
+        self.chapter_prefetch = Some(reader::chprefetch::ChapterPrefetcher::new());
+        self.pre_pending.clear();
         self.reading = true;
         self.canvas_key = None;
         self.canvas_missing = None;
         self.canvas = None;
         self.canvas_base = None;
-        self.page_cache.clear();
+        // 同一本书返回后立刻重开：保留按书 id 分键的页缓存，首屏直接命中；
+        // 换书时清掉旧页缓存，避免占预算 / 误命中。
+        if !same_book {
+            self.page_cache.clear();
+        }
         self.bars_shown = false;
         self.bars_t = 0.0;
         self.show_panel = false;
@@ -995,19 +1132,34 @@ impl App {
         self.aside = None;
         self.zoom = None;
         self.lib.touch_open(&path);
-        self.settings.save();
         self.redraw();
+    }
+
+    /// 停止阅读期的后台工作：页预载线程（丢弃排队队列）、插图解码队列（清空待解码任务）。
+    pub fn stop_reading_bg(&mut self) {
+        self.prefetcher = None;
+        self.chapter_prefetch = None;
+        self.pre_pending.clear();
+        self.prefetch_slots.clear();
+        self.prefetch_fail.clear();
+        self.prefetch_view = None;
+        self.prefetch_wait.clear();
+        if let Some(r) = &mut self.renderer {
+            r.cancel_pending_images();
+        }
     }
 
     /// 返回书架：保存进度并关闭阅读器。
     pub fn close_book(&mut self) {
+        self.stop_reading_bg();
         self.persist();
         self.reader = None;
         self.reading = false;
         self.canvas = None;
         self.canvas_base = None;
         self.canvas_key = None;
-        self.page_cache.clear();
+        self.canvas_missing = None;
+        // 保留 page_cache（键里含书 id）：立即重开同一本书可以首屏命中，换书时再清。
         self.sidebar = false;
         self.sidebar_t = 0.0;
         self.show_panel = false;
@@ -1048,21 +1200,41 @@ impl App {
         self.folder_frame = None;
         // 退回主书架后留 0.38s 抖动保护，避免返回手势/连点立刻误触书籍或文件夹。
         self.shelf_tap_guard = self.time + 0.38;
-        self.lib = Library::scan();
+        // 关键：返回书架必须在同一帧末尾立刻请求重绘。否则点击返回发生在绘制阅读页期间，
+        // 本帧已经上屏，要等下一次鼠标移动/计时器才画书架，表现为「时不时返回卡一下 / 不立刻返回」。
+        self.redraw();
+        // 不再在返回时同步 Library::scan()：那会对书库里每本 EPUB 重新打开 ZIP/OPF/TOC、
+        // 读写 library/folders，既阻塞 UI 又产生无谓 I/O。书库内存态已由 touch_open 更新。
     }
 
-    /// 保存当前阅读进度 / 设置。
+    /// 保存当前阅读进度（翻页/自动保存调用：只写 progress.txt，不重复写书库与设置）。
     pub fn persist(&mut self) {
+        // 关闭 / 挂起前先把还没到防抖时间的界面缩放落到设置里，避免丢最后一档。
+        if let Some(nv) = self.ui_scale_pending.take() {
+            self.settings.ui_scale = nv.clamp(crate::settings::UI_SCALE_MIN, crate::settings::UI_SCALE_MAX);
+        }
         if let (Some(r), Some(_)) = (&mut self.reader, &self.gfx) {
             let id = self.cur_key.clone();
             let ch = r.chapter;
             let off = r.top_offset();
             let pct = r.book_percent();
             self.progress.set(&id, ch, off, pct);
-            let path = r.book.path.clone();
-            self.lib.touch_open(&path);
+            self.progress_dirty_at = Some(self.now());
         }
-        self.settings.save();
+    }
+
+    /// 标记设置需要落盘（不在点击 / 拖动当帧同步写盘）。
+    pub fn queue_settings_save(&mut self) {
+        self.settings_dirty_at = Some(self.now());
+    }
+
+    /// 立即把延迟队列里的设置 / 阅读进度写盘（退出、挂起、关闭窗口前调用）。
+    pub fn flush_deferred_saves(&mut self) {
+        if self.settings_dirty_at.take().is_some() {
+            self.settings.save();
+        }
+        self.progress_dirty_at = None;
+        self.progress.flush();
     }
 
     pub fn autosave(&mut self) {
@@ -1072,27 +1244,25 @@ impl App {
         }
     }
 
-    pub fn poll_library(&mut self) {
-        if let Some(rx) = &self.lib_rx {
-            if let Ok(lib) = rx.try_recv() {
+    /// 收到冷启动扫描结果返回 true（调用方负责重绘 / 继续等待）；还没好返回 false。
+    pub fn poll_library(&mut self) -> bool {
+        let Some(rx) = &self.lib_rx else { return false };
+        match rx.try_recv() {
+            Ok(lib) => {
+                // 扫描线程只发一次；先释放 receiver，避免后续重复轮询。
+                self.lib_rx = None;
+                // 阅读中只同步书库元数据，不打断当前书。
                 if self.reading {
                     self.lib = lib;
-                    self.lib_rx = None;
-                    return;
+                    return true;
                 }
-                if let (Some(r), Some(e)) = (
-                    &mut self.reader,
-                    None::<&crate::library::Entry>,
-                ) {
-                    let _ = (r, e);
-                }
-                let same = self.lib.entries.len() == lib.entries.len();
                 self.lib = lib;
-                let _ = same;
-                // 单次发送后线程结束；再收一次就断开。
-                if self.lib_rx.as_ref().is_some_and(|rx| rx.try_recv().is_err()) {
-                    // 保留 rx：可能还有第二轮（封面补全）消息。
-                }
+                true
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => false,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.lib_rx = None;
+                false
             }
         }
     }
@@ -1101,6 +1271,7 @@ impl App {
     pub fn invalidate_canvas(&mut self) {
         self.canvas_key = None;
         self.canvas_missing = None;
+        // 旧画布若来自实时预览，下帧不能进缓存；但缓冲仍可原地复用。
     }
 
     /// 设置里改了字号 / 行距 / 页边距 / 主题等：防抖 120ms 后统一应用排版。
@@ -1128,6 +1299,7 @@ impl App {
             }
         }
         self.prefetch_slots.clear();
+        self.pre_pending.clear();
         self.prefetch_view = None;
         self.prefetch_fail.clear();
         self.page_cache.clear();
@@ -1149,6 +1321,7 @@ impl App {
         self.prefetcher = self.renderer.as_ref().map(|r| {
             crate::render::prefetch::PagePrefetcher::new(r.fonts.clone(), r.store.clone())
         });
+        self.pre_pending.clear();
         self.prefetch_slots.clear();
         self.prefetch_view = None;
         self.prefetch_fail.clear();
@@ -1159,12 +1332,16 @@ impl App {
         }
     }
 
-    /// 写剪贴板：安卓走 JNI 写系统剪贴板，其他平台记在应用内（单机兜底）。
+    /// 写剪贴板：安卓走 JNI / Windows 走 Win32 写系统剪贴板，同时记一份应用内兜底。
     pub fn clip_set(&mut self, text: &str) {
         self.clipboard = Some(text.to_string());
         #[cfg(target_os = "android")]
         {
             crate::platform::clip::set_text(text);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = crate::platform::sysclip::set_text(text);
         }
     }
 
@@ -1173,6 +1350,16 @@ impl App {
         {
             if let Some(t) = crate::platform::clip::get_text() {
                 if !t.is_empty() {
+                    self.clipboard = Some(t.clone());
+                    return Some(t);
+                }
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            if let Some(t) = crate::platform::sysclip::get_text() {
+                if !t.is_empty() {
+                    self.clipboard = Some(t.clone());
                     return Some(t);
                 }
             }
@@ -1298,8 +1485,13 @@ impl App {
         if self.gfx.is_none() {
             return;
         }
+        const FRAME: Duration = Duration::from_micros(16_667);
+        let frame_at = Instant::now();
         self.time = self.now();
         self.input.time = self.time;
+        if self.resize_t0.is_some_and(|t| t.elapsed().as_secs_f64() >= 0.12) {
+            self.resize_t0 = None;
+        }
         self.poll_library();
         self.ui_tick(self.time);
 
@@ -1314,6 +1506,7 @@ impl App {
             }
         };
         let ui_scale = self.settings.ui_scale.clamp(0.5, 3.0);
+        let covers_before = self.covers.done_seq();
         {
             let mut ui = cpui::Ui::begin(
                 &mut gfx.surface,
@@ -1325,6 +1518,7 @@ impl App {
             self.build_ui(&mut ui);
             ui.finish();
         }
+        self.covers_seen = covers_before;
         self.input = input;
         self.gfx = Some(gfx);
         let ime = self.ime_want.take();
@@ -1344,6 +1538,17 @@ impl App {
         }
         self.autosave();
         self.prefetch_pages();
+        // 动画帧从「这一帧开始绘制」的时刻起拍 16.667ms：输入事件触发的首帧
+        // （点按松手/按下拖动）之后不会因为 next_anim 过期而立刻补画一张几乎同
+        // 时刻的重复帧，再空等一帧——那会在点按翻页起手处表现为一次掉帧/顿挫。
+        if self.needs_frame() {
+            let now = Instant::now();
+            let mut next = frame_at + FRAME;
+            if next <= now {
+                next = now + Duration::from_millis(4);
+            }
+            self.next_anim = next;
+        }
         if self.capture.is_some() {
             // 离屏截图模式：画一帧存盘退出（调试 / 自测用）。
             let cap = self.capture.take().unwrap();
@@ -1401,6 +1606,7 @@ impl ApplicationHandler for App {
     fn suspended(&mut self, _el: &ActiveEventLoop) {
         crate::debug_log("suspended");
         self.persist();
+        self.flush_deferred_saves();
         self.drop_gfx();
     }
 
@@ -1412,20 +1618,41 @@ impl ApplicationHandler for App {
             WindowEvent::CloseRequested => {
                 self.track_geometry();
                 self.persist();
+                self.flush_deferred_saves();
                 el.exit();
             }
             WindowEvent::Moved(_) => {
                 self.track_geometry();
             }
             WindowEvent::Resized(_) | WindowEvent::ScaleFactorChanged { .. } => {
+                // 无边框切换 / 装饰变化时 Windows 可能补发 Resized 但客户区像素尺寸其实没变：
+                // 这种事件只更新几何缓存，不重建 surface / swapchain，否则切开关会明显卡一下。
                 self.track_geometry();
-                self.resize_surface();
-                self.redraw();
+                let new_density = self.window.as_ref().map(|w| w.scale_factor() as f32).unwrap_or(self.density);
+                let new_size = self.window.as_ref().map(|w| {
+                    let sz = w.inner_size();
+                    (sz.width.max(1), sz.height.max(1))
+                });
+                let size_changed = match (&self.gfx, new_size) {
+                    (Some(g), Some(ns)) => g.surface.size() != ns,
+                    _ => true,
+                };
+                let density_changed = (new_density - self.density).abs() > 1e-4;
+                if size_changed {
+                    self.resize_t0 = Some(Instant::now());
+                    self.resize_surface();
+                } else if density_changed {
+                    self.density = new_density;
+                }
+                if size_changed || density_changed {
+                    self.redraw();
+                }
             }
             WindowEvent::RedrawRequested => {
                 self.paint();
                 if self.quit {
                     self.persist();
+                    self.flush_deferred_saves();
                     el.exit();
                 }
             }
@@ -1454,7 +1681,7 @@ impl ApplicationHandler for App {
                                 let sz = w.inner_size();
                                 let (uw, uh) = (sz.width as f32 / s, sz.height as f32 / s);
                                 let (px, py) = (x / s, y / s);
-                                const EDGE: f32 = 6.0;
+                                const EDGE: f32 = 3.0;
                                 let (l, r) = (px <= EDGE, px >= uw - EDGE);
                                 let (t, b) = (py <= EDGE, py >= uh - EDGE);
                                 let dir = if t && l {
@@ -1595,14 +1822,43 @@ impl ApplicationHandler for App {
                 crate::settings::ensure_user_layout();
             }
         }
+        let mut wake: Option<Instant> = None;
+        let mut wake_at = |t: Instant| {
+            wake = Some(match wake {
+                Some(cur) if cur <= t => cur,
+                _ => t,
+            });
+        };
         if self.needs_frame() {
             let now = Instant::now();
             if now >= self.next_anim {
-                self.next_anim = now + Duration::from_millis(15);
+                const FRAME: Duration = Duration::from_micros(16_667);
+                self.next_anim = now + FRAME;
                 self.redraw();
             }
             el.set_control_flow(ControlFlow::WaitUntil(self.next_anim));
-        } else if let Some((_, _, t0)) = self.seek_from {
+            return;
+        }
+        // 设置 / 阅读进度延迟落盘：交互停止约 0.35s 后合并写一次；连点开关、亮度 ±、拖滑条不再每下卡磁盘。
+        if let Some(t) = self.settings_dirty_at {
+            let rem = (t + 0.35) - self.now();
+            if rem <= 0.004 {
+                self.settings_dirty_at = None;
+                self.settings.save();
+            } else {
+                wake_at(Instant::now() + Duration::from_secs_f64(rem.min(3600.0)));
+            }
+        }
+        if let Some(t) = self.progress_dirty_at {
+            let rem = (t + 0.25) - self.now();
+            if rem <= 0.004 {
+                self.progress_dirty_at = None;
+                self.progress.flush();
+            } else {
+                wake_at(Instant::now() + Duration::from_secs_f64(rem.min(3600.0)));
+            }
+        }
+        if let Some((_, _, t0)) = self.seek_from {
             // 进度 / 链接跳转的「章节·页码 + 返回」浮窗：不驱动重绘，只在 5 秒到期时唤醒一次把它收掉
             let elapsed = self.t0.elapsed().as_secs_f64();
             let rem = (t0 + crate::app::ui::reader::SEEK_BACK_SECS + 0.05) - elapsed;
@@ -1610,11 +1866,106 @@ impl ApplicationHandler for App {
                 self.seek_from = None;
                 self.redraw();
                 el.set_control_flow(ControlFlow::Wait);
-            } else {
-                el.set_control_flow(ControlFlow::WaitUntil(Instant::now() + Duration::from_secs_f64(rem.min(1.0))));
+                return;
             }
-        } else {
-            el.set_control_flow(ControlFlow::Wait);
+            wake_at(Instant::now() + Duration::from_secs_f64(rem.min(1.0)));
+        }
+        // 提示浮字（toast）：静止保持阶段不重绘，只在淡出开始时唤醒一次。
+        if let Some((_, t)) = &self.toast {
+            let now = self.now();
+            let rem = (t + 1.55) - now;
+            if rem <= 0.002 {
+                self.redraw();
+                el.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            wake_at(Instant::now() + Duration::from_secs_f64(rem.min(3600.0)));
+        }
+        // 界面缩放缓应用防抖到期：只唤醒一次把最终 scale 落下去并补一帧。
+        if self.ui_scale_pending.is_some() {
+            let now = self.now();
+            let rem = self.ui_scale_pending_at + 0.08 - now;
+            if rem <= 0.004 {
+                self.apply_pending_ui_scale();
+                el.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            wake_at(Instant::now() + Duration::from_secs_f64(rem));
+        }
+        // 笔记窗输入框光标闪烁：只在 0.55s 可见 / 0.45s 隐藏的相位翻转时补一帧，
+        // 不持续 60fps 重绘。
+        if self.note_focus && self.note_edit.is_some() {
+            let now = self.now();
+            let phase = (now - self.note_cursor_t).rem_euclid(1.0);
+            let should_show = phase < 0.55;
+            if should_show != self.note_cursor_shown {
+                self.redraw();
+                el.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            let rem = if should_show { 0.55 - phase } else { 1.0 - phase };
+            wake_at(Instant::now() + Duration::from_secs_f64(rem.max(0.002)));
+        }
+        // 放大视图底部工具条：不持续 60fps 重绘，只在 1 秒到期时唤醒一帧把它收起。
+        if let Some(z) = &self.zoom {
+            let now = self.now();
+            if z.ui_until > now {
+                wake_at(Instant::now() + Duration::from_secs_f64((z.ui_until - now).min(3600.0)));
+            } else if z.bar_shown {
+                self.redraw();
+                el.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+        }
+        // 冷启动书库扫描：后台完成后低频查看，收到就重绘一次（不再等鼠标事件才显示书架）。
+        if self.lib_rx.is_some() {
+            if self.poll_library() {
+                self.redraw();
+                el.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            wake_at(Instant::now() + Duration::from_millis(60));
+        }
+        // 封面结果到货：限频 ~33ms 重绘一次；纯等待期间 16ms 低频轮询，不 60fps 空转。
+        if self.covers_visible() {
+            if self.covers.done_seq() != self.covers_seen {
+                let now_i = Instant::now();
+                let due = self
+                    .cover_last_redraw
+                    .map_or(true, |t| now_i.duration_since(t) >= Duration::from_millis(33));
+                if due {
+                    self.cover_last_redraw = Some(now_i);
+                    self.redraw();
+                    el.set_control_flow(ControlFlow::Wait);
+                    return;
+                }
+                wake_at(now_i + Duration::from_millis(16));
+            } else if self.covers_poll_pending() {
+                wake_at(Instant::now() + Duration::from_millis(16));
+            }
+        }
+        // 阅读中邻页预载：低频把后台画好的页收进内存缓存（无重绘），比等下一次点击再收更稳。
+        // 动画期间不每 25ms 抢回事件循环做缓存搬运：动画由 redraw 定时器按 60Hz 驱动。
+        if self.reading
+            && self.turn.is_none()
+            && self.drag_turn.is_none()
+            && self.prefetcher.as_ref().is_some_and(|p| !p.queued.is_empty())
+        {
+            self.collect_prefetched();
+            wake_at(Instant::now() + Duration::from_millis(25));
+        }
+        // 邻章后台预载：低频查看结果；拿到后只重绘一帧装进 Reader 并立刻安排跨章邻页预渲染。
+        if self.reading && !self.pre_pending.is_empty() {
+            if self.poll_chapter_preloads() {
+                self.redraw();
+                el.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+            wake_at(Instant::now() + Duration::from_millis(40));
+        }
+        match wake {
+            Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),
+            None => el.set_control_flow(ControlFlow::Wait),
         }
     }
 }

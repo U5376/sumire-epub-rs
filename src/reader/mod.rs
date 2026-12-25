@@ -1,5 +1,6 @@
 //! 阅读区状态机：章节装载、全书页码分页（纯翻页）、选区、边缘热区。
 
+pub mod chprefetch;
 pub mod selection;
 
 use std::collections::HashMap;
@@ -63,6 +64,8 @@ pub struct Preload {
     pub sig: u64,
     pub view: ReaderView,
     pub layout: Rc<Layout>,
+    /// 预载过程中探测到的图片原始宽高，接管时并入 `img_dims`。
+    pub dims: Vec<(String, (f32, f32))>,
 }
 
 pub struct Reader {
@@ -259,7 +262,7 @@ fn find_anchor(source: &str, anchor: &str) -> Option<usize> {
 }
 
 /// 样式区间：优先用解析出的内联样式，否则用标题级别。
-fn ranges_for(view: &ReaderView) -> Vec<(usize, usize, String)> {
+pub(crate) fn ranges_for(view: &ReaderView) -> Vec<(usize, usize, String)> {
     if view.styles.is_empty() {
         view.headings
             .iter()
@@ -366,6 +369,9 @@ impl Reader {
             None
         };
         if let Some(p) = hit {
+            for (src, d) in p.dims {
+                self.img_dims.entry(src).or_insert(d);
+            }
             self.chapter = index;
             self.view = p.view;
             self.layout = p.layout;
@@ -403,7 +409,7 @@ impl Reader {
 
     /// 当前排版参数签名：视口、行距与字体度量任一变化都要重排，
     /// 预载的版面据此判断是否还能直接复用。
-    fn layout_sig(&self) -> u64 {
+    pub(crate) fn layout_sig(&self) -> u64 {
         use std::hash::{Hash, Hasher};
         let mut h = std::collections::hash_map::DefaultHasher::new();
         self.w.to_bits().hash(&mut h);
@@ -514,13 +520,62 @@ impl Reader {
                 }
             }
         }
-        self.probe_srcs(target, srcs);
+        self.probe_srcs(target, srcs.clone());
+        let dims: Vec<(String, (f32, f32))> = self
+            .img_dims
+            .iter()
+            .filter(|(k, _)| srcs.iter().any(|s| s == *k))
+            .map(|(k, v)| (k.clone(), *v))
+            .collect();
         let layout = Rc::new(self.layout_view(&view));
         let pre = Preload {
             chapter: target,
             sig,
             view,
             layout,
+            dims,
+        };
+        if delta < 0 {
+            self.pre_prev = Some(pre);
+        } else {
+            self.pre_next = Some(pre);
+        }
+        true
+    }
+
+    /// 邻居章节是否已经按当前排版签名预载好。
+    pub fn neighbor_ready(&self, delta: i32) -> bool {
+        let target = self.chapter as i32 + delta;
+        if target < 0 || target as usize >= self.book.chapters.len() {
+            return true;
+        }
+        let sig = self.layout_sig();
+        let pre = if delta < 0 {
+            self.pre_prev.as_ref()
+        } else {
+            self.pre_next.as_ref()
+        };
+        pre.is_some_and(|p| p.chapter == target as usize && p.sig == sig)
+    }
+
+    /// 接管后台线程预载好的邻居章节；签名或章节对不上直接丢弃。
+    pub fn adopt_preload(&mut self, done: chprefetch::PreDone, delta: i32) -> bool {
+        let target = self.chapter as i32 + delta;
+        if target < 0 || target as usize != done.chapter || target as usize >= self.book.chapters.len() {
+            return false;
+        }
+        if done.sig != self.layout_sig() {
+            return false;
+        }
+        for (src, d) in done.dims {
+            self.img_dims.entry(src).or_insert(d);
+        }
+        let pre = Preload {
+            chapter: done.chapter,
+            sig: done.sig,
+            view: done.view,
+            layout: Rc::new(done.layout),
+            dims: Vec::new(),
         };
         if delta < 0 {
             self.pre_prev = Some(pre);
@@ -736,7 +791,7 @@ impl Reader {
     }
 
     pub fn page_count(&self) -> usize {
-        self.page_tops().len().max(1)
+        self.layout.page_line_ranges(self.h, self.pad_y()).len().max(1)
     }
 
     /// 某个偏移所在的本章节页码（从 1 开始）与本章总页数。
@@ -762,8 +817,7 @@ impl Reader {
     /// 指定页的渲染参数：(滚动偏移, 行区间)。翻页动画渲染邻页时用，
     /// 不改动当前阅读状态。
     pub fn page_frame(&self, page: usize) -> Option<(f32, Option<(usize, usize)>)> {
-        let tops = self.page_tops();
-        let top = *tops.get(page)?;
+        let top = self.layout.page_top_at(page, self.h, self.pad_y())?;
         let ranges = self.layout.page_line_ranges(self.h, self.pad_y());
         let r = ranges
             .get(page)
@@ -1463,6 +1517,7 @@ impl Reader {
         self.press.as_mut()?.long = true;
         // 长按直接选中所在段落（iReader 式一步到位），随后由界面弹出划线笔记浮窗。
         let (a, b) = selection::para_at(&self.view.text, off);
+        let (a, b) = selection::trim_line_lead(&self.view.text, a, b);
         self.anchor = Some(a);
         self.sel = if b > a { Some((a, b)) } else { None };
         Some((x, y))
@@ -1483,7 +1538,9 @@ impl Reader {
         let selecting = self.press.map(|p| p.long).unwrap_or(false);
         if let (Some(anchor), true) = (self.anchor, selecting) {
             let focus = self.offset_at(x, y);
-            self.sel = selection::sel_range(anchor, focus);
+            self.sel = selection::sel_range(anchor, focus)
+                .map(|(a, b)| selection::trim_line_lead(&self.view.text, a, b))
+                .filter(|(a, b)| b > a);
         }
     }
 
@@ -1575,7 +1632,9 @@ impl Reader {
     /// 由调用方记住固定端，跨过另一端后仍能保持原来的固定端。
     pub fn drag_handle(&mut self, fixed: usize, x: f32, y: f32) {
         let focus = self.offset_at(x, y);
-        self.sel = selection::sel_range(fixed, focus);
+        self.sel = selection::sel_range(fixed, focus)
+            .map(|(a, b)| selection::trim_line_lead(&self.view.text, a, b))
+            .filter(|(a, b)| b > a);
     }
 
     /// 选区的两个手柄位置（排版坐标，底边）：起点在首行左端，终点在末行右端。
@@ -2067,30 +2126,41 @@ mod tests {
                     by >= ink_bottom - 0.01,
                     "行距 {sp}：标识上缘 {by} 高过本行字脚 {ink_bottom}，会压住本行字形"
                 );
-                // 尺寸固定：任何行距、任何下行内容（含注音）下都一样大。
+                let gap = next.and_then(|l| l.ink_top).map(|t| t - ink_bottom);
+                // 尺寸优先取满高；行距极紧 / 下行带 rt 注音导致行间空档不足时收紧高度。
                 assert!(
-                    (bh - crate::render::NOTE_BADGE_H).abs() < 0.01,
-                    "行距 {sp}：标识高度应固定为 {}，实测 {bh}",
+                    bh <= crate::render::NOTE_BADGE_H + 0.01,
+                    "行距 {sp}：标识高度不应超过 {}，实测 {bh}",
                     crate::render::NOTE_BADGE_H
                 );
-                // 上下都没被顶住时，划线必须从标记正中间穿过。
+                if let Some(g) = gap {
+                    assert!(
+                        bh <= g + 0.01,
+                        "行距 {sp}：标识高度 {bh} 超过行间空档 {g}，会压住下一行"
+                    );
+                    if g >= crate::render::NOTE_BADGE_H - 0.01 {
+                        assert!(
+                            (bh - crate::render::NOTE_BADGE_H).abs() < 0.01,
+                            "行距 {sp}：空档足够时标识应取满高，实测 {bh}"
+                        );
+                    }
+                }
+                // 上下都没被顶住且取满高时，划线必须从标记正中间穿过。
                 let up_free = by > ink_bottom + 0.01;
                 let down_free = match next.and_then(|l| l.ink_top) {
                     Some(top) => by + bh < top - 0.01,
                     None => true,
                 };
-                if up_free && down_free {
+                if up_free && down_free && gap.map_or(true, |g| g >= crate::render::NOTE_BADGE_H - 0.01) {
                     assert!(
                         (by + bh * 0.5 - uy).abs() <= 0.01,
                         "行距 {sp}：标识中心 {} 与划线中心线 {uy} 没对齐",
                         by + bh * 0.5
                     );
                 }
-                // 下行墨迹在划线下方、且空档放得下整枚标识时，下缘不许进下一行墨迹。
-                // 行距压到极限时下一行墨迹已经贴到 / 越过本行划线（排版本身在叠字），
-                // 怎么摆都会碰到，此时不做穿透断言。
+                // 只要下一行墨迹在字脚下方，标识下缘都不许越过它（含注音行顶）。
                 if let Some(top) = next.and_then(|l| l.ink_top) {
-                    if top - ink_bottom >= bh {
+                    if top > ink_bottom {
                         assert!(
                             by + bh <= top + 0.01,
                             "行距 {sp}：标识下缘 {} 越过下一行墨迹上缘 {top}（划线在 {uy}）",

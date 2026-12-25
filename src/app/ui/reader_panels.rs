@@ -48,17 +48,16 @@ fn dark_item(
     let sl_x = left + 72.0;
     let sl_w = (sr.x - 12.0 - sl_x).max(20.0);
     let sl = Rect::new(sl_x, y + 12.0, sl_w, 26.0);
-    let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
     let raw = ui.slider(
         id ^ 0x5200,
-        if live && sl_w > 20.0 { sl } else { dead },
+        sl,
         value.clamp(min, max),
         min,
         max,
         ACCENT,
         Color::rgba(255, 255, 255, 60),
         Color::white(),
-        live,
+        live && sl_w > 20.0,
     );
     let quant = min + ((raw - min) / step.max(1e-6)).round() * step;
     let quant = ((quant.clamp(min, max)) * 1000.0).round() / 1000.0;
@@ -105,12 +104,12 @@ fn dark_stepper(ui: &mut Ui, id: u64, r: Rect, val: &str, can_dec: bool, can_inc
 
 /// 深色栏上的胶囊分段按钮（选中：蓝底淡蓝框 + 蓝字）。
 #[allow(clippy::too_many_arguments)]
-fn pill(ui: &mut Ui, id: u64, r: Rect, label: &str, on: bool, fg: Color, dim: Color, faint: Color, hover: Color, live: bool) -> bool {
+fn pill(ui: &mut Ui, id: u64, r: Rect, label: &str, on: bool, fg: Color, _dim: Color, faint: Color, hover: Color, live: bool) -> bool {
     let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
     let resp = ui.hit(id, if live { r } else { dead });
     ui.fill_round_rect(r, 6.0, if on { Color::rgba(101, 167, 255, 46) } else { hover });
     ui.stroke_round_rect(r, 6.0, 1.0, if on { ACCENT } else { faint });
-    let col = if on { ACCENT } else { if live { fg } else { dim } };
+    let col = if on { ACCENT } else { fg };
     let shown = ui.fit_text(label, r.w - 8.0, 13.0, on);
     ui.text_center(&shown, r.cx(), r.cy(), 13.0, col, on);
     resp.clicked
@@ -334,6 +333,8 @@ impl App {
         if self.note_peek.is_some() {
             self.draw_note_peek(ui);
         }
+        // 选区手柄与放大镜是前景层：压在笔记浮窗 / 其它浮层之上，拖手柄时永远看得见。
+        self.draw_selection_overlay(ui, th);
     }
 
     /// 简易笔记弹窗（对照旧 egui 版 note_peek_popup）：暖黄便签底 + 深橄榄字，
@@ -439,7 +440,7 @@ impl App {
                     page = np;
                     self.panel_page = np;
                     self.settings.panel_page = np as u8;
-                    self.settings.save();
+                    self.queue_settings_save();
                     self.typo_edit = false;
                     self.theme_edit = false;
                     self.panel_scroll = 0.0;
@@ -468,8 +469,10 @@ impl App {
                 self.panel_swipe_dx = 0.0;
                 let can_next = dx < 0.0 && page + 1 < PANEL_PAGES;
                 let can_prev = dx > 0.0 && page > 0;
+                // 整页跟手滑动：拖动时当前页与相邻页一起横向平移，松手按速度/阈值吸附到目标页；
+                // 滚动条、开关、按钮都按原位随页面一起绘制（禁用交互但不再被空矩形搬到屏外）。
                 self.panel_slide = dx;
-                if (can_next || can_prev) && dx.abs() > w * 0.18 {
+                if (can_next || can_prev) && dx.abs() > w * 0.06 {
                     self.panel_slide_target = if dx < 0.0 { -w } else { w };
                     self.panel_slide_anim = true;
                 } else if dx.abs() > 0.01 {
@@ -489,7 +492,7 @@ impl App {
                     || a == Some(wid("ptr_zone", 0) ^ 0x5200);
                 if excl {
                     self.panel_swipe_axis = 3;
-                } else if dx.abs() > 8.0 && dx.abs() > dy.abs() * 1.15 {
+                } else if dx.abs() > 5.0 && dx.abs() > dy.abs() * 1.15 {
                     self.panel_swipe_axis = 2;
                     self.panel_swipe_dx = dx.clamp(-w, w);
                 } else if dy.abs() > 10.0 && dy.abs() > dx.abs() * 1.15 {
@@ -578,7 +581,7 @@ impl App {
                     if resp.clicked && !on {
                         self.panel_page = i;
                         self.settings.panel_page = i as u8;
-                        self.settings.save();
+                        self.queue_settings_save();
                         self.typo_edit = false;
                         self.theme_edit = false;
                         self.panel_scroll = 0.0;
@@ -625,22 +628,43 @@ impl App {
         ui.text_left(if sys_on { "系统" } else { "滑条" }, btn_r.x + 30.0, cy0, 13.5, if sys_on { ACCENT } else { fg }, false);
         if br.clicked {
             self.settings.sys_bright = !sys_on;
-            self.settings.save();
+            self.queue_settings_save();
             if self.settings.sys_bright {
                 self.toast("已开启跟随系统亮度（设备不支持时按 100% 显示）");
             }
         }
         let cur = self.settings.bright.clamp(crate::settings::BRIGHT_MIN, crate::settings::BRIGHT_MAX);
-        let sr = Rect::new(btn_r.right() + 10.0, cy0 - 16.0, (right - btn_r.right() - 10.0).max(40.0), 32.0);
+        let live_br = live && !sys_on;
+        // 滑条左右各一个 − / + 按钮，每次 ±10%；最大亮度 100%
+        let dec_r = Rect::new(btn_r.right() + 8.0, cy0 - 14.0, 28.0, 28.0);
+        let inc_r = Rect::new(right - 28.0, cy0 - 14.0, 28.0, 28.0);
+        let can_dec = cur > crate::settings::BRIGHT_MIN + 0.001;
+        let can_inc = cur < crate::settings::BRIGHT_MAX - 0.001;
+        for (bid, br, icon, can, col) in [
+            ("pb_bright_dec", dec_r, Icon::Minus, can_dec, if sys_on { faint } else if can_dec { fg } else { faint }),
+            ("pb_bright_inc", inc_r, Icon::Plus, can_inc, if sys_on { faint } else if can_inc { fg } else { faint }),
+        ] {
+            let hr = ui.hit(wid(bid, 0), if live_br && can { br } else { dead });
+            ui.fill_round_rect(br, 6.0, if live_br && can { hover } else { Color::rgba(255, 255, 255, 14) });
+            ui.icon(icon, br.cx(), br.cy(), 9.0, col, 2.0);
+            if hr.clicked {
+                let delta = if icon == Icon::Minus { -0.10 } else { 0.10 };
+                let nv = (cur + delta).clamp(crate::settings::BRIGHT_MIN, crate::settings::BRIGHT_MAX);
+                self.settings.bright = (nv * 100.0).round() / 100.0;
+                self.settings.sys_bright = false;
+                self.queue_settings_save();
+            }
+        }
+        let sr = Rect::new(dec_r.right() + 6.0, cy0 - 16.0, (inc_r.x - 6.0 - (dec_r.right() + 6.0)).max(40.0), 32.0);
         // 滑条上方百分比（贴着行顶画，不移动滑条和其它文本）
         let pct = (cur * 100.0).round() as i32;
         let pct_txt = format!("亮度 {pct}%");
         ui.text_center(&pct_txt, sr.cx(), r0.y + 7.0, 11.0, if sys_on { faint } else { dim }, false);
-        let nv = ui.slider(wid("pb_bright", 0), sr, cur, crate::settings::BRIGHT_MIN, crate::settings::BRIGHT_MAX, ACCENT, Color::rgba(255, 255, 255, 60), Color::white(), live && !sys_on);
+        let nv = ui.slider(wid("pb_bright", 0), sr, cur, crate::settings::BRIGHT_MIN, crate::settings::BRIGHT_MAX, ACCENT, Color::rgba(255, 255, 255, 60), Color::white(), live_br);
         if (nv - cur).abs() > 0.0005 {
             self.settings.bright = (nv * 100.0).round() / 100.0;
             self.settings.sys_bright = false;
-            self.settings.save();
+            self.queue_settings_save();
         }
 
         // 第二行：日间 / 夜间 + 主题条（最多 5 个可见，可横向拖动，末位自定义）
@@ -661,7 +685,7 @@ impl App {
             if resp.clicked && !on {
                 self.settings.night_mode = i == 1;
                 self.theme_scroll = 0.0;
-                self.settings.save();
+                self.queue_settings_save();
                 self.apply_theme_change();
             }
         }
@@ -740,7 +764,7 @@ impl App {
                     self.settings.theme = i as u8;
                     self.settings.night_mode = false;
                 }
-                self.settings.save();
+                self.queue_settings_save();
                 self.apply_theme_change();
             } else {
                 // 自定义：进入子面板（当前自定义配色立刻生效并作为取色起点；日间 / 夜间各一套）
@@ -811,7 +835,7 @@ impl App {
         let sv_btn = Rect::new(x0 - 58.0, y + 2.0, 52.0, 32.0);
         if ui.text_button(wid("pte_save", 0), if live { sv_btn } else { dead }, "存入", ACCENT, hover, 13.0, false) {
             self.settings.save_theme_slot(slot, bg, fgk);
-            self.settings.save();
+            self.queue_settings_save();
             self.toast(format!("已保存到{}槽{}", if night { "夜间" } else { "日间" }, slot + 1));
         }
         y += 40.0;
@@ -931,7 +955,7 @@ impl App {
         if ui.button(wid("pte_apply", 0), if live { done } else { dead }, "完成", ACCENT, Color::white(), 14.0, 8.0) {
             self.theme_edit = false;
             self.panel_scroll = 0.0;
-            self.settings.save();
+            self.queue_settings_save();
         }
         // 点已有槽：取出槽里的颜色，同步取色器并即时预览
         if let Some(i) = slot_apply {
@@ -1020,13 +1044,13 @@ impl App {
             }
             if let Some(i) = save_slot {
                 self.settings.save_typo_slot(i);
-                self.settings.save();
+                self.queue_settings_save();
                 let n = self.settings.typo_slot_name(i).unwrap_or("").to_string();
                 self.toast(format!("已保存排版方案：{n}"));
                 self.mark_read_style(now);
             }
             if changed {
-                self.settings.save();
+                self.queue_settings_save();
                 self.mark_read_style(now);
             }
             return;
@@ -1053,7 +1077,7 @@ impl App {
         );
         if act != 0 {
             self.settings.size = (self.settings.size + act as f32).clamp(FONT_SIZE_MIN, FONT_SIZE_MAX);
-            self.settings.save();
+            self.queue_settings_save();
             self.mark_read_style(now);
         }
 
@@ -1079,7 +1103,7 @@ impl App {
             };
             let next = (cur_i + 1) % n;
             self.settings.font = if next == 0 { String::new() } else { self.fonts_list[next - 1].clone() };
-            self.settings.save();
+            self.queue_settings_save();
             self.reload_fonts();
             self.mark_read_style(now);
             let name = if self.settings.font.is_empty() { "系统默认".to_string() } else { self.settings.font.clone() };
@@ -1106,7 +1130,7 @@ impl App {
             if i < 3 {
                 if cur_preset != Some(i) {
                     self.settings.apply_preset(i);
-                    self.settings.save();
+                    self.queue_settings_save();
                     self.mark_read_style(now);
                 }
             } else {
@@ -1137,7 +1161,7 @@ impl App {
         }
         if let Some(i) = act_slot {
             if self.settings.apply_typo_slot(i) {
-                self.settings.save();
+                self.queue_settings_save();
                 self.mark_read_style(now);
             }
         }
@@ -1153,7 +1177,6 @@ impl App {
         let left = base.cx() - w * 0.5;
         let right = left + w;
         let y0 = base.y + (PANEL_CONTENT_H - row_h * 4.0) * 0.5;
-        let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
 
         // 翻页动画：滑动 / 仿真 / 无动作
         let r0 = Rect::new(left, y0, w, row_h);
@@ -1166,7 +1189,7 @@ impl App {
             let on = self.settings.anim as usize == i;
             if pill(ui, wid("ptr_anim", i as i64), r, name, on, fg, dim, faint, hover, live) && !on {
                 self.settings.anim = i as u8;
-                self.settings.save();
+                self.queue_settings_save();
                 if i == 2 {
                     self.turn = None;
                     self.drag_turn = None;
@@ -1181,22 +1204,22 @@ impl App {
             if let Some(r) = &mut self.reader {
                 r.zone = self.settings.zone;
             }
-            self.settings.save();
+            self.queue_settings_save();
         }
 
         // 上滑返回书架
         let r2 = Rect::new(left, y0 + row_h * 2.0, w, row_h);
         ui.text_left("上滑返回书架", r2.x, r2.cy(), 14.5, fg, false);
         let tr = Rect::new(right - 64.0, r2.cy() - 16.0, 60.0, 32.0);
-        let nv = ui.toggle(wid("ptr_swipe", 0), if live { tr } else { dead }, self.settings.swipe_back, ACCENT);
+        let nv = ui.toggle_enabled(wid("ptr_swipe", 0), tr, self.settings.swipe_back, ACCENT, live);
         if nv != self.settings.swipe_back {
             self.settings.swipe_back = nv;
-            self.settings.save();
+            self.queue_settings_save();
         }
 
-        // 界面大小：步进 5%
+        // 界面大小：步进 5%（显示待应用值；实际 scale 走 80ms 防抖，连续点不卡）
         let r3 = Rect::new(left, y0 + row_h * 3.0, w, row_h);
-        let scale = self.settings.ui_scale.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
+        let scale = self.ui_scale_shown();
         let vstr = format!("{}%", (scale * 100.0).round() as i32);
         let sr = Rect::new(right - 196.0, r3.y + 8.0, 196.0, 36.0);
         ui.text_left("界面大小", r3.x, r3.cy(), 14.5, fg, false);
@@ -1215,9 +1238,8 @@ impl App {
         if act != 0 {
             let nv = ((scale + act as f32 * 0.05) * 20.0).round() / 20.0;
             let nv = nv.clamp(UI_SCALE_MIN, UI_SCALE_MAX);
-            if (nv - self.settings.ui_scale).abs() > 1e-3 {
-                self.settings.ui_scale = nv;
-                self.settings.save();
+            if (nv - scale).abs() > 1e-3 {
+                self.queue_ui_scale(nv);
             }
         }
         for k in 1..4 {
@@ -1578,11 +1600,18 @@ impl App {
             if !self.settings.toc_collapsed.remove(&key) {
                 self.settings.toc_collapsed.insert(key);
             }
-            self.settings.save();
+            self.queue_settings_save();
         }
         if let Some((ch, anchor)) = jump {
             if let Some(r) = self.reader.as_mut() {
-                r.load_chapter_at(ch, if anchor.is_empty() { None } else { Some(anchor.as_str()) });
+                // 目录条目无锚点时按需读目标章节找首个 id（只在点击跳转时做一次，
+                // 不再在 Book::open / 书库扫描时把每个目录目标都解压一遍）。
+                let anchor = if anchor.is_empty() {
+                    r.book.chapter_source(ch).and_then(|s| crate::epub::first_anchor(&s))
+                } else {
+                    Some(anchor)
+                };
+                r.load_chapter_at(ch, anchor.as_deref());
             }
             self.drawer_close(0.0);
             self.toc_scroll = 0.0;
@@ -1999,12 +2028,13 @@ impl App {
         };
         // 浮窗尺寸（与旧 egui 版的 276×214 同一套比例，内容稍放大方便触屏）
         const POP_W: f32 = 286.0;
-        const POP_H: f32 = 236.0;
-        let exists = self
-            .notes
-            .list(&self.cur_key)
-            .iter()
-            .any(|x| x.chapter == ne.ch && x.start < ne.b && ne.a < x.end);
+        const POP_H: f32 = 220.0;
+        let exists = ne.active
+            && self
+                .notes
+                .list(&self.cur_key)
+                .iter()
+                .any(|x| x.chapter == ne.ch && x.start < ne.b && ne.a < x.end);
         // 浮窗位置：以「这次划线的整段选区矩形」为锚点（新划线与编辑已有划线都统一），
         // 水平居中对齐选区，优先贴在选区下方，放不下翻到上方；用户拖动过则沿用拖动后的位置。
         let z = self.settings.ui_scale.clamp(0.5, 3.0);
@@ -2083,32 +2113,82 @@ impl App {
         }
         if tresp.clicked {
             self.note_focus = true;
+            self.note_cursor_t = ui.input.time;
+            self.redraw();
         }
         if self.note_focus {
             self.ime_want = Some(Pos { x: tr.x + 12.0, y: win.bottom() });
             let before = ne.text.buf.clone();
             let changed = ne.text.handle(&ui.input.keys, &ui.input.text, true);
-            if changed && before.trim().is_empty() != ne.text.buf.trim().is_empty() {
-                self.invalidate_canvas();
+            if changed {
+                self.note_cursor_t = ui.input.time;
+                let trim_changed = before.trim().is_empty() != ne.text.buf.trim().is_empty();
+                if ne.active && trim_changed {
+                    self.invalidate_canvas();
+                }
+                self.redraw();
             }
         }
+        let max_w = tr.w - 20.0;
+        let max_lines = ((tr.h - 12.0) / 20.0).floor().max(1.0) as usize;
+        let lines = if ne.text.buf.is_empty() {
+            Vec::new()
+        } else {
+            ui.wrap_text(&ne.text.buf, max_w, 14.0, false)
+        };
+        // 光标所在行/列（按前缀折行估算，和正文绘制用同一套换行规则）
+        let (cur_li, cur_col) = {
+            let c = ne.text.cursor.min(ne.text.buf.len());
+            let prefix = &ne.text.buf[..c];
+            let pl = ui.wrap_text(prefix, max_w, 14.0, false);
+            if prefix.is_empty() {
+                (0usize, String::new())
+            } else if prefix.ends_with('\n') {
+                (pl.len(), String::new())
+            } else {
+                let mut li = pl.len().saturating_sub(1);
+                let mut col = pl.last().cloned().unwrap_or_default();
+                if let Some(ch) = ne.text.buf[c..].chars().next() {
+                    if ch != '\n' && !col.is_empty() {
+                        let cw = ui.text_w(&col, 14.0, false)
+                            + ui.text_w(&ch.to_string(), 14.0, false);
+                        if cw > max_w + 0.01 {
+                            li += 1;
+                            col.clear();
+                        }
+                    }
+                }
+                (li, col)
+            }
+        };
+        let total_lines = lines.len().max(cur_li + 1);
+        let start = if cur_li >= max_lines {
+            cur_li + 1 - max_lines
+        } else {
+            total_lines.saturating_sub(max_lines)
+        };
+        let blink = self.note_focus
+            && ((ui.input.time - self.note_cursor_t).rem_euclid(1.0) < 0.55);
+        self.note_cursor_shown = blink;
         ui.push_clip(tr.inset(6.0));
         if ne.text.buf.is_empty() {
             ui.text_left("输入附注，可留空", tr.x + 10.0, tr.y + 20.0, 14.0, st.faint, false);
         } else {
-            let lines = ui.wrap_text(&ne.text.buf, tr.w - 20.0, 14.0, false);
-            let max_lines = ((tr.h - 12.0) / 20.0).floor().max(1.0) as usize;
-            let start = lines.len().saturating_sub(max_lines);
             let mut ly = tr.y + 16.0;
             for line in lines.iter().skip(start) {
                 ui.text_left(line, tr.x + 10.0, ly, 14.0, st.text, false);
                 ly += 20.0;
             }
         }
+        if blink && cur_li >= start {
+            let cxp = tr.x + 10.0 + ui.text_w(&cur_col, 14.0, false);
+            let cy = tr.y + 16.0 + (cur_li - start) as f32 * 20.0;
+            ui.fill_rect(Rect::new(cxp, cy - 8.0, 1.5, 16.0), st.text);
+        }
         ui.pop_clip();
 
-        // 颜色行：4 个预设圆点（选中外圈强调色）
-        let cy_col = win.y + 132.0;
+        // 颜色行：4 个预设圆点（选中外圈强调色；未激活时也可先选色）
+        let cy_col = win.y + 130.0;
         ui.text_left("颜色", win.x + 12.0, cy_col, 12.0, st.dim, false);
         for (i, c) in HL_PRESETS.iter().enumerate() {
             let cx = win.right() - 16.0 - (HL_PRESETS.len() - 1 - i) as f32 * 26.0;
@@ -2124,38 +2204,54 @@ impl App {
             }
             if resp.clicked {
                 ne.color = *c;
-                self.invalidate_canvas();
+                if ne.active {
+                    self.invalidate_canvas();
+                }
+                // 浮窗在页面之后才画：不主动请求重绘的话，新颜色要等下一次鼠标移动才上屏，
+                // 体感就是点色块「卡住」。
+                self.redraw();
             }
         }
 
-        // 样式行：直线 / 波浪 / 点线（style 0/1/2）
-        let cy_st = win.y + 164.0;
+        // 样式行：直线 / 波浪 / 点线（style 0/1/2），直角分段；未激活时不高亮任何一格，
+        // 点任意一格才真正激活这条划线（并即时画预览线）。
+        let cy_st = win.y + 162.0;
         ui.text_left("样式", win.x + 12.0, cy_st, 12.0, st.dim, false);
-        let seg = Rect::new(win.right() - 12.0 - 156.0, cy_st - 15.0, 156.0, 30.0);
-        if let Some(i) = ui.segmented(wid("ne_style", 0), seg, &["直线", "波浪", "点线"], (ne.style as usize).min(2), st) {
+        let seg = Rect::new(win.right() - 12.0 - 150.0, cy_st - 13.0, 150.0, 26.0);
+        let sel = if ne.active { Some((ne.style as usize).min(2)) } else { None };
+        if let Some(i) = ui.segmented_square(
+            wid("ne_style", 0),
+            seg,
+            &["直线", "波浪", "点线"],
+            sel,
+            st,
+        ) {
+            ne.active = true;
             ne.style = i as u8;
             self.invalidate_canvas();
+            self.redraw();
         }
 
         // 按钮行：复制 / 删除划线（有交集时）/ 清空笔记（有内容时）
-        let by = win.y + 190.0;
-        let bh = 32.0;
+        // 直角、非粗体，并压缩高度和宽度减少占位。
+        let by = win.y + 184.0;
+        let bh = 26.0;
         let mut bx = win.x + 12.0;
-        let copy_r = Rect::new(bx, by, 60.0, bh);
-        if ui.button(wid("ne_copy", 0), copy_r, "复制", st.card, st.text, 13.0, 7.0) {
+        let copy_r = Rect::new(bx, by, 52.0, bh);
+        if ui.button_ex(wid("ne_copy", 0), copy_r, "复制", st.card, st.text, 12.5, 0.0, false) {
             copy = true;
         }
-        bx += 66.0;
+        bx += 58.0;
         if exists {
-            let dr = Rect::new(bx, by, 84.0, bh);
-            if ui.button(wid("ne_del", 0), dr, "删除划线", st.card, st.text, 13.0, 7.0) {
+            let dr = Rect::new(bx, by, 72.0, bh);
+            if ui.button_ex(wid("ne_del", 0), dr, "删除划线", st.card, st.text, 12.5, 0.0, false) {
                 del = true;
             }
-            bx += 90.0;
+            bx += 78.0;
         }
-        if !ne.text.buf.trim().is_empty() && bx + 84.0 <= win.right() - 8.0 {
-            let cr = Rect::new(bx, by, 84.0, bh);
-            if ui.button(wid("ne_clear", 0), cr, "清空笔记", st.card, st.text, 13.0, 7.0) {
+        if !ne.text.buf.trim().is_empty() && bx + 72.0 <= win.right() - 8.0 {
+            let cr = Rect::new(bx, by, 72.0, bh);
+            if ui.button_ex(wid("ne_clear", 0), cr, "清空笔记", st.card, st.text, 12.5, 0.0, false) {
                 clear = true;
             }
         }
@@ -2163,6 +2259,7 @@ impl App {
         if clear {
             ne.text.set("");
             self.invalidate_canvas();
+            self.redraw();
         }
 
         let key = self.cur_key.clone();
@@ -2171,11 +2268,12 @@ impl App {
                 Some(r) => crate::reader::selection::selection_text(&r.view, (ne.a, ne.b)),
                 None => String::new(),
             };
-            self.clipboard = Some(txt);
+            self.clip_set(&txt);
             self.note_edit = None;
             self.note_pos = None;
             self.note_win = None;
             self.note_focus = false;
+            self.note_cursor_t = ui.input.time;
             self.canvas_key = None;
             self.canvas_missing = None;
             if let Some(r) = &mut self.reader {
@@ -2209,6 +2307,7 @@ impl App {
             self.note_pos = None;
             self.note_win = None;
             self.note_focus = false;
+            self.note_cursor_t = ui.input.time;
             self.canvas_key = None;
             self.canvas_missing = None;
             if let Some(r) = &mut self.reader {
@@ -2227,6 +2326,7 @@ impl App {
             self.note_pos = None;
             self.note_win = None;
             self.note_focus = false;
+            self.note_cursor_t = ui.input.time;
             self.canvas_key = None;
             self.canvas_missing = None;
             if let Some(r) = &mut self.reader {
@@ -2237,8 +2337,13 @@ impl App {
             self.redraw();
             return;
         }
-        // 点浮窗以外的地方即自动保存（没有「保存」按钮）
-        if ui.input.press_started && !win.contains(ui.input.press_pos) {
+        // 点浮窗以外的地方即自动保存（没有「保存」按钮）；
+        // 但正在拖选区手柄 / 拖选文字（浮窗开着微调范围）不算点外面，先把浮窗留住。
+        let sel_drag = self
+            .press
+            .as_ref()
+            .is_some_and(|p| matches!(p.layer, 2 | 3) || p.long_fired);
+        if ui.input.press_started && !win.contains(ui.input.press_pos) && !sel_drag {
             self.note_edit = Some(ne);
             self.commit_note();
             self.note_closed = true;

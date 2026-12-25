@@ -158,39 +158,14 @@ impl Book {
 }
 
 fn load_toc(archive: &Archive, meta: &opf::Opf, dir: &str) -> Vec<TocNode> {
-    let mut nodes = load_toc_raw(archive, meta, dir);
-    fill_first_anchors(&mut nodes, archive);
-    nodes
+    // 不再在 Book::open 时把目录里每个无锚点 href 指向的章节都解压一遍找首个 id：
+    // 大书/书库扫描会被这笔 I/O 拖慢。改为点目录条目跳转时按需解析（见 reader_panels）。
+    load_toc_raw(archive, meta, dir)
 }
 
-/// 目录条目 href 没有锚点时补上目标文件的首个 id（与参考实现 `_entry_anchor` 口径一致）：
-/// 表纸/目次等整文件条目跳转时按该 id 所在位置定位，而不是简单回到文件开头。
-fn fill_first_anchors(nodes: &mut [TocNode], archive: &Archive) {
-    fn walk(
-        nodes: &mut [TocNode],
-        archive: &Archive,
-        cache: &mut std::collections::HashMap<String, Option<String>>,
-    ) {
-        for n in nodes.iter_mut() {
-            if !n.href.is_empty() && !n.href.contains('#') {
-                let path = n.href.clone();
-                let hit = cache
-                    .entry(path.clone())
-                    .or_insert_with(|| {
-                        archive
-                            .read_text(&path)
-                            .and_then(|t| first_id(&t))
-                    })
-                    .clone();
-                if let Some(a) = hit {
-                    n.href = format!("{path}#{a}");
-                }
-            }
-            walk(&mut n.children, archive, cache);
-        }
-    }
-    let mut cache = std::collections::HashMap::new();
-    walk(nodes, archive, &mut cache);
+/// 取一段 XHTML 首个 `id="..."`（与参考实现 `_entry_anchor` 口径一致），用于目录无锚点条目按需定位。
+pub fn first_anchor(text: &str) -> Option<String> {
+    first_id(text)
 }
 
 /// 取首个 `id="..."`（要求 id 前有空白，与参考实现的正则 `\sid\s*=` 一致）。

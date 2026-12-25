@@ -98,7 +98,7 @@ impl App {
         let now = self.time;
         let desktop = !cfg!(target_os = "android");
         let android = cfg!(target_os = "android");
-        let g1 = 2 + if desktop { 1 } else { 0 };
+        let g1 = 2 + if desktop { 2 } else { 0 };
         // 数据与系统卡：立即备份 / 从备份恢复 / 字体目录 / 关于（桌面 4 行，安卓多一行「存储权限」）
         let g4 = 4 + if android { 1 } else { 0 };
         // 底部多留 46dp：安卓系统导航栏 / 手势条会盖住屏幕最下沿，留出可把「关于」整行滚上来的余量
@@ -113,9 +113,10 @@ impl App {
         let mut ry = card.y + 4.0;
         let mut idx = 0usize;
         // 界面缩放
-        if let Some(v) = self.s_step(ui, st, ry, w, "界面缩放", "工具栏、菜单与文字整体放大缩小", wid("set_uiscale", 0), self.settings.ui_scale * 100.0, UI_SCALE_MIN * 100.0, UI_SCALE_MAX * 100.0, 5.0, 0) {
-            self.settings.ui_scale = (v / 100.0).clamp(UI_SCALE_MIN, UI_SCALE_MAX);
-            self.settings.save();
+        let scaled = self.ui_scale_shown();
+        if let Some(v) = self.s_step(ui, st, ry, w, "界面缩放", "工具栏、菜单与文字整体放大缩小", wid("set_uiscale", 0), scaled * 100.0, UI_SCALE_MIN * 100.0, UI_SCALE_MAX * 100.0, 5.0, 0) {
+            // 走防抖：连续点 +/− 只更新数字，空闲 80ms 后一次性应用 scale，避免每一下都重栅格化整页字形。
+            self.queue_ui_scale((v / 100.0).clamp(UI_SCALE_MIN, UI_SCALE_MAX));
         }
         ry += ROW_H;
         idx += 1;
@@ -126,8 +127,20 @@ impl App {
             let nv = ui.toggle(wid("set_top", 0), r, self.settings.top, ACCENT);
             if nv != self.settings.top {
                 self.settings.top = nv;
-                self.settings.save();
+                self.queue_settings_save();
                 self.apply_top();
+            }
+            ry += ROW_H;
+            idx += 1;
+            Self::sep(ui, st, ry, w);
+            ui.text_left("无边框化", 22.0, ry + ROW_H * 0.5, 15.0, st.text, false);
+            let r = Rect::new(card.right() - 72.0, ry + 11.0, 56.0, 32.0);
+            let nv = ui.toggle(wid("set_borderless", 0), r, self.settings.borderless, ACCENT);
+            if nv != self.settings.borderless {
+                self.settings.borderless = nv;
+                self.queue_settings_save();
+                self.apply_window_border();
+                self.redraw();
             }
             ry += ROW_H;
             idx += 1;
@@ -139,10 +152,10 @@ impl App {
         let r = Rect::new(card.right() - 204.0, ry + 5.0, 192.0, 44.0);
         let act = ui.stepper(wid("set_bright", 0), r, &format!("{}%", (cur * 100.0).round() as i32), cur > crate::settings::BRIGHT_MIN + 0.001, cur < crate::settings::BRIGHT_MAX - 0.001, st);
         if act != 0 {
-            let nv = (cur + act as f32 * 0.05).clamp(crate::settings::BRIGHT_MIN, crate::settings::BRIGHT_MAX);
+            let nv = (cur + act as f32 * 0.10).clamp(crate::settings::BRIGHT_MIN, crate::settings::BRIGHT_MAX);
             self.settings.bright = (nv * 100.0).round() / 100.0;
             self.settings.sys_bright = false;
-            self.settings.save();
+            self.queue_settings_save();
         }
         y = card.bottom() + 14.0;
 
@@ -154,7 +167,7 @@ impl App {
         let seg = Rect::new(card.right() - 208.0, ry + 8.0, 196.0, 38.0);
         if let Some(i) = ui.segmented(wid("set_anim", 0), seg, &["滑动", "仿真", "无"], (self.settings.anim as usize).min(2), st) {
             self.settings.anim = i as u8;
-            self.settings.save();
+            self.queue_settings_save();
         }
         ry += ROW_H;
         Self::sep(ui, st, ry, w);
@@ -163,7 +176,7 @@ impl App {
             if let Some(r) = &mut self.reader {
                 r.zone = self.settings.zone;
             }
-            self.settings.save();
+            self.queue_settings_save();
         }
         ry += ROW_H;
         Self::sep(ui, st, ry, w);
@@ -171,7 +184,7 @@ impl App {
         let nv = ui.toggle(wid("set_swipe", 0), Rect::new(card.right() - 72.0, ry + 11.0, 56.0, 32.0), self.settings.swipe_back, ACCENT);
         if nv != self.settings.swipe_back {
             self.settings.swipe_back = nv;
-            self.settings.save();
+            self.queue_settings_save();
         }
         y = card.bottom() + 14.0;
 
@@ -369,7 +382,7 @@ impl App {
         if let Some(f) = pick {
             if self.settings.font != f {
                 self.settings.font = f;
-                self.settings.save();
+                self.queue_settings_save();
                 self.reload_fonts();
                 self.mark_read_style(self.time);
                 let name = if self.settings.font.is_empty() { "系统默认".to_string() } else { self.settings.font.clone() };
@@ -492,7 +505,7 @@ impl App {
             ui.text_left(&sub, rr.x + 14.0, rr.y + 44.0, 11.5, st.dim, false);
             if ui.button(wid("slot_preset", i as i64), Rect::new(rr.right() - 82.0, rr.y + 13.0, 70.0, 36.0), if on { "已用" } else { "应用" }, if on { st.card } else { ACCENT }, if on { st.dim } else { Color::white() }, 13.5, 8.0) && !on {
                 self.settings.apply_preset(i);
-                self.settings.save();
+                self.queue_settings_save();
                 self.mark_read_style(now);
                 self.toast(format!("已应用预设：{}", p.name));
             }
@@ -537,7 +550,7 @@ impl App {
                         sl.name = ed.buf.trim().to_string();
                     }
                     self.settings.save_typo_slot(i);
-                    self.settings.save();
+                    self.queue_settings_save();
                     self.slot_focus = None;
                     self.settings_scroll += 0.0;
                     self.toast(format!("已保存到槽位 {}：{}", i + 1, self.settings.typo_slot_name(i).unwrap_or("").to_string()));
@@ -581,13 +594,13 @@ impl App {
                 if used.is_some() {
                     if ui.text_button(wid("slot_apply", i as i64), r_apply, if on { "已应用" } else { "应用" }, ACCENT, st.press, 12.0, on) && !on {
                         self.settings.apply_typo_slot(i);
-                        self.settings.save();
+                        self.queue_settings_save();
                         self.mark_read_style(now);
                         self.toast(format!("已应用方案：{}", used.clone().unwrap_or_default()));
                     }
                     if ui.text_button(wid("slot_clear", i as i64), r_clear, "清空", st.danger, st.press, 12.0, false) {
                         self.settings.clear_typo_slot(i);
-                        self.settings.save();
+                        self.queue_settings_save();
                         self.toast(format!("已清空槽位 {}", i + 1));
                     }
                 }

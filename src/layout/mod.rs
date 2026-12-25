@@ -6,9 +6,7 @@
 pub mod metrics;
 pub mod page;
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
-use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 
 use crate::text::emph_dot_radius;
@@ -560,7 +558,9 @@ pub struct Layout {
     pub total_height: f32,
     tops: Vec<f32>,
     styles: Arc<StyleMap>,
-    page_cache: RefCell<Option<(f32, f32, Rc<Vec<(usize, usize)>>)>>,
+    // 用 Mutex<Arc> 而不是 RefCell<Rc>：章节版面现在会在后台预载线程里构建后再交回 UI，
+// Layout 需要 Send；分页结果仍按 (height, pad) 缓存并跨线程安全共享。
+    page_cache: Mutex<Option<(f32, f32, Arc<Vec<(usize, usize)>>)>>,
 }
 
 impl Layout {
@@ -587,7 +587,7 @@ impl Layout {
             total_height,
             tops,
             styles,
-            page_cache: RefCell::new(None),
+            page_cache: Mutex::new(None),
         }
     }
 

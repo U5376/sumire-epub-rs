@@ -66,15 +66,25 @@ pub fn main_entry() {
                 return;
             }
             "--shot" => {
-                let dir = args.get(2).cloned().unwrap_or_else(|| "shots".to_string());
-                let book = args.get(3).cloned();
-                shot_probe(&dir, book);
+                #[cfg(not(target_os = "android"))]
+                {
+                    let dir = args.get(2).cloned().unwrap_or_else(|| "shots".to_string());
+                    let book = args.get(3).cloned();
+                    shot_probe(&dir, book);
+                }
+                #[cfg(target_os = "android")]
+                eprintln!("--shot 仅桌面端可用");
                 return;
             }
             "--uitest" => {
-                let dir = args.get(2).cloned().unwrap_or_else(|| "uitest".to_string());
-                let book = args.get(3).cloned();
-                uitest(&dir, book);
+                #[cfg(not(target_os = "android"))]
+                {
+                    let dir = args.get(2).cloned().unwrap_or_else(|| "uitest".to_string());
+                    let book = args.get(3).cloned();
+                    uitest(&dir, book);
+                }
+                #[cfg(target_os = "android")]
+                eprintln!("--uitest 仅桌面端可用");
                 return;
             }            "--ink" => {
                 let path = args.get(2).cloned().unwrap_or_default();
@@ -808,6 +818,7 @@ fn shot_probe(out: &str, book: Option<String>) {
                 style: app.settings.hl_style,
                 scroll: 0.0,
                 carried: false,
+                active: true,
             });
             app.note_pos = Some(crate::ui::Pos { x: 206.0, y: 300.0 });
             app.note_focus = false;
@@ -885,6 +896,10 @@ fn shot_probe(out: &str, book: Option<String>) {
                 is_bottom: true,
                 neighbor: np,
                 neighbor_key: nk,
+                alt: None,
+                alt_key: None,
+                switched: false,
+                wait_start: app.time,
                 release: None,
             });
             frame(&mut app, Some(&outdir.join("18_peel_next.png")));
@@ -915,6 +930,10 @@ fn shot_probe(out: &str, book: Option<String>) {
                 is_bottom: true,
                 neighbor: np,
                 neighbor_key: nk,
+                alt: None,
+                alt_key: None,
+                switched: false,
+                wait_start: app.time,
                 release: None,
             });
             frame(&mut app, Some(&outdir.join("19_peel_prev.png")));
@@ -931,6 +950,7 @@ fn shot_probe(out: &str, book: Option<String>) {
                 dur: 0.22,
                 neighbor: nn,
                 neighbor_key: None,
+                wait_start: app.time,
             });
             app.input.time = app.time - 0.09;
             frame(&mut app, Some(&outdir.join("20_slide_mid.png")));
@@ -1093,15 +1113,32 @@ fn uitest(out: &str, book: Option<String>) {
             let app = &mut self.app;
             app.time = self.t;
             app.input.time = self.t;
+            let t_prof = if std::env::var_os("SUMIRE_T").is_some() { Some(std::time::Instant::now()) } else { None };
             app.ui_tick(self.t);
+            let tick_ms = t_prof.map(|t0| t0.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
             let fonts = app.renderer.as_ref().unwrap().fonts.clone();
             let mut gfx = app.gfx.take().unwrap();
             let mut input = std::mem::take(&mut app.input);
             let us = app.settings.ui_scale.clamp(0.5, 3.0);
+            let t_ui = if t_prof.is_some() { Some(std::time::Instant::now()) } else { None };
             {
                 let mut ui = crate::ui::Ui::begin(&mut gfx.surface, &fonts, app.density, us, &mut input);
                 app.build_ui(&mut ui);
                 ui.finish();
+            }
+            if let Some(t0) = t_prof {
+                let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let ui_ms = t_ui.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(0.0);
+                let active = app.turn.is_some() || app.drag_turn.is_some();
+                if active || ms > 10.0 {
+                    eprintln!(
+                        "simframe {ms:.1}ms (tick {tick_ms:.1} ui {ui_ms:.1}) turn={} drag={} release={} fx={:.1}",
+                        app.turn.is_some(),
+                        app.drag_turn.is_some(),
+                        app.drag_turn.as_ref().is_some_and(|d| d.release.is_some()),
+                        app.drag_turn.as_ref().map(|d| d.fx).unwrap_or(0.0),
+                    );
+                }
             }
             app.input = input;
             app.gfx = Some(gfx);
@@ -1572,7 +1609,7 @@ fn uitest(out: &str, book: Option<String>) {
     let tabs_y = 892.0 - 292.0 + 240.0 + 26.0;
     let tab_w = (412.0 - 32.0) / 3.0;
     let tx = 16.0 + tab_w * 0.5;
-    // 亮度条（第 1 页）：恢复原来的三行布局，只在滑条上方加百分比；无 ± 按钮
+    // 亮度条（第 1 页）：三行布局，滑条上方百分比，左右各一个 − / +（±10%，最大 100%）
     sim.tap(tx, tabs_y);
     sim.idle(30);
     sim.check("panel_tab_bright", sim.app.panel_page == 0, &format!("page={}", sim.app.panel_page));
@@ -1586,6 +1623,33 @@ fn uitest(out: &str, book: Option<String>) {
         sim.release(260.0, cy0);
         sim.idle(2);
         sim.check("bright_slider_still_works", (sim.app.settings.bright - b0).abs() > 0.05, &format!("bright {b0:.2} -> {:.2}", sim.app.settings.bright));
+        // 左右 − / + 按钮：步进 10%，上限 100%
+        sim.app.settings.bright = 0.50;
+        sim.app.settings.sys_bright = false;
+        sim.idle(1);
+        sim.tap(132.0, cy0);
+        sim.idle(1);
+        sim.check("bright_minus_10", (sim.app.settings.bright - 0.40).abs() < 0.001, &format!("bright={:.2}", sim.app.settings.bright));
+        sim.tap(374.0, cy0);
+        sim.idle(1);
+        sim.check("bright_plus_10", (sim.app.settings.bright - 0.50).abs() < 0.001, &format!("bright={:.2}", sim.app.settings.bright));
+        // 连点 + 四次：数值即时累加，且只标脏延迟落盘，不在每次点击里同步写 settings 文件
+        sim.app.settings.bright = 0.30;
+        sim.app.settings_dirty_at = None;
+        sim.idle(1);
+        for _ in 0..4 {
+            sim.tap(374.0, cy0);
+        }
+        sim.check(
+            "bright_rapid_plus_and_deferred_save",
+            (sim.app.settings.bright - 0.70).abs() < 0.001 && sim.app.settings_dirty_at.is_some(),
+            &format!("bright={:.2} dirty={}", sim.app.settings.bright, sim.app.settings_dirty_at.is_some()),
+        );
+        sim.app.settings.bright = 0.95;
+        sim.idle(1);
+        sim.tap(374.0, cy0);
+        sim.idle(1);
+        sim.check("bright_plus_clamps_100", (sim.app.settings.bright - 1.0).abs() < 0.001, &format!("bright={:.2}", sim.app.settings.bright));
         sim.frame(Some("u08a_panel_bright_pct.png"));
         sim.app.settings.bright = b0;
         sim.app.settings.save();
@@ -1656,7 +1720,23 @@ fn uitest(out: &str, book: Option<String>) {
     // 设置面板横向拖动切页：第 3 页内容区空白处往右拖 → 回到第 2 页；再往左拖 → 回到第 3 页
     let y_bot = 892.0 - 292.0;
     let drag_y3 = y_bot + 234.0;
-    sim.drag_steps(120.0, drag_y3, 330.0, drag_y3, 10);
+    // 轻微拖动（35dp）就切页：阈值已调小到 6% 面板宽（约 25dp）
+    sim.press(120.0, drag_y3);
+    sim.move_to(155.0, drag_y3);
+    sim.release(155.0, drag_y3);
+    sim.idle(24);
+    sim.check("panel_light_drag_prev", sim.app.panel_page == 1, &format!("page={}", sim.app.panel_page));
+    sim.press(330.0, y_bot + 8.0);
+    sim.move_to(295.0, y_bot + 8.0);
+    sim.release(295.0, y_bot + 8.0);
+    sim.idle(24);
+    sim.check("panel_light_drag_next", sim.app.panel_page == 2, &format!("page={}", sim.app.panel_page));
+    sim.press(120.0, drag_y3);
+    for i in 1..=4 {
+        sim.move_to(120.0 + i as f32 * 45.0, drag_y3);
+    }
+    sim.frame(Some("u10_panel_drag_mid.png"));
+    sim.move_to(330.0, drag_y3);
     sim.release(330.0, drag_y3);
     sim.idle(24);
     sim.check("panel_drag_prev_page", sim.app.panel_page == 1, &format!("page={}", sim.app.panel_page));
@@ -1713,11 +1793,66 @@ fn uitest(out: &str, book: Option<String>) {
         sim.frame(Some("u11_note_window.png"));
         sim.release(tx_, ty_);
         sim.idle(2);
+        sim.check(
+            "note_default_inactive",
+            sim.app.note_edit.as_ref().is_some_and(|n| !n.active),
+            &format!("active={:?}", sim.app.note_edit.as_ref().map(|n| n.active)),
+        );
+        // 新选区默认只选中内容：没点样式前点外面只取消选中，不保存划线/笔记。
+        sim.tap(206.0, 60.0);
+        sim.idle(3);
+        sim.check(
+            "note_inactive_outside_cancels",
+            sim.app.note_edit.is_none()
+                && sim.app.notes.list(&sim.app.cur_key).is_empty()
+                && sim.app.reader.as_ref().is_some_and(|r| r.sel.is_none()),
+            &format!("note={} notes={}", sim.app.note_edit.is_some(), sim.app.notes.list(&sim.app.cur_key).len()),
+        );
+        // 重新长按打开，继续测激活/预览/输入/提交。
+        sim.press(tx_, ty_);
+        sim.idle(32);
+        sim.check("longpress_note_window_reopen", sim.app.note_edit.is_some(), &format!("note_edit={}", sim.app.note_edit.is_some()));
+        sim.release(tx_, ty_);
+        sim.idle(2);
         if sim.app.note_edit.is_some() {
             // 弹窗锚定选区：靠近长按的那段文字（上下 12dp 内、水平居中选区），且可拖标题栏移动
             if let Some(wr0) = sim.app.note_rect {
                 let anchored = (wr0.x + wr0.w * 0.5 - tx_).abs() < 120.0 && (wr0.y - ty_).abs() < 260.0;
                 sim.check("note_window_anchored_to_selection", anchored, &format!("win=({:.0},{:.0}) touch=({tx_:.0},{ty_:.0})", wr0.x, wr0.y));
+                // 未点样式前点颜色：只记住颜色，不激活、不重算预览画布。
+                let cache0 = sim.app.page_cache.len();
+                let k0 = sim.app.canvas_key;
+                sim.tap(wr0.right() - 16.0 - 26.0, wr0.y + 132.0);
+                sim.idle(2);
+                let ne_c = sim.app.note_edit.as_ref().map(|n| n.color);
+                let active_after_color = sim.app.note_edit.as_ref().map(|n| n.active);
+                let k1 = sim.app.canvas_key;
+                sim.check(
+                    "note_color_inactive_no_preview",
+                    ne_c == Some([0x42, 0xA9, 0xF1]) && active_after_color == Some(false) && k1 == k0,
+                    &format!("color={ne_c:?} active={active_after_color:?} key {k0:?}->{k1:?}"),
+                );
+                // 点样式才激活成划线并即时出现预览（并走临时画布，不污染页缓存）。
+                let seg_x = wr0.right() - 12.0 - 150.0;
+                sim.tap(seg_x + 75.0, wr0.y + 162.0);
+                sim.idle(2);
+                let ne_s = sim.app.note_edit.as_ref().map(|n| n.style);
+                let active_after_style = sim.app.note_edit.as_ref().map(|n| n.active);
+                let k2 = sim.app.canvas_key;
+                sim.check(
+                    "note_style_preview",
+                    ne_s == Some(1)
+                        && active_after_style == Some(true)
+                        && k2.is_some()
+                        && k2 != k1
+                        && sim.app.canvas_transient,
+                    &format!("style={ne_s:?} active={active_after_style:?} key {k1:?}->{k2:?} transient={}", sim.app.canvas_transient),
+                );
+                sim.check(
+                    "note_preview_no_cache_pollution",
+                    sim.app.page_cache.len() <= cache0,
+                    &format!("cache {} -> {}", cache0, sim.app.page_cache.len()),
+                );
                 let (gx, gy) = (wr0.x + 110.0, wr0.y + 18.0);
                 sim.press(gx, gy);
                 for i in 1..=6 {
@@ -1752,7 +1887,52 @@ fn uitest(out: &str, book: Option<String>) {
     // 点已有划线 → 打开浮窗 → 点「删除划线」
     let hl = sim.app.notes.list(&sim.app.cur_key).first().cloned();
     if let Some(h) = hl {
-        let point = {
+            // 回归：同段内已有划线时，再打开一个「未激活」的新选区（seed 指向旧线、carried=false），
+            // 不能把旧划线从画面里抹掉。取 y 与浮窗错开的一段下划线采样像素。
+            let reg_point = {
+                let r = sim.app.reader.as_ref().unwrap();
+                let z = sim.app.settings.ui_scale.clamp(0.5, 3.0);
+                let mut found = None;
+                'reg: for rc in r.layout.underline_rects_for_range(h.start, h.end) {
+                    let cy = (rc.1 + rc.3 - 1.0 - r.scroll) / z;
+                    let cx = (rc.0 + rc.2 * 0.35) / z;
+                    if cx > 40.0 && cx < 372.0 && cy > 250.0 && cy < 640.0 {
+                        found = Some((cx, cy));
+                        break 'reg;
+                    }
+                }
+                found
+            };
+            if let Some((rx, ry)) = reg_point {
+                let p0 = sim.px_at(rx, ry);
+                let ch = sim.app.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
+                sim.app.note_edit = Some(crate::app::NoteEdit {
+                    ch,
+                    a: h.start,
+                    b: h.end,
+                    seed: Some((h.start, h.end)),
+                    text: crate::ui::Edit::default(),
+                    color: h.color,
+                    style: h.style,
+                    scroll: 0.0,
+                    carried: false,
+                    active: false,
+                });
+                sim.app.note_win = Some((4.0, if ry < 450.0 { 660.0 } else { 4.0 }));
+                sim.app.canvas_key = None;
+                sim.idle(2);
+                let p1 = sim.px_at(rx, ry);
+                sim.check(
+                    "inactive_selection_keeps_existing_highlight",
+                    p1 == p0,
+                    &format!("at=({rx:.0},{ry:.0}) before={p0:?} after={p1:?}"),
+                );
+                sim.app.note_edit = None;
+                sim.app.note_win = None;
+                sim.app.canvas_key = None;
+                sim.idle(2);
+            }
+            let point = {
             let r = sim.app.reader.as_ref().unwrap();
             let off = (h.start + h.end) / 2;
             let rects = r.layout.rects_for_range(h.start, h.end);
@@ -1788,6 +1968,80 @@ fn uitest(out: &str, book: Option<String>) {
             }
         } else {
             sim.check("highlight_point_visible", false, "划线不在当前可视页");
+        }
+    }
+
+    // ---------------- 选区手柄：非第 0 页（scroll>0）也必须能按中并拖动 ----------------
+    {
+        let prep = {
+            if let Some(r) = sim.app.reader.as_mut() {
+                r.load_chapter(0);
+                r.relayout(None);
+                if r.page_count() > 1 {
+                    r.goto_page(1);
+                    true
+                } else {
+                    r.goto_page(0);
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        sim.app.canvas_key = None;
+        sim.app.canvas = None;
+        sim.app.canvas_missing = None;
+        sim.idle(3);
+        if prep {
+            if let Some((tx_, ty_)) = sim.text_point() {
+                sim.press(tx_, ty_);
+                sim.idle(32);
+                sim.release(tx_, ty_);
+                sim.idle(2);
+                let hp = sim.app.reader.as_ref().and_then(|r| {
+                    let scroll = r.scroll;
+                    let z = sim.app.settings.ui_scale.clamp(0.5, 3.0);
+                    r.handle_points().map(|((x0, y0), (x1, y1))| {
+                        ((x0 / z, (y0 - scroll) / z), (x1 / z, (y1 - scroll) / z))
+                    })
+                    .map(|(a, b)| (a, b, z))
+                });
+                let sel0 = sim.app.reader.as_ref().and_then(|r| r.sel);
+                if let Some((_h0, (hx1, hy1), _z)) = hp {
+                    sim.press(hx1, hy1);
+                    sim.move_to((hx1 - 30.0).max(12.0), hy1);
+                    sim.idle(1);
+                    let grabbed = sim.app.sel_handle == Some(1);
+                    let sel1 = sim.app.reader.as_ref().and_then(|r| r.sel);
+                    sim.release((hx1 - 30.0).max(12.0), hy1);
+                    sim.idle(2);
+                    sim.check(
+                        "sel_handle_scrolled_page",
+                        grabbed && sel1.is_some() && sel1 != sel0,
+                        &format!("grabbed={grabbed} sel {sel0:?} -> {sel1:?}"),
+                    );
+                } else {
+                    sim.check("sel_handle_scrolled_page", false, "长按后没有手柄");
+                }
+                // 清理选区/笔记浮窗，避免影响后续用例的计数
+                sim.app.note_edit = None;
+                sim.app.sel_handle = None;
+                sim.app.sel_fixed = None;
+                sim.app.press = None;
+                if let Some(r) = sim.app.reader.as_mut() {
+                    r.sel = None;
+                    r.press = None;
+                    r.anchor = None;
+                    r.load_chapter(0);
+                    r.relayout(None);
+                    r.goto_page(0);
+                    r.snap_to_page();
+                }
+                sim.app.canvas_key = None;
+                sim.app.canvas = None;
+                sim.app.canvas_missing = None;
+                sim.idle(3);
+            }
         }
     }
 
@@ -2036,9 +2290,99 @@ fn uitest(out: &str, book: Option<String>) {
         (r.chapter, r.page, r.scroll)
     };
     sim.check("tap_peel_back", tap_back == before_turn && tap_back != tap_after && sim.app.turn.is_none(), &format!("{tap_after:?} -> {tap_back:?}"));
-    // ---------------- 快速连点翻页（仿真） ----------------
+    // ---------------- 快速连续拖动（上一次松手补完还没落地就再划）：直接落位再起拖，fx 不能被两套状态来回写 ----------------
     // 页数口径用全书当前页号（跨章也连续）；pages.txt 已恢复，book_page 有值。
     let bp = |app: &mut crate::app::App| app.reader.as_mut().and_then(|r| r.book_page().0).unwrap_or(usize::MAX);
+    {
+        let bp1 = bp(&mut sim.app);
+        sim.drag_steps(330.0, 430.0, 120.0, 430.0, 8);
+        sim.release(120.0, 430.0);
+        sim.idle(2); // 旧翻页 0.22s 松手补完进行中
+        sim.press(330.0, 430.0);
+        sim.move_to(280.0, 430.0);
+        sim.frame(None);
+        let restart_ok = sim
+            .app
+            .drag_turn
+            .as_ref()
+            .is_some_and(|d| d.release.is_none() && d.fx < 0.0);
+        sim.check(
+            "rapid_drag_restarts_tracking",
+            restart_ok,
+            &format!("drag={:?}", sim.app.drag_turn.as_ref().map(|d| (d.fx, d.release.is_some()))),
+        );
+        sim.move_to(130.0, 430.0);
+        sim.frame(None);
+        sim.release(130.0, 430.0);
+        sim.idle(22);
+        let bp3 = bp(&mut sim.app);
+        sim.check("rapid_drag_two_pages", bp3 == bp1 + 2, &format!("{bp1} -> {bp3}"));
+        // 划回原位，恢复后面的测试起点
+        sim.drag_steps(120.0, 430.0, 330.0, 430.0, 8);
+        sim.release(330.0, 430.0);
+        sim.idle(22);
+        sim.drag_steps(120.0, 430.0, 330.0, 430.0, 8);
+        sim.release(330.0, 430.0);
+        sim.idle(22);
+        let bp4 = bp(&mut sim.app);
+        sim.check("rapid_drag_restored", bp4 == bp1, &format!("{bp1} -> {bp4}"));
+    }
+    // ---------------- 拖动中途换向：往左拖下一页 → 不松手拖回起点右侧 → 直接改拖上一页 ----------------
+    {
+        let saved = {
+            let r = sim.app.reader.as_ref().unwrap();
+            (r.chapter, r.page)
+        };
+        let mid_ok = {
+            if let Some(r) = sim.app.reader.as_mut() {
+                r.load_chapter(0);
+                r.relayout(None);
+                if r.page_count() > 1 {
+                    r.goto_page(1);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        sim.app.canvas_key = None;
+        sim.app.canvas = None;
+        sim.app.canvas_missing = None;
+        sim.app.after_page_change();
+        sim.idle(3);
+        if mid_ok {
+            let bp_mid = bp(&mut sim.app);
+            sim.drag_steps(330.0, 430.0, 60.0, 430.0, 8);
+            sim.move_to(380.0, 430.0);
+            sim.idle(1);
+            let sw = sim
+                .app
+                .drag_turn
+                .as_ref()
+                .is_some_and(|d| d.dir == -1 && d.switched && d.fx > 0.0);
+            sim.release(380.0, 430.0);
+            sim.idle(22);
+            let bp_back = bp(&mut sim.app);
+            sim.check(
+                "drag_switch_direction_midway",
+                sw && bp_back + 1 == bp_mid,
+                &format!("sw={sw} page {bp_mid} -> {bp_back}"),
+            );
+        }
+        // 恢复位置，后续连点测试起点不变
+        if let Some(r) = sim.app.reader.as_mut() {
+            r.load_chapter(saved.0);
+            r.goto_page(saved.1);
+        }
+        sim.app.canvas_key = None;
+        sim.app.canvas = None;
+        sim.app.canvas_missing = None;
+        sim.app.after_page_change();
+        sim.idle(3);
+    }
+    // ---------------- 快速连点翻页（仿真） ----------------
     let bp0 = bp(&mut sim.app);
     // 双击不再触发选词/划线（旧行为）：连点两下 = 连翻两页、无选区、无笔记浮窗
     sim.tap(360.0, 430.0);
@@ -2300,18 +2644,62 @@ fn uitest(out: &str, book: Option<String>) {
             &format!("view={:?} hl={:?}", sim.app.view, hlit.as_ref().map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()))),
         );
         sim.frame(Some("u22b2_import_located.png"));
+        // 已导入的书：行内显示绿勾，但不能点选、也不能被「全选」选进待导入集合
+        if let Some(imp) = sim.app.import.as_ref() {
+            let idx = imp.highlight.as_ref().and_then(|hp| imp.found.iter().position(|f| &f.path == hp));
+            if let Some(i) = idx {
+                let list_y = 56.0 + 44.0 + 46.0;
+                let row_y = list_y - sim.app.view_scroll + i as f32 * 62.0 + 31.0;
+                if row_y > list_y + 4.0 && row_y < 892.0 - 58.0 - 4.0 {
+                    sim.tap(200.0, row_y);
+                    sim.idle(2);
+                }
+                sim.tap(264.0, 56.0 + 44.0 + 23.0); // 「全选」
+                sim.idle(2);
+                let no_imp_selected = sim
+                    .app
+                    .import
+                    .as_ref()
+                    .map(|im| {
+                        let imp_path = &im.found[i].path;
+                        !im.sel.contains(imp_path)
+                            && im.sel.len() < im.found.len()
+                            && im.dir_sel.is_empty()
+                    })
+                    .unwrap_or(false);
+                sim.check("imported_not_selectable", no_imp_selected, &format!("sel={}", sim.app.import.as_ref().map(|im| im.sel.len()).unwrap_or(99)));
+                sim.tap(264.0, 56.0 + 44.0 + 23.0); // 取消全选，恢复空选择
+                sim.idle(2);
+            }
+        }
         sim.app.input.back = true;
         sim.frame(None);
         sim.idle(3);
-        sim.check("detail_loc_back_shelf_edit", matches!(sim.app.view, crate::app::View::Shelf) && sim.app.shelf_edit, &format!("view={:?} edit={}", sim.app.view, sim.app.shelf_edit));
-        // 点卡片外（左下角空白）关闭浮窗，回到书架编辑态
+        // 详情 → 导入页 → 返回书架：必须解除选中与操作顶栏状态，回到普通书架
+        sim.check(
+            "detail_loc_back_shelf_clears_edit",
+            matches!(sim.app.view, crate::app::View::Shelf)
+                && !sim.app.shelf_edit
+                && sim.app.shelf_sel.is_empty()
+                && sim.app.shelf_folder_sel.is_none(),
+            &format!("view={:?} edit={} sel={}", sim.app.view, sim.app.shelf_edit, sim.app.shelf_sel.len()),
+        );
+        // 普通书架状态点空白不应再弹回编辑态
         sim.tap(8.0, 870.0);
         sim.idle(2);
         sim.check(
-            "detail_scrim_closes",
-            matches!(sim.app.view, crate::app::View::Shelf) && sim.app.shelf_edit,
+            "detail_loc_back_no_edit_resume",
+            matches!(sim.app.view, crate::app::View::Shelf) && !sim.app.shelf_edit,
             &format!("view={:?} edit={}", sim.app.view, sim.app.shelf_edit),
         );
+        // 重新长按第一本进入编辑态，再多选两本测详情左右滑切书（先越过返回书架的防误触窗口）
+        sim.idle(25);
+        sim.press(cell.0, cell.1);
+        sim.idle(25);
+        sim.release(cell.0, cell.1);
+        sim.idle(2);
+        sim.check("shelf_reenter_edit", sim.app.shelf_edit, "");
+        sim.idle(16); // 越过长按进入编辑后的 0.25s 防误触窗口再点选第二本
         // 多选两本 → 浮窗内左滑切到下一本（`1 / N` 分页）
         let g2 = crate::app::ui::shelf_grid(412.0, sim.app.settings.shelf_cols as usize);
         let cell2 = (2.0 + g2.cell_w * 1.5, 56.0 + 2.0 + 12.0 + g2.cover_h * 0.5);
@@ -2340,13 +2728,16 @@ fn uitest(out: &str, book: Option<String>) {
         sim.check("shelf_edit_done", !sim.app.shelf_edit, "");
     }
     sim.check("shelf_longpress_did_not_open", !sim.app.reading, "");
+    let rr_tab = sim.app.redraw_requests.get();
     sim.tap(412.0 * 0.75, 892.0 - 28.0);
     sim.idle(3);
-    sim.check("nav_my_tab", sim.app.shelf_tab == 1, "");
-    // 「我的」→ 书架列数：默认 3 列；点 + 变 4 列，点 − 回到 3 列（行高 62，index 2 是第三节）
+    // 点击发生在绘制书架期间，必须当帧请求重绘，否则要等鼠标移动才切到「设置」，体感随机卡一下
+    sim.check("nav_my_tab", sim.app.shelf_tab == 1 && sim.app.redraw_requests.get() > rr_tab, &format!("tab={} redraws={}", sim.app.shelf_tab, sim.app.redraw_requests.get() - rr_tab));
+    // 「设置（原我的）」→ 书架列数：默认 3 列；点 + 变 4 列，点 − 回到 3 列
+    // 行高：普通行 62，置顶/无边框化紧凑行 40 → index 3 中心 = 72 + 2*62 + 40 + 31。
     sim.check("shelf_cols_default_3", sim.app.settings.shelf_cols == 3, &format!("cols={}", sim.app.settings.shelf_cols));
     {
-        let cy_row = 56.0 + 16.0 + 62.0 * 2.0 + 31.0;
+        let cy_row = 56.0 + 16.0 + 62.0 * 2.0 + 40.0 + 31.0;
         let inc_x = 412.0 - 12.0 - 12.0 - 18.0;
         let dec_x = 412.0 - 12.0 - 12.0 - 108.0 + 18.0;
         sim.tap(inc_x, cy_row);
@@ -2357,19 +2748,132 @@ fn uitest(out: &str, book: Option<String>) {
         sim.idle(2);
         sim.check("my_shelf_cols_dec", sim.app.settings.shelf_cols == 3, &format!("cols={}", sim.app.settings.shelf_cols));
     }
-    // 「我的」里已移除「不显示标题栏」：第 4 行现在是「数据备份」，点它不会切换无标题栏
+    // 「我的」→ 内存控制：自动 → 省内存 → 均衡 → 大内存，实时改预算并保存
     {
-        let b_old = sim.app.settings.borderless;
-        sim.check("my_no_borderless_row", !b_old, &format!("borderless={b_old}"));
+        let cy_mem = 56.0 + 16.0 + 62.0 * 2.0 + 40.0 + 62.0 + 31.0;
+        let inc_x = 412.0 - 12.0 - 12.0 - 18.0;
+        let dec_x = 412.0 - 12.0 - 12.0 - 108.0 + 18.0;
+        let b_auto = crate::budget::current();
+        sim.check("mem_mode_default_auto", sim.app.settings.mem_mode == 0, &format!("mode={}", sim.app.settings.mem_mode));
+        sim.tap(inc_x, cy_mem);
+        sim.idle(2);
+        let b_low = crate::budget::current();
+        sim.check(
+            "my_mem_low",
+            sim.app.settings.mem_mode == 1 && b_low.cover_bytes < b_auto.cover_bytes && b_low.img_bytes == 24 << 20,
+            &format!("mode={} cover={} img={}", sim.app.settings.mem_mode, b_low.cover_bytes >> 20, b_low.img_bytes >> 20),
+        );
+        sim.tap(inc_x, cy_mem);
+        sim.idle(2);
+        let b_bal = crate::budget::current();
+        sim.check(
+            "my_mem_balanced",
+            sim.app.settings.mem_mode == 2 && b_bal.cover_bytes > b_low.cover_bytes,
+            &format!("mode={} cover={}", sim.app.settings.mem_mode, b_bal.cover_bytes >> 20),
+        );
+        sim.frame(Some("u23b_my_memory.png"));
+        sim.tap(inc_x, cy_mem);
+        sim.idle(2);
+        let b_high = crate::budget::current();
+        sim.check(
+            "my_mem_high",
+            sim.app.settings.mem_mode == 3 && b_high.img_bytes > b_bal.img_bytes && b_high.page_pages >= b_bal.page_pages,
+            &format!("mode={} img={} pages={}", sim.app.settings.mem_mode, b_high.img_bytes >> 20, b_high.page_pages),
+        );
+        for _ in 0..3 {
+            sim.tap(dec_x, cy_mem);
+            sim.idle(1);
+        }
+        let b_back = crate::budget::current();
+        sim.check(
+            "my_mem_back_to_auto",
+            sim.app.settings.mem_mode == 0 && b_back.img_bytes == b_auto.img_bytes && b_back.cover_bytes == b_auto.cover_bytes,
+            &format!("mode={} img={}", sim.app.settings.mem_mode, b_back.img_bytes >> 20),
+        );
+        let saved = std::fs::read_to_string(crate::settings::data_dir().join("settings.txt")).unwrap_or_default();
+        sim.check("my_mem_persisted", saved.contains("mem_mode=0") && saved.contains("ver=11"), "");
+    }
+    // 「阅读设置」下方并列一行：置顶 / 无边框化（桌面端）；并与阅读弹出设置共用同一份状态
+    {
+        let row_y = 56.0 + 16.0 + 62.0 * 2.0 + 20.0;
+        let top_x = 12.0 + (412.0 - 24.0) * 0.5 - 16.0 - 26.0;
+        let border_x = 412.0 - 12.0 - 16.0 - 26.0;
+        let t0 = sim.app.settings.top;
+        let b0 = sim.app.settings.borderless;
+        sim.tap(top_x, row_y);
+        sim.idle(2);
+        sim.check("my_top_toggle_on", t0 == false && sim.app.settings.top, &format!("{t0}->{}", sim.app.settings.top));
+        sim.tap(border_x, row_y);
+        sim.idle(2);
+        sim.check("my_borderless_toggle_on", b0 == false && sim.app.settings.borderless, &format!("{b0}->{}", sim.app.settings.borderless));
+        sim.frame(Some("u23a_my_window_opts.png"));
+        // 开关切换只标脏、不逐次同步写盘；模拟延迟落盘到期后应写入 settings.txt
+        sim.check("my_window_opts_deferred_dirty", sim.app.settings_dirty_at.is_some(), "");
+        sim.app.flush_deferred_saves();
+        let saved = std::fs::read_to_string(crate::settings::data_dir().join("settings.txt")).unwrap_or_default();
+        sim.check("my_window_opts_persisted", saved.contains("top=1") && saved.contains("borderless=1"), "");
     }
     // 「阅读设置」行：card.y = 56+12+4 + 62
     sim.tap(206.0, 56.0 + 16.0 + 62.0 + 31.0);
     sim.idle(3);
     sim.check("my_row_settings", matches!(sim.app.view, crate::app::View::Settings), &format!("view={:?}", sim.app.view));
     sim.frame(Some("u23_settings.png"));
+    // 阅读弹出设置状态同步：设置页里置顶/无边框化开关也显示为开，点一下两边一起变回关
+    {
+        let tx = 412.0 - 12.0 - 72.0 + 28.0;
+        let top_y = 56.0 + 10.0 + 30.0 + 4.0 + 54.0 + 27.0;
+        let border_y = top_y + 54.0;
+        sim.tap(tx, top_y);
+        sim.idle(2);
+        sim.tap(tx, border_y);
+        sim.idle(2);
+        sim.check(
+            "settings_window_opts_sync",
+            !sim.app.settings.top && !sim.app.settings.borderless,
+            &format!("top={} borderless={}", sim.app.settings.top, sim.app.settings.borderless),
+        );
+    }
+    // 界面缩放步进器：连续点 3 下只累计待应用值（不立刻换 scale），空闲 80ms 后一次性应用；
+// 再点回 100% 也走同一套防抖并落盘。
+    {
+        let scale_y = 56.0 + 10.0 + 30.0 + 4.0 + 27.0;
+        let inc_x = 412.0 - 12.0 - 12.0 - 18.0;
+        let s0 = sim.app.settings.ui_scale;
+        sim.tap(inc_x, scale_y);
+        sim.tap(inc_x, scale_y);
+        sim.tap(inc_x, scale_y);
+        sim.check(
+            "ui_scale_debounce_pending",
+            sim.app.ui_scale_pending.is_some_and(|v| (v - (s0 + 0.15)).abs() < 1e-3)
+                && (sim.app.settings.ui_scale - s0).abs() < 1e-4,
+            &format!("pending={:?} applied={:.2} shown={:.2}", sim.app.ui_scale_pending, sim.app.settings.ui_scale, sim.app.ui_scale_shown()),
+        );
+        sim.idle(8);
+        let s1 = sim.app.settings.ui_scale;
+        sim.check(
+            "ui_scale_debounce_applied",
+            sim.app.ui_scale_pending.is_none() && (s1 - (s0 + 0.15)).abs() < 1e-3,
+            &format!("pending={:?} applied={:.2}", sim.app.ui_scale_pending, s1),
+        );
+        // scale 应用后逻辑宽度变成 412/(1.15)，减号要按新逻辑坐标点。
+        let w1 = 412.0 / (s0 + 0.15);
+        let dec_x1 = w1 - 24.0 - 192.0 + 18.0;
+        sim.tap(dec_x1, scale_y);
+        sim.tap(dec_x1, scale_y);
+        sim.tap(dec_x1, scale_y);
+        sim.idle(8);
+        let saved = std::fs::read_to_string(crate::settings::data_dir().join("settings.txt")).unwrap_or_default();
+        sim.check(
+            "ui_scale_debounce_restore",
+            sim.app.ui_scale_pending.is_none()
+                && (sim.app.settings.ui_scale - s0).abs() < 1e-3
+                && saved.contains(&format!("ui_scale={}", s0)),
+            &format!("applied={:.2} saved_scale? {}", sim.app.settings.ui_scale, saved.lines().find(|l| l.starts_with("ui_scale=")).unwrap_or("?")),
+        );
+    }
     // 设置页滚动：拖动可一路滚到底（底部多留 46dp，安卓系统导航栏也压不到「关于」整行）
     let max_sc = {
-        let g1 = 3.0f32;
+        let g1 = 4.0f32;
         let g4 = 4.0f32;
         let row = 54.0f32;
         12.0 + 30.0 + (g1 * row + 8.0) + 14.0 + 30.0 + (3.0 * row + 8.0) + 14.0 + 30.0 + (2.0 * row + 8.0) + 14.0 + 30.0 + (g4 * row + 8.0) + 30.0 + 46.0 - (892.0 - 56.0)
@@ -2384,9 +2888,10 @@ fn uitest(out: &str, book: Option<String>) {
     sim.idle(3);
     sim.check("settings_back", matches!(sim.app.view, crate::app::View::Shelf) && sim.app.shelf_tab == 1, &format!("view={:?}", sim.app.view));
     sim.app.input.back = true;
+    let rr_back = sim.app.redraw_requests.get();
     sim.frame(None);
     sim.idle(3);
-    sim.check("my_back_to_shelf", sim.app.shelf_tab == 0, &format!("tab={}", sim.app.shelf_tab));
+    sim.check("my_back_to_shelf", sim.app.shelf_tab == 0 && sim.app.redraw_requests.get() > rr_back, &format!("tab={} redraws={}", sim.app.shelf_tab, sim.app.redraw_requests.get() - rr_back));
     // 从设置退回书架的防误触保护结束
     sim.idle(26);
 
@@ -2401,10 +2906,10 @@ fn uitest(out: &str, book: Option<String>) {
         sim.app.shelf_scroll_target = 0.0;
         sim.idle(2);
         let g = crate::app::ui::shelf_grid(412.0, sim.app.settings.shelf_cols as usize);
-        // 文件夹页是底部 70% 浮层：sheet 顶部 + 88dp 标题条 = 内容区起点
+        // 文件夹页是底部 80% 浮层：sheet 顶部即内容区起点，文件夹名放在上方 20% 暗色区里
         let f_sheet_y = 892.0 - (892.0f32 * 0.80).round();
-        let f_top = f_sheet_y + 88.0;
-        let f_name_y = f_sheet_y + 88.0 - 26.0;
+        let f_top = f_sheet_y;
+        let f_name_y = f_sheet_y - 88.0 * 0.42;
         let cell_c = |i: usize| -> (f32, f32) {
             let row = i / g.cols;
             let col = i % g.cols;
@@ -2433,6 +2938,9 @@ fn uitest(out: &str, book: Option<String>) {
                 let k = i as f32 / steps as f32;
                 sim.move_to(p1x + (p0x - p1x) * k, p1y + (p0y - p1y) * k);
             }
+            // 拖过去默认就是「合并为文件夹」：不用停留，直接松手即合并
+            sim.idle(2);
+            sim.check("shelf_drag_merge_default", sim.app.shelf_drag_dwell < 1.0, &format!("dwell={:.2}", sim.app.shelf_drag_dwell));
             sim.frame(Some("u24_shelf_drag_merge.png"));
             sim.release(p0x, p0y);
             sim.idle(3);
@@ -2466,6 +2974,26 @@ fn uitest(out: &str, book: Option<String>) {
             sim.tap(28.0, 28.0);
             sim.idle(3);
             sim.check("folder_cell_edit_done", !sim.app.shelf_edit && sim.app.shelf_folder_sel.is_none(), "");
+            // 1b2) 编辑态点文件夹：不把文件夹当可选中项，而是直接打开文件夹让用户选具体书
+            {
+                sim.app.shelf_edit = true;
+                sim.app.shelf_edit_at = sim.t - 1.0;
+                sim.app.shelf_folder_sel = Some("文件夹1".to_string());
+                sim.idle(1);
+                sim.tap(fcx, fcy);
+                sim.idle(2);
+                sim.check(
+                    "folder_click_in_edit_opens",
+                    matches!(sim.app.view, crate::app::View::Folder(ref n) if n == "文件夹1")
+                        && !sim.app.shelf_edit
+                        && sim.app.shelf_folder_sel.is_none(),
+                    &format!("view={:?} edit={} fsel={:?}", sim.app.view, sim.app.shelf_edit, sim.app.shelf_folder_sel),
+                );
+                sim.tap(36.0, 30.0);
+                sim.idle(2);
+                sim.app.shelf_tap_guard = 0.0;
+                sim.idle(1);
+            }
             // 1c) 主书架文件夹长按拖动 → 和后面的书换位（排序模式不变，顶层顺序混排生效）
             {
                 // 测试夹具只有两本书（都已进文件夹）：临时塞一本假书用于验证「文件夹 ↔ 书」顶层换位
@@ -2519,11 +3047,11 @@ fn uitest(out: &str, book: Option<String>) {
                         &format!("top0={:?} edit={}", sim.app.lib.top.first(), sim.app.shelf_edit),
                     );
                 }
-                // 单本书拖到左上角文件夹格**边缘**：书代替文件夹占据左上第一格（中央区才是移入文件夹）
+                // 单本书拖到左上角文件夹格：目标上方停满 1 秒才触发「调整顺序」，且中途移出范围会重置计时
                 {
                     let (bcx1, bcy1) = cover_c(1);
                     let (c0x, c0y) = cell_c(0);
-                    let edge_x = c0x + 10.0 + 3.0;
+                    let edge_x = c0x + 10.0 + g.cover_w * 0.5;
                     let edge_y = c0y + 12.0 + g.cover_h * 0.5;
                     sim.press(bcx1, bcy1);
                     sim.idle(24);
@@ -2532,7 +3060,25 @@ fn uitest(out: &str, book: Option<String>) {
                         let k = i as f32 / 8.0;
                         sim.move_to(bcx1 - 20.0 + (edge_x - (bcx1 - 20.0)) * k, bcy1 + (edge_y - bcy1) * k);
                     }
+                    // 停留约 0.6s（不足 1 秒）后移出目标范围：计时必须清零重算
+                    sim.idle(36);
+                    let dwell_before_leave = sim.app.shelf_drag_dwell;
+                    sim.move_to(bcx1, bcy1);
                     sim.idle(2);
+                    let dwell_after_leave = sim.app.shelf_drag_dwell;
+                    sim.check(
+                        "shelf_drag_dwell_resets_on_leave",
+                        dwell_before_leave > 0.5 && dwell_before_leave < 1.0 && dwell_after_leave < 0.001,
+                        &format!("before={dwell_before_leave:.2} after={dwell_after_leave:.2}"),
+                    );
+                    // 重新停到文件夹上满 1 秒 → 切换为调整顺序（书代替文件夹占据第一格，不移入）
+                    sim.move_to(bcx1 - 20.0, bcy1);
+                    for i in 1..=8 {
+                        let k = i as f32 / 8.0;
+                        sim.move_to(bcx1 - 20.0 + (edge_x - (bcx1 - 20.0)) * k, bcy1 + (edge_y - bcy1) * k);
+                    }
+                    sim.idle(68);
+                    sim.check("shelf_drag_reorder_dwell_ready", sim.app.shelf_drag_dwell >= 1.0, &format!("dwell={:.2}", sim.app.shelf_drag_dwell));
                     sim.frame(Some("u24a3_book_to_folder_slot.png"));
                     sim.release(edge_x, edge_y);
                     sim.idle(3);
@@ -2572,6 +3118,7 @@ fn uitest(out: &str, book: Option<String>) {
                         let k = i as f32 / 8.0;
                         sim.move_to(bcx1c + (bcx0c - bcx1c) * k, bcy1c + (bcy0c - bcy1c) * k);
                     }
+                    // 直接拖到文件夹中央快速松手（不足 1 秒）→ 默认就是移入文件夹，无需停留
                     sim.idle(2);
                     sim.frame(Some("u24a4_book_into_folder.png"));
                     sim.release(bcx0c, bcy0c);
@@ -2616,6 +3163,15 @@ fn uitest(out: &str, book: Option<String>) {
                 &format!("view={:?}", sim.app.view),
             );
             sim.frame(Some("u24c_folder_page.png"));
+            {
+                // 内容区从屏幕 20% 处开始（占 80% 高）：f_top+4 处应是浅色内容区底色而非上方暗色遮罩
+                let (r, g, b, _) = sim.px_at(205.0, f_top + 4.0);
+                sim.check(
+                    "folder_content_starts_at_80pct",
+                    r.abs_diff(0xF3) <= 3 && g.abs_diff(0xF2) <= 3 && b.abs_diff(0xEE) <= 3,
+                    &format!("px=({r},{g},{b}) at y={:.1}", f_top + 4.0),
+                );
+            }
             {
                 // 文件夹页上方整块（含原先透明的 20%）都铺 70% 黑色遮罩：原像素 × 0.3
                 let (r0, g0, b0, _) = sim.px_at(6.0, 6.0);
@@ -2710,6 +3266,31 @@ fn uitest(out: &str, book: Option<String>) {
                 sim.app.folder_edit && !sim.app.shelf_sel.is_empty(),
                 &format!("edit={} sel={}", sim.app.folder_edit, sim.app.shelf_sel.len()),
             );
+            // 2e2) 慢速多步拖拽（每帧位移不足 12dp，累计超过阈值）也要能 2 号位拖回 1 号位
+            {
+                let fp0_before_slow = sim.app.lib.folder_entries_sorted("新名字").first().map(|e| e.path.clone());
+                let (s1x, s1y) = fcell(1);
+                let (s0x, s0y) = fcell(0);
+                sim.press(s1x, s1y);
+                sim.idle(23);
+                let picked_slow = sim.app.shelf_drag.is_some();
+                for i in 1..=18 {
+                    let k = i as f32 / 18.0;
+                    sim.move_to(s1x + (s0x - s1x) * k, s1y + (s0y - s1y) * k);
+                }
+                sim.release(s0x, s0y);
+                sim.idle(3);
+                let fp0_after_slow = sim.app.lib.folder_entries_sorted("新名字").first().map(|e| e.path.clone());
+                sim.check(
+                    "folder_slow_drag_reorder_2_to_1",
+                    picked_slow && fp0_before_slow.is_some() && fp0_after_slow == fp0_first,
+                    &format!(
+                        "picked={picked_slow} before={:?} after={:?}",
+                        fp0_before_slow.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()),
+                        fp0_after_slow.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string())
+                    ),
+                );
+            }
             // 调整顺序后保持选中：点 ✓ 退出编辑再继续
             sim.tap(28.0, 28.0);
             sim.idle(3);
@@ -2737,6 +3318,7 @@ fn uitest(out: &str, book: Option<String>) {
             sim.frame(Some("u24d_folder_open_book.png"));
             // 4) 返回键：阅读返回必须先直接回主书架（而不是停在文件夹浮层），再从文件夹按返回同样回主书架
             if sim.app.reading {
+                let rr_close = sim.app.redraw_requests.get();
                 sim.app.close_book();
                 sim.idle(2);
                 sim.check(
@@ -2744,8 +3326,10 @@ fn uitest(out: &str, book: Option<String>) {
                     matches!(sim.app.view, crate::app::View::Shelf)
                         && !sim.app.folder_edit
                         && sim.app.folder_bg.is_none()
-                        && sim.app.folder_frame.is_none(),
-                    &format!("view={:?} folder_edit={} bg={}", sim.app.view, sim.app.folder_edit, sim.app.folder_bg.is_some()),
+                        && sim.app.folder_frame.is_none()
+                        && sim.app.progress_dirty_at.is_some()
+                        && sim.app.redraw_requests.get() > rr_close,
+                    &format!("view={:?} folder_edit={} bg={} redraws={}", sim.app.view, sim.app.folder_edit, sim.app.folder_bg.is_some(), sim.app.redraw_requests.get() - rr_close),
                 );
                 sim.app.view = crate::app::View::Folder("新名字".to_string());
                 sim.idle(2);
@@ -2873,11 +3457,14 @@ fn uitest(out: &str, book: Option<String>) {
                         && sim.app.lib.top.get(1).is_some_and(|t| *t == tok)
                 });
                 let auto_back = matches!(sim.app.view, crate::app::View::Shelf) && !sim.app.folder_edit && sim.app.shelf_tap_guard > sim.app.time;
+                let picked_sel = sim.app.shelf_edit
+                    && drag_book.as_ref().is_some_and(|p| sim.app.shelf_sel.len() == 1 && sim.app.shelf_sel.contains(p))
+                    && sim.app.shelf_folder_sel.is_none();
                 sim.check(
                     "folder_drag_out_auto_dissolves",
-                    picked_out && out_ok && out_front && remain_ok && sim.app.lib.folders.is_empty() && auto_back,
+                    picked_out && out_ok && out_front && remain_ok && sim.app.lib.folders.is_empty() && auto_back && picked_sel,
                     &format!(
-                        "picked={picked_out} out={out_ok} front={out_front} remain={remain_ok} folders={} view={:?} guard={:.2}",
+                        "picked={picked_out} out={out_ok} front={out_front} remain={remain_ok} folders={} view={:?} guard={:.2} sel_ok={picked_sel}",
                         sim.app.lib.folders.len(), sim.app.view, sim.app.shelf_tap_guard - sim.app.time
                     ),
                 );
@@ -2921,6 +3508,65 @@ fn uitest(out: &str, book: Option<String>) {
                 sim.tap(28.0, 28.0);
                 sim.idle(2);
             }
+            // 4c) 文件夹里还有 3 本时拖出一本：文件夹保留，但仍直接返回主书架并选中刚移出的书
+            {
+                let fake = std::path::PathBuf::from(r"C:\fake\拖出第三本.epub");
+                let mut fe = sim.app.lib.entries[0].clone();
+                fe.path = fake.clone();
+                fe.title = "拖出第三本".to_string();
+                sim.app.lib.entries.push(fe);
+                let b0 = sim.app.lib.entries[0].path.clone();
+                let b1 = sim.app.lib.entries[1].path.clone();
+                let keep_f = sim.app.lib.create_folder_from(&[b0, b1, fake.clone()]).unwrap_or_default();
+                sim.app.view = crate::app::View::Shelf;
+                sim.app.shelf_edit = false;
+                sim.app.folder_edit = false;
+                sim.app.shelf_sel.clear();
+                sim.app.shelf_folder_sel = None;
+                sim.app.shelf_tap_guard = 0.0;
+                sim.app.shelf_scroll = 0.0;
+                sim.app.shelf_scroll_target = 0.0;
+                sim.idle(2);
+                sim.tap(fcx, fcy);
+                sim.idle(3);
+                let opened = matches!(sim.app.view, crate::app::View::Folder(ref n) if n == &keep_f);
+                let moved = sim.app.lib.folder_entries_sorted(&keep_f).first().map(|e| e.path.clone());
+                let fy3 = f_top + 2.0 + 12.0 + g.cover_h * 0.5;
+                sim.press(fcx, fy3);
+                sim.idle(26);
+                for i in 1..=8 {
+                    let k = i as f32 / 8.0;
+                    sim.move_to(fcx, fy3 + (38.0 - fy3) * k);
+                }
+                sim.release(fcx, 38.0);
+                sim.idle(3);
+                let back_shelf = matches!(sim.app.view, crate::app::View::Shelf)
+                    && !sim.app.folder_edit
+                    && sim.app.shelf_tap_guard > sim.app.time;
+                let only_moved_selected = sim.app.shelf_edit
+                    && moved.as_ref().is_some_and(|p| {
+                        sim.app.shelf_sel.len() == 1
+                            && sim.app.shelf_sel.contains(p)
+                            && sim.app.lib.folder_of_book(p).is_none()
+                            && sim.app.lib.top.first().is_some_and(|t| *t == format!("B:{}", p.to_string_lossy()))
+                    })
+                    && sim.app.shelf_folder_sel.is_none();
+                let folder_kept = sim.app.lib.folders.iter().any(|f| f.name == keep_f && f.paths.len() == 2);
+                sim.check(
+                    "folder_drag_out_returns_shelf_selects_book",
+                    opened && back_shelf && only_moved_selected && folder_kept,
+                    &format!(
+                        "opened={opened} back={back_shelf} sel={} edit={} fsel={:?} folders={:?}",
+                        only_moved_selected,
+                        sim.app.shelf_edit,
+                        sim.app.shelf_folder_sel,
+                        sim.app.lib.folders.iter().map(|f| (f.name.clone(), f.paths.len())).collect::<Vec<_>>()
+                    ),
+                );
+                sim.app.lib.entries.retain(|e| e.path != fake);
+                sim.app.shelf_edit = false;
+                sim.app.shelf_sel.clear();
+            }
             // 5) 还原：清空文件夹（删 folders.txt）并按最近阅读重排
             let _ = std::fs::remove_file(crate::settings::data_dir().join("folders.txt"));
             sim.app.lib.folders.clear();
@@ -2950,15 +3596,15 @@ fn uitest(out: &str, book: Option<String>) {
                     sim.idle(2);
                 }
             }
-            // 6) 拖拽换位：长按书 1 拖到书 0 封面左缘（非中央核心区）→ 顺序交换（排序模式不变）
+            // 6) 拖拽换位：长按书 1 拖到书 0 封面正中央，停满 1 秒触发「调整顺序」再松手（快速松手默认合并）
             let n2 = sim.app.lib.entries.len();
             if n2 >= 2 {
                 let sort_before_shelf_drag = sim.app.lib.sort;
                 let (a0, b0) = (sim.app.lib.entries[0].path.clone(), sim.app.lib.entries[1].path.clone());
                 let (p1x, p1y) = cover_c(1);
-                let (c0x, c0y) = cell_c(0);
-                let edge_x = c0x + 10.0 + 3.0;
-                let edge_y = c0y + 12.0 + g.cover_h * 0.5;
+                let (p0x, p0y) = cover_c(0);
+                let edge_x = p0x;
+                let edge_y = p0y;
                 sim.press(p1x, p1y);
                 sim.idle(23);
                 let picked = sim.app.shelf_drag.is_some();
@@ -2966,6 +3612,7 @@ fn uitest(out: &str, book: Option<String>) {
                     let k = i as f32 / 8.0;
                     sim.move_to(p1x + (edge_x - p1x) * k, p1y + (edge_y - p1y) * k);
                 }
+                sim.idle(68);
                 sim.release(edge_x, edge_y);
                 sim.idle(3);
                 let swapped = picked && sim.app.lib.entries[0].path == b0 && sim.app.lib.entries[1].path == a0;
@@ -2977,13 +3624,14 @@ fn uitest(out: &str, book: Option<String>) {
                 );
                 // 再拖回原序
                 let (p1x, p1y) = cover_c(1);
-                let edge_x2 = c0x + 10.0 + 3.0;
+                let edge_x2 = p0x;
                 sim.press(p1x, p1y);
                 sim.idle(23);
                 for i in 1..=8 {
                     let k = i as f32 / 8.0;
                     sim.move_to(p1x + (edge_x2 - p1x) * k, p1y + (edge_y - p1y) * k);
                 }
+                sim.idle(68);
                 sim.release(edge_x2, edge_y);
                 sim.idle(3);
                 sim.check(
@@ -3061,6 +3709,155 @@ fn uitest(out: &str, book: Option<String>) {
             sim.app.lib.set_sort(crate::library::SortMode::Recent);
             sim.idle(1);
         }
+    }
+
+    // ---------------- 长按图片放大（旧 egui 滚轮/拖动/工具栏 1:1 回归） ----------------
+    {
+        sim.app.view = crate::app::View::Shelf;
+        sim.app.shelf_tab = 0;
+        sim.app.shelf_tap_guard = 0.0;
+        let p = sim
+            .app
+            .lib
+            .entries
+            .iter()
+            .find(|e| e.title.contains("混合"))
+            .or_else(|| sim.app.lib.entries.first())
+            .map(|e| e.path.clone());
+        if let Some(p) = p {
+            sim.app.open_path(&p);
+            sim.app.toast = None;
+            sim.idle(3);
+            if let Some(r) = sim.app.reader.as_mut() {
+                // 混合测试用：第 5 章 Section0006 是 3 张插图的彩页
+                r.load_chapter(5);
+                r.relayout(None);
+                r.snap_to_page();
+                for _ in 0..600 {
+                    if !r.pages_pending() {
+                        break;
+                    }
+                    let _ = r.book_page();
+                }
+            }
+            sim.app.canvas_key = None;
+            sim.app.canvas = None;
+            sim.app.canvas_missing = None;
+            sim.idle(8);
+            let mut img_pt: Option<(f32, f32)> = None;
+            if let Some(r) = sim.app.reader.as_ref() {
+                let z = sim.app.settings.ui_scale.clamp(0.5, 3.0);
+                'find_img: for line in &r.layout.lines {
+                    for c in &line.cells {
+                        let is_img = c
+                            .r#box
+                            .as_ref()
+                            .is_some_and(|b| matches!(b.kind, crate::layout::BoxKind::Image));
+                        if !is_img || c.width <= 8.0 {
+                            continue;
+                        }
+                        let cx = (c.x + c.width * 0.5) / z;
+                        let cy = ((c.top + c.bottom) * 0.5 - r.scroll) / z;
+                        if cy > 100.0 && cy < 800.0 && cx > 20.0 && cx < 392.0 {
+                            img_pt = Some((cx, cy));
+                            break 'find_img;
+                        }
+                    }
+                }
+            }
+            sim.check("zoom_image_found", img_pt.is_some(), &format!("pt={img_pt:?}"));
+            if let Some((ix, iy)) = img_pt {
+                sim.press(ix, iy);
+                sim.idle(2);
+                // 按住不动时必须主动补帧，否则静止期间没有输入事件、长按计时永远到不了 0.40s
+                let hold_frames = sim.app.needs_frame() && sim.app.press.is_some();
+                sim.check("image_longpress_needs_frames", hold_frames, &format!("needs={} press={}", sim.app.needs_frame(), sim.app.press.is_some()));
+                sim.idle(27); // > 0.40s
+                sim.check("image_longpress_opens_zoom", sim.app.zoom.is_some(), &format!("zoom={}", sim.app.zoom.is_some()));
+                sim.frame(Some("u25_zoom_overlay.png"));
+                sim.release(ix, iy);
+                sim.idle(1);
+                if let Some(z) = sim.app.zoom.as_ref() {
+                    let s0 = z.scale;
+                    let unit = 1.0 / sim.s();
+                    sim.check("zoom_toolbar_shown", z.bar_shown, &format!("scale={s0:.3} unit={unit:.3} fit={}", z.fit));
+                    let by = 892.0 - 26.0;
+                    // 悬停滚轮缩放（上滚放大；与旧 egui 同口径）
+                    sim.move_to(206.0, 430.0);
+                    sim.app.input.scroll(-120.0);
+                    sim.idle(1);
+                    let sw1 = sim.app.zoom.as_ref().map(|z| z.scale).unwrap_or(0.0);
+                    sim.check("zoom_wheel_in", sw1 > s0 * 1.03, &format!("{s0:.3}->{sw1:.3}"));
+                    sim.tap(193.0, by); // 适配窗口，回到初始适配倍率再测按钮
+                    sim.idle(1);
+                    let s0 = sim.app.zoom.as_ref().map(|z| z.scale).unwrap_or(s0);
+                    // 工具条：－ / ＋ / 原尺寸 / 适配窗口 / 百分比 / 关闭
+                    sim.tap(69.0, by); // ＋
+                    sim.idle(1);
+                    let s1 = sim.app.zoom.as_ref().map(|z| z.scale).unwrap_or(0.0);
+                    sim.check("zoom_plus_10pct", s1 > s0 + 1e-4, &format!("{s0:.3}->{s1:.3}"));
+                    sim.tap(31.0, by); // －
+                    sim.idle(1);
+                    let s2 = sim.app.zoom.as_ref().map(|z| z.scale).unwrap_or(0.0);
+                    sim.check("zoom_minus_10pct", (s2 - s0).abs() < 1e-3, &format!("s1={s1:.3} s2={s2:.3} s0={s0:.3}"));
+                    sim.tap(121.0, by); // 原尺寸：物理像素 1:1
+                    sim.idle(1);
+                    let zn = sim.app.zoom.as_ref().map(|z| (z.scale, z.fit));
+                    sim.check(
+                        "zoom_native_1to1",
+                        zn.is_some_and(|(sc, fit)| !fit && (sc - unit).abs() < 1e-4),
+                        &format!("{zn:?} unit={unit:.3}"),
+                    );
+                    sim.tap(193.0, by); // 适配窗口
+                    sim.idle(1);
+                    sim.check("zoom_fit_window", sim.app.zoom.as_ref().is_some_and(|z| z.fit), "");
+                    // 拖动平移：offset 跟手移动，fit 取消
+                    let off0 = sim.app.zoom.as_ref().map(|z| z.offset).unwrap_or((0.0, 0.0));
+                    sim.drag_steps(206.0, 430.0, 246.0, 460.0, 5);
+                    sim.release(246.0, 460.0);
+                    sim.idle(1);
+                    let zpan = sim.app.zoom.as_ref().map(|z| (z.offset, z.fit));
+                    sim.check(
+                        "zoom_drag_pan",
+                        zpan.is_some_and(|(o, fit)| !fit && (o.0 - off0.0).abs() > 5.0),
+                        &format!("{zpan:?}"),
+                    );
+                    // 工具栏 1 秒无操作自动收起；鼠标移到屏幕底部应自动唤出；点图片刷新；点「关闭」退出
+                    sim.idle(70);
+                    sim.check("zoom_toolbar_auto_hide", sim.app.zoom.as_ref().is_some_and(|z| !z.bar_shown), "");
+                    sim.move_to(206.0, 892.0 - 20.0);
+                    sim.idle(1);
+                    sim.check("zoom_toolbar_hover_bottom_shows", sim.app.zoom.as_ref().is_some_and(|z| z.bar_shown), "");
+                    sim.tap(206.0, 430.0); // 点图内刷新工具栏（不关闭）
+                    sim.idle(1);
+                    sim.check("zoom_tap_image_keeps_open", sim.app.zoom.as_ref().is_some_and(|z| z.bar_shown), "");
+                    sim.tap(315.0, by); // 关闭
+                    sim.idle(1);
+                    sim.check("zoom_close_button", sim.app.zoom.is_none(), "");
+                } else {
+                    sim.check("zoom_toolbar_shown", false, "zoom missing");
+                }
+            }
+            sim.app.close_book();
+            sim.idle(2);
+        }
+        // 我的页：封面后台任务仍未完成时也不应驱动 needs_frame 空转（切换页面不再跑 CPU）
+        sim.app.view = crate::app::View::Shelf;
+        sim.app.shelf_tab = 1;
+        sim.idle(1);
+        sim.check("my_tab_no_cover_frames", !sim.app.needs_frame() && !sim.app.covers_poll_pending(), "");
+        // toast 静止保持阶段不驱动 60fps 重绘，只在淡入/淡出阶段补帧
+        {
+            let now = sim.app.time;
+            sim.app.toast = Some(("测试".to_string(), now - 0.8));
+            sim.check("toast_hold_no_redraw", !sim.app.needs_frame(), "");
+            sim.app.toast = Some(("测试".to_string(), now - 0.05));
+            sim.check("toast_fade_in_frames", sim.app.needs_frame(), "");
+            sim.app.toast = Some(("测试".to_string(), now - 1.7));
+            sim.check("toast_fade_out_frames", sim.app.needs_frame(), "");
+            sim.app.toast = None;
+        }
+        sim.app.shelf_tab = 0;
     }
 
     sim.app.notes.clear("__uitest__");

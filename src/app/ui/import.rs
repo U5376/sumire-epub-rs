@@ -5,6 +5,7 @@ use super::{human_size, wid, ACCENT, TOP_H};
 use crate::app::{App, View};
 use crate::importer::ImportSort;
 use crate::ui::{Color, Icon, Rect, Style, Ui};
+use std::collections::HashSet;
 use std::path::PathBuf;
 
 impl App {
@@ -14,8 +15,25 @@ impl App {
         let h = ui.h;
         let Some(mut imp) = self.import.take() else {
             self.view = View::Shelf;
+            self.redraw();
             return;
         };
+        // 已经在书架里的书：列表里直接显示绿色勾 + 「已导入」，不再只是一个空白圆圈。
+        // 书架里登记的是 canonicalize 后的路径（Windows 可能带 \\?\ 前缀、大小写也可能不同），
+        // 这里按规范化后的路径键比较，避免同一个文件因为写法不同识别不到。
+        fn norm_path(p: &std::path::Path) -> String {
+            let s = p.to_string_lossy();
+            let s = s.strip_prefix(r"\\?\").unwrap_or(&s);
+            if cfg!(windows) {
+                s.replace('/', "\\").to_lowercase()
+            } else {
+                s.to_string()
+            }
+        }
+        let imported_paths: HashSet<String> = self.lib.entries.iter().map(|e| norm_path(&e.path)).collect();
+        // 已在书架里的书不能再被选中 / 导入：清掉之前残留的选择，点击与全选都跳过它们。
+        imp.sel.retain(|p| !imported_paths.contains(&norm_path(p)));
+        imp.dir_sel.retain(|p| !imported_paths.contains(&norm_path(p)));
         let mut close_to_shelf = false;
         let mut start_files: Option<Vec<PathBuf>> = None;
         let mut start_dir: Option<(PathBuf, String)> = None;
@@ -83,16 +101,26 @@ impl App {
             let info_r = Rect::new(0.0, y, w, 46.0);
             ui.fill_rect(info_r, st.panel);
             let n = imp.found.len();
+            let avail = imp
+                .found
+                .iter()
+                .filter(|f| !imported_paths.contains(&norm_path(&f.path)))
+                .count();
             let sel_n = imp.sel.len();
             let stat = format!("找到 {n} 本 · 已选 {sel_n} 本");
             ui.text_left(&stat, 16.0, info_r.cy(), 13.0, st.dim, false);
-            let all = n > 0 && sel_n == n;
+            let all = avail > 0 && sel_n >= avail;
             let all_r = Rect::new(w - 190.0, info_r.y + 4.0, 84.0, 38.0);
             if ui.text_button(wid("imp_selall", 0), all_r, if all { "取消全选" } else { "全选" }, ACCENT, st.press, 13.0, true) {
                 if all {
                     imp.sel.clear();
                 } else {
-                    imp.sel = imp.found.iter().map(|f| f.path.clone()).collect();
+                    imp.sel = imp
+                        .found
+                        .iter()
+                        .filter(|f| !imported_paths.contains(&norm_path(&f.path)))
+                        .map(|f| f.path.clone())
+                        .collect();
                 }
             }
             if !cfg!(target_os = "android") {
@@ -131,16 +159,22 @@ impl App {
                         continue;
                     }
                     let rr = Rect::new(0.0, ry, w, row_h);
+                    let is_imp = imported_paths.contains(&norm_path(&f.path));
                     let resp = ui.hit(wid("imp_row", i as i64), rr);
-                    if resp.down {
+                    if resp.down && !is_imp {
                         ui.fill_rect(rr, st.press);
                     }
-                    let on = imp.sel.contains(&f.path);
-                    super::check_mark(ui, 26.0, rr.cy(), on, ACCENT);
-                    let name = ui.fit_text(&f.name(), w - 86.0, 14.5, false);
+                    let on = !is_imp && imp.sel.contains(&f.path);
+                    let mark_col = if on { ACCENT } else { Color::rgb(64, 172, 104) };
+                    super::check_mark(ui, 26.0, rr.cy(), on || is_imp, mark_col);
+                    if is_imp {
+                        ui.text_right("已导入", w - 12.0, rr.y + 21.0, 11.5, Color::rgb(64, 172, 104), false);
+                    }
+                    let name_w = if is_imp { w - 140.0 } else { w - 86.0 };
+                    let name = ui.fit_text(&f.name(), name_w, 14.5, false);
                     ui.text_left(&name, 50.0, rr.y + 21.0, 14.5, st.text, false);
                     let src = format!("{} · {}", f.from_name(), human_size(f.size));
-                    let src = ui.fit_text(&src, w - 86.0, 12.0, false);
+                    let src = ui.fit_text(&src, name_w, 12.0, false);
                     ui.text_left(&src, 50.0, rr.y + 43.0, 12.0, st.dim, false);
                     ui.fill_rect(Rect::new(50.0, rr.bottom() - 0.5, w - 50.0, 0.5), st.line);
                     // 详情位置条跳转定位：蓝框标出这本书（iReader 7.4 样式）
@@ -149,7 +183,7 @@ impl App {
                         ui.fill_round_rect(br, 4.0, Color::rgba(101, 167, 255, 28));
                         ui.stroke_round_rect(br, 4.0, 2.0, ACCENT);
                     }
-                    if resp.clicked {
+                    if resp.clicked && !is_imp {
                         if on {
                             imp.sel.remove(&f.path);
                         } else {
@@ -171,13 +205,27 @@ impl App {
                 let go = Rect::new(166.0, bar.y + 9.0, (w - 182.0).max(120.0), 40.0);
                 let label = if cnt > 0 { format!("导入所选（{cnt}）") } else { "导入所选".to_string() };
                 if ui.button(wid("imp_go", 0), go, &label, if cnt > 0 { ACCENT } else { Color::rgb(190, 194, 200) }, Color::white(), 14.5, 8.0) && cnt > 0 && !imp.importing {
-                    start_files = Some(imp.selected_books());
+                    let v: Vec<PathBuf> = imp
+                        .selected_books()
+                        .into_iter()
+                        .filter(|p| !imported_paths.contains(&norm_path(p)))
+                        .collect();
+                    if !v.is_empty() {
+                        start_files = Some(v);
+                    }
                 }
             } else {
                 let go = Rect::new(16.0, bar.y + 9.0, w - 32.0, 40.0);
                 let label = if cnt > 0 { format!("导入所选（{cnt}）") } else { "导入所选".to_string() };
                 if ui.button(wid("imp_go", 0), go, &label, if cnt > 0 { ACCENT } else { Color::rgb(190, 194, 200) }, Color::white(), 14.5, 8.0) && cnt > 0 && !imp.importing {
-                    start_files = Some(imp.selected_books());
+                    let v: Vec<PathBuf> = imp
+                        .selected_books()
+                        .into_iter()
+                        .filter(|p| !imported_paths.contains(&norm_path(p)))
+                        .collect();
+                    if !v.is_empty() {
+                        start_files = Some(v);
+                    }
                 }
             }
         } else {
@@ -249,13 +297,19 @@ impl App {
                     continue;
                 }
                 let rr = Rect::new(0.0, ry, w, row_f);
+                let is_imp = imported_paths.contains(&norm_path(&f.path));
                 let resp = ui.hit(wid("imp_dfile", i as i64), rr);
-                if resp.down {
+                if resp.down && !is_imp {
                     ui.fill_rect(rr, st.press);
                 }
-                let on = imp.dir_sel.contains(&f.path);
-                super::check_mark(ui, 26.0, rr.cy(), on, ACCENT);
-                let shown = ui.fit_text(&f.name(), w - 86.0, 14.5, false);
+                let on = !is_imp && imp.dir_sel.contains(&f.path);
+                let mark_col = if on { ACCENT } else { Color::rgb(64, 172, 104) };
+                super::check_mark(ui, 26.0, rr.cy(), on || is_imp, mark_col);
+                if is_imp {
+                    ui.text_right("已导入", w - 12.0, rr.y + 20.0, 11.5, Color::rgb(64, 172, 104), false);
+                }
+                let name_w = if is_imp { w - 140.0 } else { w - 86.0 };
+                let shown = ui.fit_text(&f.name(), name_w, 14.5, false);
                 ui.text_left(&shown, 50.0, rr.y + 20.0, 14.5, st.text, false);
                 ui.text_left(&human_size(f.size), 50.0, rr.y + 41.0, 12.0, st.dim, false);
                 ui.fill_rect(Rect::new(50.0, rr.bottom() - 0.5, w - 50.0, 0.5), st.line);
@@ -265,7 +319,7 @@ impl App {
                     ui.fill_round_rect(br, 4.0, Color::rgba(101, 167, 255, 28));
                     ui.stroke_round_rect(br, 4.0, 2.0, ACCENT);
                 }
-                if resp.clicked {
+                if resp.clicked && !is_imp {
                     if on {
                         imp.dir_sel.remove(&f.path);
                     } else {
@@ -287,9 +341,16 @@ impl App {
             let b2 = Rect::new(w - 16.0 - bw, bar.y + 9.0, bw, 40.0);
             let lab1 = if cnt > 0 { format!("导入文件（{cnt}）") } else { "导入文件".to_string() };
             if ui.button(wid("imp_go_files", 0), b1, &lab1, if cnt > 0 { ACCENT } else { Color::rgb(190, 194, 200) }, Color::white(), 14.0, 8.0) && cnt > 0 && !imp.importing {
-                let mut v: Vec<PathBuf> = imp.dir_sel.iter().cloned().collect();
+                let mut v: Vec<PathBuf> = imp
+                    .dir_sel
+                    .iter()
+                    .filter(|p| !imported_paths.contains(&norm_path(p)))
+                    .cloned()
+                    .collect();
                 v.sort();
-                start_files = Some(v);
+                if !v.is_empty() {
+                    start_files = Some(v);
+                }
             }
             if ui.button(wid("imp_go_dir", 0), b2, "导入整个文件夹", ACCENT, Color::white(), 13.5, 8.0) && !imp.importing && !imp.dir.as_os_str().is_empty() {
                 start_dir = Some((imp.dir.clone(), imp.group.clone()));
@@ -301,8 +362,14 @@ impl App {
             #[cfg(not(target_os = "android"))]
             {
                 if let Some(paths) = rfd::FileDialog::new().add_filter("EPUB", &["epub"]).pick_files() {
+                    let paths: Vec<PathBuf> = paths
+                        .into_iter()
+                        .filter(|p| !imported_paths.contains(&norm_path(p)))
+                        .collect();
                     if !paths.is_empty() {
                         imp.start_import_files(paths);
+                    } else {
+                        self.toast("所选文件都已导入");
                     }
                 }
             }
@@ -323,9 +390,28 @@ impl App {
             imp.start_import_dir(d, g);
         }
         if close_to_shelf {
-            self.import = None;
+            // 导入完成时后台线程已经带回最新书库并写进 self.lib；返回主书架只切视图，
+            // 不再在 UI 线程同步 Library::scan()（逐本开 ZIP/OPF/TOC 会卡数百毫秒）。
+            // 后台导入仍在跑时保留 ImportMsg 让它继续 poll，完成后自动更新书库，不丢结果。
+            if imp.importing || imp.scanning {
+                self.import = Some(imp);
+            } else {
+                self.import = None;
+            }
             self.view = View::Shelf;
-            self.lib = crate::library::Library::scan();
+            self.view_scroll = 0.0;
+            // 从书籍详情跳到导入页再返回：清掉之前书架的选择与操作顶栏状态，
+            // 回到主书架就是普通书架，不残留蓝色操作栏 / 勾选徽标。
+            self.shelf_edit = false;
+            self.shelf_sel.clear();
+            self.shelf_folder_sel = None;
+            self.folder_edit = false;
+            self.shelf_press = None;
+            self.shelf_drag = None;
+            self.drag_slots.clear();
+            self.shelf_lp_done = false;
+            self.shelf_tap_guard = self.time + 0.25;
+            self.redraw();
             return;
         }
         self.import = Some(imp);

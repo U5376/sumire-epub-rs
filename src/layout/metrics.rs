@@ -3,16 +3,18 @@
 //! 宽度缓存挂在度量对象上（而不是排版引擎上）：引擎会随阅读窗重建，
 //! 缓存放这里才能跨窗口/跨章复用。
 
-use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 
 use crate::text::{is_wide, is_zero_w};
 
-pub type MeasureFn = Box<dyn Fn(&str) -> f32 + Send>;
+// 章节预载线程会和 UI 线程共用同一份 StyleMap / Layout（排版结果直接跨线程交回），
+// 所有量宽 / 墨迹缓存必须是线程安全的。量宽闭包与缓存一起做成 Send + Sync。
+pub type MeasureFn = Box<dyn Fn(&str) -> f32 + Send + Sync>;
 /// 按字符串量取字形墨迹 (上缘, 下缘)（相对基线，均为正值）。
-pub type InkFn = Box<dyn Fn(&str) -> (f32, f32) + Send>;
+pub type InkFn = Box<dyn Fn(&str) -> (f32, f32) + Send + Sync>;
 /// 按单字量取字形墨迹横向范围 (左缘, 右缘)（相对字身原点）。
-pub type InkXFn = Box<dyn Fn(char) -> (f32, f32) + Send>;
+pub type InkXFn = Box<dyn Fn(char) -> (f32, f32) + Send + Sync>;
 
 /// 样式名 -> 度量。引擎与版面共享同一份（宽度缓存跨章/跨窗口复用）。
 pub type StyleMap = HashMap<String, StyleMetrics>;
@@ -32,17 +34,17 @@ pub struct StyleMetrics {
     measure_fn: MeasureFn,
     /// 按实际字符串量墨迹（渲染端提供；缺失时退回采样的 ink_ascent / ink_descent）。
     ink_fn: Option<InkFn>,
-    ink_cache: RefCell<HashMap<String, (f32, f32)>>,
+    ink_cache: Mutex<HashMap<String, (f32, f32)>>,
     /// 按单字量墨迹横向范围（渲染端提供；缺失时退回整格字身）。
     ink_x_fn: Option<InkXFn>,
-    ink_x_cache: RefCell<HashMap<char, (f32, f32)>>,
-    pub char_w: RefCell<HashMap<char, f32>>,
-    pub str_w: RefCell<HashMap<String, f32>>,
+    ink_x_cache: Mutex<HashMap<char, (f32, f32)>>,
+    pub char_w: Mutex<HashMap<char, f32>>,
+    pub str_w: Mutex<HashMap<String, f32>>,
     /// 全角字宽一致性探测结果（预填缓存用；Rust 端当前按需量宽，保留字段供后续加速）。
     #[allow(dead_code)]
-    wide_ok: RefCell<Option<bool>>,
+    wide_ok: Mutex<Option<bool>>,
     #[allow(dead_code)]
-    wide_w: RefCell<f32>,
+    wide_w: Mutex<f32>,
 }
 
 impl StyleMetrics {
@@ -51,7 +53,7 @@ impl StyleMetrics {
         ascent: f32,
         descent: f32,
         linespace: f32,
-        measure: impl Fn(&str) -> f32 + Send + 'static,
+        measure: impl Fn(&str) -> f32 + Send + Sync + 'static,
     ) -> Self {
         StyleMetrics {
             px,
@@ -62,13 +64,13 @@ impl StyleMetrics {
             ink_descent: descent,
             measure_fn: Box::new(measure),
             ink_fn: None,
-            ink_cache: RefCell::new(HashMap::new()),
+            ink_cache: Mutex::new(HashMap::new()),
             ink_x_fn: None,
-            ink_x_cache: RefCell::new(HashMap::new()),
-            char_w: RefCell::new(HashMap::new()),
-            str_w: RefCell::new(HashMap::new()),
-            wide_ok: RefCell::new(None),
-            wide_w: RefCell::new(0.0),
+            ink_x_cache: Mutex::new(HashMap::new()),
+            char_w: Mutex::new(HashMap::new()),
+            str_w: Mutex::new(HashMap::new()),
+            wide_ok: Mutex::new(None),
+            wide_w: Mutex::new(0.0),
         }
     }
 
@@ -83,9 +85,9 @@ impl StyleMetrics {
     }
 
     /// 写入「按字符串量墨迹」的实现（渲染端持有字体，排版端只能通过这个闭包问）。
-    pub fn set_ink_fn(&mut self, f: impl Fn(&str) -> (f32, f32) + Send + 'static) {
+    pub fn set_ink_fn(&mut self, f: impl Fn(&str) -> (f32, f32) + Send + Sync + 'static) {
         self.ink_fn = Some(Box::new(f));
-        self.ink_cache.borrow_mut().clear();
+        self.ink_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// 该字符串的实际墨迹 (上缘, 下缘)；量不出字形时退回采样值。
@@ -96,8 +98,8 @@ impl StyleMetrics {
         if text.is_empty() {
             return (self.ink_ascent, self.ink_descent);
         }
-        if let Some(v) = self.ink_cache.borrow().get(text) {
-            return *v;
+        if let Some(v) = self.ink_cache.lock().unwrap_or_else(|e| e.into_inner()).get(text).copied() {
+            return v;
         }
         let f = match &self.ink_fn {
             Some(f) => f,
@@ -109,14 +111,14 @@ impl StyleMetrics {
         } else {
             (if a > 0.0 { a } else { self.ink_ascent }, d)
         };
-        self.ink_cache.borrow_mut().insert(text.to_string(), v);
+        self.ink_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(text.to_string(), v);
         v
     }
 
     /// 写入「按单字量墨迹横向范围」的实现（渲染端持有字体，排版端只能通过这个闭包问）。
-    pub fn set_ink_x_fn(&mut self, f: impl Fn(char) -> (f32, f32) + Send + 'static) {
+    pub fn set_ink_x_fn(&mut self, f: impl Fn(char) -> (f32, f32) + Send + Sync + 'static) {
         self.ink_x_fn = Some(Box::new(f));
-        self.ink_x_cache.borrow_mut().clear();
+        self.ink_x_cache.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// 单字墨迹的横向范围 (左缘, 右缘)，相对字身原点。
@@ -125,8 +127,8 @@ impl StyleMetrics {
     /// 实测值把行首的标点往左挂出半格，墨迹才与正文左缘对齐；行尾不挂，放不下的标点
     /// 整字落到下一行。量不出字形（或渲染端没给实现）时退回整格字身，挂出量为 0。
     pub fn char_ink_x(&self, ch: char) -> (f32, f32) {
-        if let Some(v) = self.ink_x_cache.borrow().get(&ch) {
-            return *v;
+        if let Some(v) = self.ink_x_cache.lock().unwrap_or_else(|e| e.into_inner()).get(&ch).copied() {
+            return v;
         }
         let w = self.char_width(ch);
         let v = match &self.ink_x_fn {
@@ -140,21 +142,21 @@ impl StyleMetrics {
             }
             None => (0.0, w),
         };
-        self.ink_x_cache.borrow_mut().insert(ch, v);
+        self.ink_x_cache.lock().unwrap_or_else(|e| e.into_inner()).insert(ch, v);
         v
     }
 
     /// 单字宽度（查缓存，缺失时量一次并填缓存；零宽字符直接给 0，不发起量宽）。
     pub fn char_width(&self, ch: char) -> f32 {
-        if let Some(w) = self.char_w.borrow().get(&ch) {
-            return *w;
+        if let Some(w) = self.char_w.lock().unwrap_or_else(|e| e.into_inner()).get(&ch).copied() {
+            return w;
         }
         let w = if is_zero_w(ch) {
             0.0
         } else {
             self.raw_measure(&ch.to_string())
         };
-        self.char_w.borrow_mut().insert(ch, w);
+        self.char_w.lock().unwrap_or_else(|e| e.into_inner()).insert(ch, w);
         w
     }
 
@@ -168,13 +170,13 @@ impl StyleMetrics {
         if it.next().is_none() {
             return self.char_width(c0);
         }
-        if let Some(w) = self.str_w.borrow().get(text) {
-            return *w;
+        if let Some(w) = self.str_w.lock().unwrap_or_else(|e| e.into_inner()).get(text).copied() {
+            return w;
         }
         let mut total = 0.0f32;
         let mut complete = true;
         {
-            let cw = self.char_w.borrow();
+            let cw = self.char_w.lock().unwrap_or_else(|e| e.into_inner());
             for ch in text.chars() {
                 match cw.get(&ch) {
                     Some(w) => total += *w,
@@ -195,7 +197,7 @@ impl StyleMetrics {
     }
 
     fn store_str(&self, text: &str, w: f32) {
-        let mut sw = self.str_w.borrow_mut();
+        let mut sw = self.str_w.lock().unwrap_or_else(|e| e.into_inner());
         if sw.len() > 40000 {
             sw.clear();
         }
@@ -216,7 +218,7 @@ impl StyleMetrics {
         let mut todo: Vec<char> = Vec::new();
         let mut seen: HashSet<char> = HashSet::new();
         {
-            let cw = self.char_w.borrow();
+            let cw = self.char_w.lock().unwrap_or_else(|e| e.into_inner());
             for &c in &chars {
                 if cw.contains_key(&c) {
                     continue;
@@ -242,16 +244,16 @@ impl StyleMetrics {
             }
         }
         if !zero.is_empty() {
-            let mut cw = self.char_w.borrow_mut();
+            let mut cw = self.char_w.lock().unwrap_or_else(|e| e.into_inner());
             for c in zero {
                 cw.insert(c, 0.0);
             }
         }
         if !wide.is_empty() {
-            match *self.wide_ok.borrow() {
+            match *self.wide_ok.lock().unwrap_or_else(|e| e.into_inner()) {
                 Some(true) => {
-                    let w0 = *self.wide_w.borrow();
-                    let mut cw = self.char_w.borrow_mut();
+                    let w0 = *self.wide_w.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut cw = self.char_w.lock().unwrap_or_else(|e| e.into_inner());
                     for c in wide {
                         cw.insert(c, w0);
                     }
@@ -259,7 +261,7 @@ impl StyleMetrics {
                 Some(false) => {
                     for c in wide {
                         let w = self.raw_measure(&c.to_string());
-                        self.char_w.borrow_mut().insert(c, w);
+                        self.char_w.lock().unwrap_or_else(|e| e.into_inner()).insert(c, w);
                     }
                 }
                 None => {
@@ -278,18 +280,18 @@ impl StyleMetrics {
                         true
                     };
                     if equal {
-                        *self.wide_ok.borrow_mut() = Some(true);
-                        *self.wide_w.borrow_mut() = w0;
-                        let mut cw = self.char_w.borrow_mut();
+                        *self.wide_ok.lock().unwrap_or_else(|e| e.into_inner()) = Some(true);
+                        *self.wide_w.lock().unwrap_or_else(|e| e.into_inner()) = w0;
+                        let mut cw = self.char_w.lock().unwrap_or_else(|e| e.into_inner());
                         for c in &wide {
                             cw.insert(*c, w0);
                         }
                     } else {
-                        *self.wide_ok.borrow_mut() = Some(false);
-                        self.char_w.borrow_mut().insert(wide[0], w0);
+                        *self.wide_ok.lock().unwrap_or_else(|e| e.into_inner()) = Some(false);
+                        self.char_w.lock().unwrap_or_else(|e| e.into_inner()).insert(wide[0], w0);
                         for &c in &wide[1..] {
                             let w = self.raw_measure(&c.to_string());
-                            self.char_w.borrow_mut().insert(c, w);
+                            self.char_w.lock().unwrap_or_else(|e| e.into_inner()).insert(c, w);
                         }
                     }
                 }
@@ -297,7 +299,7 @@ impl StyleMetrics {
         }
         for c in narrow {
             let w = self.raw_measure(&c.to_string());
-            self.char_w.borrow_mut().insert(c, w);
+            self.char_w.lock().unwrap_or_else(|e| e.into_inner()).insert(c, w);
         }
     }
 }

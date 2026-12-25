@@ -861,6 +861,21 @@ impl<'a> Ui<'a> {
         px: f32,
         radius: f32,
     ) -> bool {
+        self.button_ex(id, r, label, bg, fg, px, radius, true)
+    }
+
+    /// 可指定是否粗体的按钮；`radius = 0` 画直角矩形。
+    pub fn button_ex(
+        &mut self,
+        id: u64,
+        r: Rect,
+        label: &str,
+        bg: Color,
+        fg: Color,
+        px: f32,
+        radius: f32,
+        bold: bool,
+    ) -> bool {
         let resp = self.hit(id, r);
         let bg = if resp.down {
             bg.mix(Color::black(), 0.18)
@@ -870,9 +885,13 @@ impl<'a> Ui<'a> {
             bg
         };
         if bg.a() > 0 {
-            self.fill_round_rect(r, radius, bg);
+            if radius <= 0.01 {
+                self.fill_rect(r, bg);
+            } else {
+                self.fill_round_rect(r, radius, bg);
+            }
         }
-        self.text_center(label, r.cx(), r.cy(), px, fg, true);
+        self.text_center(label, r.cx(), r.cy(), px, fg, bold);
         resp.clicked
     }
 
@@ -974,17 +993,24 @@ impl<'a> Ui<'a> {
     }
 
     /// 开关：返回新值（未点击时原值）。
+    /// 胶囊轨道 + 圆形滑钮，走抗锯齿 SDF 填充（UI 缩放下边缘也平滑无锯齿）。
     pub fn toggle(&mut self, id: u64, r: Rect, on: bool, accent: Color) -> bool {
-        let resp = self.hit(id, r);
+        self.toggle_enabled(id, r, on, accent, true)
+    }
+
+    /// 开关（可禁用交互但仍按原位置正常绘制；面板滑动/跟手拖动时控件保持可见、不变形）。
+    pub fn toggle_enabled(&mut self, id: u64, r: Rect, on: bool, accent: Color, enabled: bool) -> bool {
+        let dead = Rect::new(-8.0, -8.0, 0.0, 0.0);
+        let resp = self.hit(id, if enabled { r } else { dead });
         let h = r.h.min(26.0);
         let w = h * 1.8;
         let track = Rect::new(r.cx() - w * 0.5, r.cy() - h * 0.5, w, h);
         let bg = if on { accent } else { Color::rgba(128, 128, 132, 110) };
         self.fill_round_rect(track, h * 0.5, bg);
-        let kr = h * 0.5 - 2.0;
-        let kx = if on { track.right() - h * 0.5 } else { track.x + h * 0.5 };
-        self.fill_circle(kx, track.cy(), kr + 1.0, Color::rgba(0, 0, 0, 40));
-        self.fill_circle(kx, track.cy(), kr, Color::white());
+        let pad = 2.0;
+        let side = (h - pad * 2.0).max(4.0);
+        let kx = if on { track.right() - pad - side * 0.5 } else { track.x + pad + side * 0.5 };
+        self.fill_circle(kx, track.cy(), side * 0.5, Color::white());
         if resp.clicked {
             !on
         } else {
@@ -1016,6 +1042,38 @@ impl<'a> Ui<'a> {
             }
             let col = if i == sel { st.on_accent } else { st.text };
             self.text_center(label, cell.cx(), cell.cy(), (r.h * 0.36).clamp(12.0, 15.0), col, i == sel);
+            if resp.clicked {
+                out = Some(i);
+            }
+        }
+        out
+    }
+
+    /// 直角分段选择器（划线样式用）：`sel = None` 表示尚未激活，任何一格都不高亮；
+    /// 点任意一格返回 `Some(i)`（包括点当前已选格），便于「点一下样式才真正落划线」。
+    pub fn segmented_square(
+        &mut self,
+        id: u64,
+        r: Rect,
+        labels: &[&str],
+        sel: Option<usize>,
+        st: &Style,
+    ) -> Option<usize> {
+        if labels.is_empty() {
+            return None;
+        }
+        self.fill_rect(r, st.card);
+        let n = labels.len() as f32;
+        let iw = r.w / n;
+        let mut out = None;
+        for (i, label) in labels.iter().enumerate() {
+            let cell = Rect::new(r.x + iw * i as f32, r.y, iw, r.h);
+            let resp = self.hit(id.wrapping_add(0x1000 + i as u64), cell);
+            if sel == Some(i) {
+                self.fill_rect(cell.inset(2.0), st.accent);
+            }
+            let col = if sel == Some(i) { st.on_accent } else { st.text };
+            self.text_center(label, cell.cx(), cell.cy(), (r.h * 0.36).clamp(12.0, 15.0), col, false);
             if resp.clicked {
                 out = Some(i);
             }

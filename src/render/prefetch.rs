@@ -12,6 +12,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use tiny_skia::Pixmap;
 
@@ -19,6 +20,7 @@ use crate::epub::container::{normalize_path, Archive};
 use crate::layout::{Line, PageGeom, StyleMap};
 use crate::render::glyph;
 use crate::render::{theme, Frame, ImgStore, Renderer};
+use crate::ui::Pic;
 use crate::text::ReaderView;
 
 /// 同时挂在后台的页任务上限（缓存可容 16 页，前后各 5 页 + 邻章两页 + 余量）。
@@ -50,13 +52,14 @@ pub struct PageJob {
     pub highlights: Vec<(usize, usize, [u8; 3], u8, bool)>,
 }
 
-/// 画好的一页：纹理上传交给 UI 线程（`egui::Context` 只能在主线程用）。
-/// `pm` 为 `None` 表示这一页画失败了（工作线程里 panic 兜底），UI 只把键放回队列。
+/// 画好的一页：已转成可直接 blit 的 `Pic`，UI 线程只做 `Arc` 搬运，不再复制整屏像素。
+/// 小页的 `Pixmap → Pic` 拷贝与 RGBA 处理全部留在工作线程；`None` 表示这一页画失败了
+/// （工作线程里 panic 兜底），UI 只把键放回队列。
 pub struct PageDone {
     pub key: u64,
     pub chapter: usize,
     pub page: usize,
-    pub pm: Option<Pixmap>,
+    pub pic: Option<Arc<Pic>>,
 }
 
 /// 把渲染结果补齐/裁剪到目标物理尺寸（左上对齐，补边用主题底色）。
@@ -97,6 +100,9 @@ struct Shared {
     pending: Mutex<Vec<Queued>>,
     cv: Condvar,
     done: Mutex<Vec<PageDone>>,
+    /// 成品入队通知：翻页起手/换向时若目标页正在后台画，UI 可以短暂等它完成，
+    /// 避免再同步重画一遍（图片页重画一次可能要几十毫秒，会让起手跳帧）。
+    done_cv: Condvar,
     closed: AtomicBool,
 }
 
@@ -112,10 +118,21 @@ impl PagePrefetcher {
             pending: Mutex::new(Vec::new()),
             cv: Condvar::new(),
             done: Mutex::new(Vec::new()),
+            done_cv: Condvar::new(),
             closed: AtomicBool::new(false),
         });
-        let sh = shared.clone();
-        std::thread::spawn(move || run(sh, fonts, store));
+        // 两个后台工作线程：单线程一页十几毫秒，快速连翻 / 跨章 ±3 页窗口时
+        // 只靠一个线程会来不及，UI 起手/落地退化成同步现画就会卡帧。
+        // 两条线程各持自己的 Renderer / Archive，共享同一个优先级队列与成品队列。
+        let workers = 2usize;
+        for i in 0..workers {
+            let sh = shared.clone();
+            let fonts = fonts.clone();
+            let store = store.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("sumire-page-{i}"))
+                .spawn(move || run(sh, fonts, store));
+        }
         PagePrefetcher {
             shared,
             queued: Vec::new(),
@@ -189,6 +206,59 @@ impl PagePrefetcher {
             None
         } else {
             Some(q.remove(0))
+        }
+    }
+
+    /// 按页键直接取走已完成的结果（翻页起手 / 落地时按需取，不必等空闲回收）。
+    pub fn take_key(&self, key: u64) -> Option<PageDone> {
+        let mut q = match self.shared.done.lock() {
+            Ok(q) => q,
+            Err(e) => e.into_inner(),
+        };
+        let i = q.iter().position(|d| d.key == key)?;
+        Some(q.remove(i))
+    }
+
+    /// 等某一页的预载成品（只对已经下发的任务有效）：用条件变量睡等，不空转。
+    /// 翻页起手时邻页往往刚好被后台线程拿在手里，等几毫秒复用成品比 UI 线程
+    /// 再画一遍快得多，也不会出现「动画已经走了一半邻页才跳出来」的抖动。
+    pub fn wait_key(&self, key: u64, timeout: Duration) -> Option<PageDone> {
+        let deadline = Instant::now() + timeout;
+        let mut q = match self.shared.done.lock() {
+            Ok(q) => q,
+            Err(e) => e.into_inner(),
+        };
+        loop {
+            if let Some(i) = q.iter().position(|d| d.key == key) {
+                return Some(q.remove(i));
+            }
+            if !self.queued.contains(&key) {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (g, _) = match self.shared.done_cv.wait_timeout(q, deadline - now) {
+                Ok(v) => v,
+                Err(e) => e.into_inner(),
+            };
+            q = g;
+        }
+    }
+
+    /// 翻页起手 / 快速连点切页时调用：丢掉还没被工作线程取走的旧窗口任务，
+    /// 只保留正在画的（最多两条线程各一张），避免过时页把真正的邻页堵在后面。
+    pub fn clear_pending(&mut self) {
+        let removed: Vec<u64> = {
+            let mut q = match self.shared.pending.lock() {
+                Ok(q) => q,
+                Err(e) => e.into_inner(),
+            };
+            q.drain(..).map(|it| it.key).collect()
+        };
+        if !removed.is_empty() {
+            self.queued.retain(|k| !removed.contains(k));
         }
     }
 
@@ -287,7 +357,10 @@ fn run(shared: Arc<Shared>, fonts: Arc<glyph::Fonts>, store: Arc<ImgStore>) {
         let pm = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             renderer.render(&fr, &load)
         })) {
-            Ok(pm) => Some(fit_pm(pm, job.tw.max(1), job.th.max(1), job.theme.bg)),
+            Ok(pm) => {
+                let fitted = fit_pm(pm, job.tw.max(1), job.th.max(1), job.theme.bg);
+                Some(Arc::new(Pic::from_pixmap(&fitted)))
+            }
             Err(_) => {
                 renderer = Renderer::with_store(fonts.clone(), store.clone());
                 styles = None;
@@ -299,15 +372,16 @@ fn run(shared: Arc<Shared>, fonts: Arc<glyph::Fonts>, store: Arc<ImgStore>) {
                 key: job.key,
                 chapter: job.chapter,
                 page: job.page,
-                pm,
+                pic: pm,
             }),
             Err(e) => e.into_inner().push(PageDone {
                 key: job.key,
                 chapter: job.chapter,
                 page: job.page,
-                pm,
+                pic: pm,
             }),
         }
+        shared.done_cv.notify_all();
     }
 }
 

@@ -3,7 +3,7 @@
 //! 要点：只放整行；每页页首页底各留 pad；单行高于一页时独占一页（不死循环）；
 //! 结果按 `(height, pad)` 缓存。
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use super::Layout;
 
@@ -35,16 +35,24 @@ impl Layout {
     /// 页边距按「墨迹到页边的距离」量：页首留白量到首行墨迹上缘，
     /// 页底留白量到末行墨迹下缘。早先量的是行盒（行盒顶上方还压着半个行距的空隙），
     /// 页顶就永远比左右多出那半截，看着上下比左右宽一档。
-    fn paginate(&self, height: f32, pad: f32) -> Rc<Vec<(usize, usize)>> {
+    fn paginate(&self, height: f32, pad: f32) -> Arc<Vec<(usize, usize)>> {
         if height <= 1.0 || self.lines.is_empty() {
-            return Rc::new(Vec::new());
+            return Arc::new(Vec::new());
         }
         let pad = self.page_pad(height, pad);
         let limit_h = (height - 2.0 * pad).max(1.0);
-        if let Some((h, p, r)) = self.page_cache.borrow().as_ref() {
-            if *h == height && *p == pad {
-                return r.clone();
-            }
+        let cached = {
+            let g = self.page_cache.lock().unwrap_or_else(|e| e.into_inner());
+            g.as_ref().and_then(|(h, p, r)| {
+                if *h == height && *p == pad {
+                    Some(r.clone())
+                } else {
+                    None
+                }
+            })
+        };
+        if let Some(r) = cached {
+            return r;
         }
         let mut ranges: Vec<(usize, usize)> = Vec::new();
         let n = self.lines.len();
@@ -64,13 +72,14 @@ impl Layout {
             ranges.push((i, j));
             i = j;
         }
-        let rc = Rc::new(ranges);
-        *self.page_cache.borrow_mut() = Some((height, pad, rc.clone()));
-        rc
+        let arc = Arc::new(ranges);
+        *self.page_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((height, pad, arc.clone()));
+        arc
     }
 
     /// 各页的行下标区间（页模式只绘制当前页的行，下一页首行不会露进上一页视口）。
-    pub fn page_line_ranges(&self, height: f32, pad: f32) -> Rc<Vec<(usize, usize)>> {
+    pub fn page_line_ranges(&self, height: f32, pad: f32) -> Arc<Vec<(usize, usize)>> {
         self.paginate(height, pad)
     }
 
@@ -85,6 +94,16 @@ impl Layout {
                 (top - p).max(0.0)
             })
             .collect()
+    }
+
+    /// 指定页的滚动位置（单页 O(1) 取，不再为查一页分配整章 page_tops 数组）。
+    pub fn page_top_at(&self, page: usize, height: f32, pad: f32) -> Option<f32> {
+        let p = self.page_pad(height, pad);
+        let ranges = self.paginate(height, pad);
+        let r = ranges.get(page)?;
+        let l = self.lines.get(r.0)?;
+        let top = l.ink_top.unwrap_or(l.y_top);
+        Some((top - p).max(0.0))
     }
 
     /// 按画布 y 坐标定位所在页（按行下标归属，与 page_tops 的滚动位置同口径）。

@@ -418,32 +418,57 @@ pub fn peel_shade(u: f32) -> f32 {
     }
 }
 
-/// 底层铺满：同尺寸整屏拷贝；异尺寸按整数步进最近邻缩放；无邻页则填主题底色。
-fn fill_base(buf: &mut [u8], sw: usize, sh: usize, next: Option<&Pic>, bg: [u8; 4]) {
+/// 底层按列区间铺底：同尺寸拷贝对应列；异尺寸按最近邻；无邻页填主题底色。
+/// 只填被揭开的那半屏（圆柱带 + 露出的邻页列），静态页列随后由 `cur` 覆盖，
+/// 避免每帧先把邻页整屏拷一遍再被静态页盖掉（翻页每帧少半屏内存带宽）。
+fn fill_base_cols(
+    buf: &mut [u8],
+    sw: usize,
+    sh: usize,
+    x0: usize,
+    x1: usize,
+    next: Option<&Pic>,
+    bg: [u8; 4],
+) {
+    let x1 = x1.min(sw);
+    if x1 <= x0 || sh == 0 {
+        return;
+    }
+    let stride = sw * 4;
     match next {
         Some(n) if n.w as usize == sw && n.h as usize == sh && n.data.len() == buf.len() => {
-            buf.copy_from_slice(&n.data);
+            let a = x0 * 4;
+            let b = x1 * 4;
+            for y in 0..sh {
+                let row = y * stride;
+                buf[row + a..row + b].copy_from_slice(&n.data[row + a..row + b]);
+            }
         }
         Some(n) if n.w > 0 && n.h > 0 && n.data.len() >= (n.w as usize) * (n.h as usize) * 4 => {
             let nw = n.w as usize;
             let nh = n.h as usize;
-            let mut xmap = vec![0usize; sw];
-            for (x, m) in xmap.iter_mut().enumerate() {
-                *m = ((x * nw) / sw).min(nw - 1);
+            let mut xmap = vec![0usize; x1 - x0];
+            for (i, m) in xmap.iter_mut().enumerate() {
+                *m = (((x0 + i) * nw) / sw).min(nw - 1);
             }
             for y in 0..sh {
                 let srow = ((y * nh) / sh).min(nh - 1) * nw;
                 let drow = y * sw;
-                for x in 0..sw {
-                    let so = (srow + xmap[x]) * 4;
-                    let o = (drow + x) * 4;
+                for i in 0..(x1 - x0) {
+                    let so = (srow + xmap[i]) * 4;
+                    let o = (drow + x0 + i) * 4;
                     buf[o..o + 4].copy_from_slice(&n.data[so..so + 4]);
                 }
             }
         }
         _ => {
-            for px in buf.chunks_exact_mut(4) {
-                px.copy_from_slice(&bg);
+            let a = x0 * 4;
+            let b = x1 * 4;
+            for y in 0..sh {
+                let row = y * stride;
+                for px in buf[row + a..row + b].chunks_exact_mut(4) {
+                    px.copy_from_slice(&bg);
+                }
             }
         }
     }
@@ -497,12 +522,11 @@ pub fn draw_peel(
         c[2] = (paper[2] * s).min(255.0) as u8;
     }
 
-    let prof = std::env::var_os("SUMIRE_T").is_some();
+    static PEEL_PROF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let prof = *PEEL_PROF.get_or_init(|| std::env::var_os("SUMIRE_T").is_some());
     let t0 = std::time::Instant::now();
     let buf = surface.pixels_mut();
     let stride = swz * 4;
-    // 1) 底层：邻页铺满整屏（同尺寸 memcpy；无邻页填主题底色）
-    fill_base(buf, swz, shz, next, bg_premul);
     let t1 = std::time::Instant::now();
 
     let cw = cur.w as usize;
@@ -521,6 +545,12 @@ pub fn draw_peel(
     };
     let s0c = s0.clamp(0, swz as i64) as usize;
     let s1c = s1.clamp(0, swz as i64) as usize;
+    // 1) 底层只铺「会被揭开」的列：下一页从右揭 → 填 [s1c, sw)（折线右侧）；上一页从左揭 → 填 [0, s0c)。
+    if next_dir {
+        fill_base_cols(buf, swz, shz, s1c, swz, next, bg_premul);
+    } else {
+        fill_base_cols(buf, swz, shz, 0, s0c, next, bg_premul);
+    }
 
     // 某列像素的圆柱带色：u=0 靠静态页（纸白）→ u=1 外缘（深灰）
     let band_rgb = |x: usize| -> [u8; 3] {

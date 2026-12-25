@@ -242,19 +242,12 @@ pub(crate) fn file_key(p: &Path) -> String {
     }
 }
 
-/// 封面缓存文件名。
-///
-/// 书库内的书沿用「文件名」这一旧命名，已有的 covers 缓存不会失效；
-/// 外部引用的书带一个路径摘要，避免和书库里同名的书互相覆盖封面。
-fn cover_name(p: &Path) -> String {
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_default();
-    if p.starts_with(books_dir()) {
-        name
+/// 去掉 EPUB 书名的 `.epub` 后缀（只用于旧缓存迁移时猜旧文件名，新缓存不再使用书名）。
+fn strip_epub_ext(name: &str) -> &str {
+    if name.len() >= 5 && name[name.len() - 5..].eq_ignore_ascii_case(".epub") {
+        &name[..name.len() - 5]
     } else {
-        format!("{name}-{:08x}", path_hash(p))
+        name
     }
 }
 
@@ -267,48 +260,213 @@ fn path_hash(p: &Path) -> u32 {
     h
 }
 
-/// 自定义封面文件位置：放在数据目录的 covers 下，按书命名。
+/// 64 位路径摘要：封面索引表只存摘要，不存长书名 / 奇怪符号。
+fn path_key64(p: &Path) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in p.to_string_lossy().as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+struct CoverIndex {
+    map: HashMap<String, u32>,
+    next: u32,
+    loaded: bool,
+}
+
+fn cover_index_state() -> &'static std::sync::Mutex<CoverIndex> {
+    static STATE: std::sync::OnceLock<std::sync::Mutex<CoverIndex>> = std::sync::OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(CoverIndex {
+            map: HashMap::new(),
+            next: 1,
+            loaded: false,
+        })
+    })
+}
+
+fn cover_index_path() -> PathBuf {
+    crate::settings::covers_dir().join("index.txt")
+}
+
+/// 取（或分配）一本书的封面索引号：封面文件统一叫 `<索引>.webp`。
+///
+/// 不再用书名当缓存名：超长书名、emoji/标点/保留字符、重名目录下的外部书都只对应
+/// 一个纯数字索引，真实路径只以 64 位摘要形式存在 `covers/index.txt` 里。
+fn cover_index_of(p: &Path) -> u32 {
+    let mut g = cover_index_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if !g.loaded {
+        g.loaded = true;
+        if let Ok(txt) = fs::read_to_string(cover_index_path()) {
+            for line in txt.lines() {
+                let Some((idx, key)) = line.split_once('\t') else { continue };
+                if let (Ok(i), false) = (idx.trim().parse::<u32>(), key.is_empty()) {
+                    g.map.insert(key.trim().to_string(), i);
+                    if i >= g.next {
+                        g.next = i + 1;
+                    }
+                }
+            }
+        }
+    }
+    let key = path_key64(p);
+    if let Some(&idx) = g.map.get(&key) {
+        return idx;
+    }
+    let idx = g.next.max(1);
+    g.next = idx + 1;
+    g.map.insert(key.clone(), idx);
+    let dir = crate::settings::covers_dir();
+    let _ = fs::create_dir_all(&dir);
+    if let Ok(mut f) = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(cover_index_path())
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{idx}\t{key}");
+    }
+    idx
+}
+
+/// 封面缓存文件名：纯索引 `<数字>.webp`（不暴露书名、不会有双重后缀）。
+fn cover_file_name(p: &Path) -> String {
+    format!("{}.webp", cover_index_of(p))
+}
+
+/// 封面缓存文件位置：数据目录 `covers/<索引>.webp`。
 pub fn cover_file(p: &Path) -> PathBuf {
-    crate::settings::covers_dir().join(cover_name(p))
+    crate::settings::covers_dir().join(cover_file_name(p))
 }
 
 /// 自定义封面的标记文件（和封面缓存同目录）：带这个标记的封面是用户自己设的，
 /// 封面缓存升级时不能当垃圾清掉。
 fn cover_custom_mark(p: &Path) -> PathBuf {
-    crate::settings::covers_dir().join(format!("{}.custom", cover_name(p)))
+    crate::settings::covers_dir().join(format!("{}.custom", cover_file_name(p)))
 }
 
-/// 封面缓存版本：v2 起母版按原图比例完整保存（不再按 2:3 裁切）。
-/// 老缓存（2:3 裁切过的）在首次启动时直接删掉重新从 EPUB 提取；自定义封面保留。
-const COVER_CACHE_VER: &str = ".cover-v2";
+/// 封面缓存版本：v5 起统一为 `<索引>.webp`（真实路径只映射在 `index.txt`）。
+const COVER_CACHE_VER: &str = ".cover-v5";
+const COVER_CACHE_V4: &str = ".cover-v4";
 
+fn is_indexed_cover_name(name: &str) -> bool {
+    let stem = name
+        .strip_suffix(".webp.custom")
+        .or_else(|| name.strip_suffix(".webp"));
+    matches!(stem, Some(s) if !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+}
+
+fn move_cover_file(from: &Path, to: &Path) {
+    if from == to || !from.exists() {
+        return;
+    }
+    if to.exists() {
+        let _ = fs::remove_file(from);
+        return;
+    }
+    if fs::rename(from, to).is_err() {
+        if let Ok(bytes) = fs::read(from) {
+            if fs::write(to, bytes).is_ok() {
+                let _ = fs::remove_file(from);
+            }
+        }
+    }
+}
+
+/// 启动时迁移旧封面缓存到索引命名：
+/// 已知书籍（books/ 下的 EPUB + refs.txt 的外部引用）按旧命名规则找到原封面 / 自定义标记，
+/// 改名为 `<索引>.webp`；其余残留的旧文件（含 `.epub.webp` / 超长书名文件）一并清掉。
 pub fn migrate_cover_cache() {
     let dir = crate::settings::covers_dir();
+    let _ = fs::create_dir_all(&dir);
     let marker = dir.join(COVER_CACHE_VER);
     if marker.exists() {
         return;
     }
-    if let Ok(rd) = fs::read_dir(&dir) {
+    let mut paths: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = fs::read_dir(books_dir()) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.is_dir() {
-                continue;
+            if p.is_file()
+                && p.extension()
+                    .and_then(|x| x.to_str())
+                    .is_some_and(|x| x.eq_ignore_ascii_case("epub"))
+            {
+                paths.push(p);
             }
-            let name = e.file_name().to_string_lossy().to_string();
-            if name == COVER_CACHE_VER || name.ends_with(".custom") {
-                continue;
-            }
-            // 用户自定义封面：同名 .custom 标记存在就不动
-            let mut mark = p.clone().into_os_string();
-            mark.push(".custom");
-            if PathBuf::from(mark).exists() {
-                continue;
-            }
-            let _ = fs::remove_file(&p);
         }
     }
-    let _ = fs::create_dir_all(&dir);
-    let _ = fs::write(&marker, b"2");
+    for (_, p) in read_refs() {
+        if !paths.iter().any(|q| q == &p) {
+            paths.push(p);
+        }
+    }
+    for p in &paths {
+        let raw = p
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_default();
+        let stem = strip_epub_ext(&raw);
+        let stem = if stem.is_empty() { raw.as_str() } else { stem };
+        let h = path_hash(p);
+        let mut bases: Vec<String> = Vec::new();
+        if p.starts_with(books_dir()) {
+            bases.push(stem.to_string());
+            if raw != stem {
+                bases.push(raw.to_string());
+            }
+        } else {
+            bases.push(format!("{stem}-{h:08x}"));
+            bases.push(format!("{raw}-{h:08x}"));
+            bases.push(raw.clone());
+        }
+        let idx = cover_index_of(p);
+        let target = dir.join(format!("{idx}.webp"));
+        let target_custom = dir.join(format!("{idx}.webp.custom"));
+        if !target.exists() {
+            for b in &bases {
+                let cand = dir.join(format!("{b}.webp"));
+                if cand.exists() {
+                    move_cover_file(&cand, &target);
+                    break;
+                }
+                let legacy = dir.join(b);
+                if legacy.exists() {
+                    move_cover_file(&legacy, &target);
+                    break;
+                }
+            }
+        }
+        if !target_custom.exists() {
+            for b in &bases {
+                for cand in [format!("{b}.webp.custom"), format!("{b}.custom")] {
+                    let c = dir.join(&cand);
+                    if c.exists() {
+                        move_cover_file(&c, &target_custom);
+                        break;
+                    }
+                }
+                if target_custom.exists() {
+                    break;
+                }
+            }
+        }
+    }
+    if let Ok(rd) = fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name == "index.txt" || name.starts_with(".cover-") || is_indexed_cover_name(&name) {
+                continue;
+            }
+            let _ = fs::remove_file(e.path());
+        }
+    }
+    let _ = fs::remove_file(dir.join(COVER_CACHE_V4));
+    let _ = fs::write(&marker, b"5");
 }
 
 /// 把一本书的封面转成母版尺寸的 WebP 存进 covers 目录；真的写入了新文件才返回 true。
@@ -618,15 +776,26 @@ impl Library {
     /// 顶层条目 `(是否文件夹, 下标)`：文件夹为 folders 下标，书为 entries 下标。
     /// 顺序完全按 `top`（文件夹与书可混排）。
     pub fn top_items(&self) -> Vec<(bool, usize)> {
-        let mut out = Vec::new();
+        let fmap: HashMap<&str, usize> = self
+            .folders
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (f.name.as_str(), i))
+            .collect();
+        let bmap: HashMap<&Path, usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.path.as_path(), i))
+            .collect();
+        let mut out = Vec::with_capacity(self.top.len());
         for tok in &self.top {
             if let Some(name) = tok.strip_prefix("F:") {
-                if let Some(fi) = self.folders.iter().position(|f| f.name == name) {
+                if let Some(&fi) = fmap.get(name) {
                     out.push((true, fi));
                 }
             } else if let Some(p) = tok.strip_prefix("B:") {
-                let pb = PathBuf::from(p);
-                if let Some(ei) = self.entries.iter().position(|e| e.path == pb) {
+                if let Some(&ei) = bmap.get(Path::new(p)) {
                     out.push((false, ei));
                 }
             }
@@ -705,11 +874,57 @@ impl Library {
     /// 不改主书架的排序模式。
     pub fn folder_entries_sorted(&self, fname: &str) -> Vec<Entry> {
         let Some(f) = self.folders.iter().find(|f| f.name == fname) else { return Vec::new() };
-        let mut v: Vec<Entry> = f.paths.iter().filter_map(|p| self.entry_of(p)).cloned().collect();
+        let by: HashMap<&Path, usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.path.as_path(), i))
+            .collect();
+        let mut v: Vec<Entry> = f
+            .paths
+            .iter()
+            .filter_map(|p| by.get(p.as_path()).map(|&i| self.entries[i].clone()))
+            .collect();
         if !f.custom {
             Self::sort_entries_by(&mut v, self.sort);
         }
         v
+    }
+
+    /// 主书架文件夹格只需要前几本封面和总数：一次哈希定位 + 只克隆前 `limit` 本，
+    /// 不再每帧把整个文件夹的 Entry（含字符串）全量克隆排序。
+    pub fn folder_preview_sorted(&self, fname: &str, limit: usize) -> (usize, Vec<Entry>) {
+        let Some(f) = self.folders.iter().find(|f| f.name == fname) else { return (0, Vec::new()) };
+        let by: HashMap<&Path, usize> = self
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.path.as_path(), i))
+            .collect();
+        let mut refs: Vec<&Entry> = f
+            .paths
+            .iter()
+            .filter_map(|p| by.get(p.as_path()).map(|&i| &self.entries[i]))
+            .collect();
+        if !f.custom {
+            Self::sort_entry_refs(&mut refs, self.sort);
+        }
+        let n = refs.len();
+        (n, refs.into_iter().take(limit).cloned().collect())
+    }
+
+    fn sort_entry_refs(v: &mut Vec<&Entry>, sort: SortMode) {
+        match sort {
+            SortMode::Recent => v.sort_by(|a, b| {
+                b.last
+                    .cmp(&a.last)
+                    .then_with(|| b.added.cmp(&a.added))
+                    .then_with(|| a.title.cmp(&b.title))
+            }),
+            SortMode::Title => v.sort_by(|a, b| a.title.to_lowercase().cmp(&b.title.to_lowercase())),
+            SortMode::Added => v.sort_by(|a, b| b.added.cmp(&a.added)),
+            SortMode::Manual => v.sort_by(|a, b| a.order.cmp(&b.order)),
+        }
     }
 
     /// 文件夹改名：去空格、限 10 字、不允许与其它文件夹重名。成功返回新名字。
@@ -835,10 +1050,17 @@ impl Library {
             // 最近阅读模式下叠加的手动顺序让位于最新阅读：主书架与文件夹内都重新按最近阅读排，
             // 含这本书的文件夹也按内部最新阅读时间参与顶层重排。
             self.custom = false;
+            let mut folders_changed = false;
             for f in &mut self.folders {
-                f.custom = false;
+                if f.custom {
+                    f.custom = false;
+                    folders_changed = true;
+                }
             }
-            write_folders(&self.folders);
+            // 没有文件夹带手动顺序时不再每次开书都同步重写 folders.txt（冷启动磁盘 I/O 更少）。
+            if folders_changed {
+                write_folders(&self.folders);
+            }
             self.sort_entries();
             self.rebuild_recent_top();
         }

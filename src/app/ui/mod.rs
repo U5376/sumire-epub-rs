@@ -7,11 +7,13 @@
 //! - `import.rs` 导入页（智能导书 / 手机目录）
 
 mod import;
+pub(crate) mod cover;
 pub(crate) mod reader;
 mod settings;
 mod shelf;
 
 /// 供 `--uitest` harness 复用真实网格几何（避免测试里硬编码旧几何）。
+#[cfg(not(target_os = "android"))]
 pub(crate) use shelf::shelf_grid;
 
 use crate::app::{App, View};
@@ -24,6 +26,8 @@ pub const SHELF_BLUE: Color = Color::rgb(0x65, 0xA7, 0xFF);
 pub const TOP_H: f32 = 56.0;
 pub const NAV_H: f32 = 56.0;
 pub const ACCENT: Color = Color::rgb(0x65, 0xA7, 0xFF);
+/// 界面缩放缓应用防抖（秒）：连续点步进器只累计数值，空闲这么久才真正换 scale。
+const UI_SCALE_DEBOUNCE: f64 = 0.08;
 
 /// 控件 id：字符串 + 序号做 FNV 混合（非 0）。
 pub fn wid(s: &str, k: i64) -> u64 {
@@ -41,10 +45,18 @@ pub fn wid(s: &str, k: i64) -> u64 {
     }
 }
 
-/// 缓动：三次缓出。
+/// 缓动：三次缓出（跟手松手 / 仿真剥页用，起步快、收尾慢）。
 pub fn ease_out(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
     1.0 - (1.0 - t).powi(3)
+}
+
+/// 缓动：smoothstep（点击翻页从静止起步用）。
+/// 三次缓出在 t=0 的斜率是 3，点击翻页第一帧就会跳掉约五分之一屏，看着不如拖动顺；
+/// smoothstep 起步和收尾速度都为 0，整段位移均匀加速再减速。
+pub fn ease_smooth(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
 }
 
 /// 非线性被压：`approach(cur, target, step)`。
@@ -226,6 +238,14 @@ impl App {
 
     /// 每帧开头推进动画与后台轮询。
     pub fn ui_tick(&mut self, now: f64) {
+        // 界面缩放防抖到期：一次性应用最终 scale（换 scale 会让整页字形缓存全部失效重栅格化）。
+        if self.ui_scale_pending.is_some() && now - self.ui_scale_pending_at >= UI_SCALE_DEBOUNCE {
+            self.apply_pending_ui_scale();
+        }
+        // 先把后台已渲染好的本页 / 邻页收进缓存、把邻章预载装上，
+        // 这样同一帧里的点按 / 拖动翻页就能直接命中，不会等 paint 末尾才收而退回同步现画。
+        self.collect_prefetched();
+        let _ = self.poll_chapter_preloads();
         let dt = if self.input.dt > 0.0 { self.input.dt } else { 0.016 };
         // 无标题栏：按住左键 0.35s 不动 → 进入系统拖动窗口（长按拖动可移动窗口）
         if let Some((t0, _, _)) = self.borderless_hold {
@@ -365,7 +385,7 @@ impl App {
         }
         // 点按翻页动画结束
         if let Some(t) = &self.turn {
-            if now - t.t0 >= t.dur {
+            if t.neighbor.is_some() && now - t.t0 >= t.dur {
                 let dir = t.dir;
                 self.turn = None;
                 self.apply_turn(dir);
@@ -463,6 +483,8 @@ impl App {
                         }
                     }
                     let cell = pr.cell;
+                    self.shelf_drag_dwell = 0.0;
+                    self.shelf_drag_dwell_key = None;
                     self.shelf_drag = Some(crate::app::ShelfDrag {
                         path: pr.path,
                         folder: pr.folder,
@@ -472,6 +494,8 @@ impl App {
                         h: cell.h,
                         x: cell.x,
                         y: cell.y,
+                        start_x: cell.x,
+                        start_y: cell.y,
                         moved: false,
                         start: now,
                     });
@@ -490,9 +514,44 @@ impl App {
         }
     }
 
+    /// 设置页 / 阅读设置面板当前应显示的界面缩放值（连续点 +/− 时先显示待应用值）。
+    pub fn ui_scale_shown(&self) -> f32 {
+        self.ui_scale_pending
+            .unwrap_or(self.settings.ui_scale)
+            .clamp(crate::settings::UI_SCALE_MIN, crate::settings::UI_SCALE_MAX)
+    }
+
+    pub fn queue_ui_scale(&mut self, nv: f32) {
+        let nv = nv.clamp(crate::settings::UI_SCALE_MIN, crate::settings::UI_SCALE_MAX);
+        self.ui_scale_pending = Some(nv);
+        self.ui_scale_pending_at = self.time;
+        self.redraw();
+    }
+
+    /// 把防抖后的界面缩放真正落到设置并保存；返回是否改了 scale。
+    pub fn apply_pending_ui_scale(&mut self) -> bool {
+        let Some(nv) = self.ui_scale_pending.take() else {
+            return false;
+        };
+        let nv = nv.clamp(crate::settings::UI_SCALE_MIN, crate::settings::UI_SCALE_MAX);
+        if (nv - self.settings.ui_scale).abs() > 1e-4 {
+            self.settings.ui_scale = nv;
+            self.queue_settings_save();
+            self.redraw();
+            true
+        } else {
+            false
+        }
+    }
+
     /// 是否还需要下一帧（驱动动画 / 轮询）。
     pub fn needs_frame(&self) -> bool {
         if self.typo_dirty {
+            return true;
+        }
+        // 封面后台解码：窗口缩放防抖期需要连续帧重排；解码结果到货不再直接驱动 60fps，
+        // 改由 about_to_wait 限频重绘（~50ms 一次），避免书架首屏/切页时后台解码把整屏重绘拉满。
+        if self.covers_visible() && self.covers_resizing() {
             return true;
         }
         if (self.bars_t - if self.bars_shown { 1.0 } else { 0.0 }).abs() > 0.002 {
@@ -536,12 +595,15 @@ impl App {
         if self
             .drag_turn
             .as_ref()
-            .is_some_and(|d| d.release.is_some())
+            .is_some_and(|d| d.release.is_some() || d.neighbor.is_none())
         {
             return true;
         }
         if let Some((_, t)) = &self.toast {
-            if self.time - *t < 2.0 {
+            // 只在淡入（0~0.15s）和淡出（1.55~1.9s）阶段连续补帧；
+            // 中间 1.4s 完全不透明保持静止，不再 60fps 重绘整屏（由 about_to_wait 定时唤醒开始淡出）。
+            let e = self.time - *t;
+            if e < 0.15 || (e > 1.55 && e < 2.0) {
                 return true;
             }
         }
@@ -550,8 +612,10 @@ impl App {
                 return true;
             }
         }
-        if let Some((_, t)) = &self.zoom {
-            if self.time - *t < 0.22 {
+        // 按住画布期间（长按图片放大 / 长按选词）必须持续补帧，否则静止按住时没有输入事件，
+        // 长按计时永远不会触发（旧 egui 用 request_repaint_after(30ms) 解决）。
+        if let Some(pr) = &self.press {
+            if self.time - pr.t0 < 0.45 {
                 return true;
             }
         }
@@ -568,9 +632,13 @@ impl App {
                 return true;
             }
         }
-        if let Some(r) = &self.renderer {
-            if r.img_busy() {
-                return true;
+        // 只有「当前页还在等图」时才需要持续补帧；阅读器给邻页预载插图、
+        // 返回书架/我的之后仍留在后台跑的任务，不应该驱动整屏 60fps 重绘。
+        if self.reading && self.canvas_missing.is_some() {
+            if let Some(r) = &self.renderer {
+                if r.img_busy() {
+                    return true;
+                }
             }
         }
         false
@@ -647,6 +715,15 @@ impl App {
                 self.view = View::Shelf;
                 self.shelf_tap_guard = self.time + 0.38;
                 self.import = None;
+                // 详情 → 导入页返回书架：清掉残留的勾选与操作顶栏状态。
+                self.shelf_edit = false;
+                self.shelf_sel.clear();
+                self.shelf_folder_sel = None;
+                self.folder_edit = false;
+                self.shelf_press = None;
+                self.shelf_drag = None;
+                self.drag_slots.clear();
+                self.shelf_lp_done = false;
             }
             View::Settings => {
                 if self.settings_sub != 0 {
@@ -682,11 +759,10 @@ impl App {
                     self.folder_rename = None;
                     self.folder_rename_focus = false;
                 } else if self.folder_edit {
-                    self.folder_edit = false;
-                    self.shelf_sel.clear();
+                    // 选择操作栏只由顶栏 ✓ 解除，返回键不退出。
                 } else {
                     self.view = View::Shelf;
-                    self.shelf_tap_guard = self.time + 0.38;
+                    self.shelf_tap_guard = self.time + 0.20;
                     self.folder_scroll = 0.0;
                     self.folder_over = 0.0;
                     self.folder_over_anim = false;
@@ -696,13 +772,12 @@ impl App {
             }
             View::Shelf => {
                 if self.shelf_edit {
-                    self.shelf_edit = false;
-                    self.shelf_sel.clear();
-                    self.shelf_folder_sel = None;
+                    // 选择操作栏只由顶栏 ✓ 解除，返回键不退出。
                 } else if self.shelf_tab == 1 {
                     self.shelf_tab = 0;
                     self.shelf_scroll = 0.0;
                     self.shelf_scroll_target = 0.0;
+                    self.redraw();
                 } else {
                     // 主书架根页面按 Home / Esc / 返回：第一次提示，2 秒内再按一次才退出程序；
                     // 两次之间留 0.25s 抖动保护，避免按键连发 / 误触直接关掉程序。

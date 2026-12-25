@@ -23,6 +23,11 @@ pub mod perm;
 #[cfg(target_os = "android")]
 pub mod clip;
 
+/// 桌面系统剪贴板（Windows 走 Win32，其他桌面平台返回 false / None 走应用内兜底）。
+#[cfg(not(target_os = "android"))]
+#[path = "sysclip.rs"]
+pub mod sysclip;
+
 /// Android 状态信息：阅读页页脚的时间与电量（走 JNI，带缓存）。
 #[cfg(target_os = "android")]
 pub mod status;
