@@ -2666,7 +2666,7 @@ fn uitest(out: &str, book: Option<String>) {
     sim.check("shelf_longpress_edit", sim.app.shelf_edit, "");
     sim.frame(Some("u22_shelf_edit.png"));
     if sim.app.shelf_edit {
-        // 编辑态点「详情」（顶栏最右 48dp，i=2）→ iReader 书籍详情浮窗（压在书架上、外部压暗）
+        // 编辑态点「详情」（顶栏最右 48dp，i=2）→ 参考阅读器书籍详情浮窗（压在书架上、外部压暗）
         sim.tap(412.0 - 4.0 - 96.0 - 24.0, 28.0); // 「详情」是右侧三个图标里最左那个
         sim.idle(2);
         sim.check(

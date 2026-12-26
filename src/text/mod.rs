@@ -40,7 +40,7 @@ pub const RULE_PH: char = '\u{FFFD}';
 /// 弹注锚点（`a[epub:type=noteref]` / zy-footnote 图标）与折叠标签摘要。
 pub const NOTEREF_START: char = '\u{E000}';
 pub const NOTEREF_END: char = '\u{E001}';
-/// 普通超链接（`<a href>`）内容起止标记：渲染端按 iReader 样式上蓝字 + 下划线。
+/// 普通超链接（`<a href>`）内容起止标记：渲染端按 参考阅读器样式上蓝字 + 下划线。
 pub const LINK_START: char = '\u{E002}';
 pub const LINK_END: char = '\u{E003}';
 /// 标记序号编码起始码位（私有区，剥离前不参与排版）。

@@ -13,7 +13,7 @@ use crate::text::{self, IMG_MARK};
 pub use crate::text::ReaderView;
 
 /// 默认左右页边距（逻辑像素）。文本到页边的距离是排版属性，取固定值：
-/// iReader 的 `Padding` + `Margin` 是按设备屏幕宽度归一化的（phone35 0.18、
+/// 参考阅读器的 `Padding` + `Margin` 是按设备屏幕宽度归一化的（phone35 0.18、
 /// pad70 0.27、pad100 0.32），照搬到桌面窗口后正文会越宽越窄。
 pub const PAD_X: f32 = 26.0;
 /// 默认上下页边距（逻辑像素，页眉页脚文字带画在画布边缘）。
@@ -1540,7 +1540,7 @@ impl Reader {
         // 命中失败时不算长按，后续拖动 / 轻点照常按手势处理。
         let off = self.hit_at(x, y)?;
         self.press.as_mut()?.long = true;
-        // 长按直接选中所在段落（iReader 式一步到位），随后由界面弹出划线笔记浮窗。
+        // 长按直接选中所在段落（参考阅读器式一步到位），随后由界面弹出划线笔记浮窗。
         let (a, b) = selection::para_at(&self.view.text, off);
         let (a, b) = selection::trim_line_lead(&self.view.text, a, b);
         self.anchor = Some(a);
@@ -3508,138 +3508,6 @@ mod tests {
         }
     }
 
-
-    /// 临时探针：直接量 iReader 7.4 截图里每一行正文的墨迹左右缘，
-    /// 看行尾放不下的标点是否整字落到下一行、各行右缘是否齐平。
-    #[test]
-    #[ignore]
-    fn probe_screenshot_lines() {
-        for name in [
-            "MuMu12-20261220-050218.png",
-            "MuMu12-20261220-050224.png",
-            "MuMu12-20261220-050232.png",
-        ] {
-            let path = format!("ireader7.4 截图参考/{name}");
-            let img = match image::open(&path) {
-                Ok(v) => v.to_rgba8(),
-                Err(e) => {
-                    println!("{name}: open failed {e}");
-                    continue;
-                }
-            };
-            let (iw, ih) = img.dimensions();
-            let dark = |x: u32, y: u32| {
-                let p = img.get_pixel(x, y);
-                let l = (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000;
-                l < 150
-            };
-            let mut rows = Vec::new();
-            let mut y = 0u32;
-            while y < ih {
-                let mut n = 0u32;
-                for x in 0..iw {
-                    if dark(x, y) {
-                        n += 1;
-                    }
-                }
-                rows.push(n);
-                y += 1;
-            }
-            let mut i = 0usize;
-            let mut bands = Vec::new();
-            while i < rows.len() {
-                if rows[i] > 0 {
-                    let s = i;
-                    let mut e = i;
-                    while e + 1 < rows.len() && (rows[e + 1] > 0 || (e + 6 < rows.len() && rows[e + 1..(e + 7).min(rows.len())].iter().any(|&v| v > 0))) {
-                        e += 1;
-                    }
-                    bands.push((s, e));
-                    i = e + 1;
-                } else {
-                    i += 1;
-                }
-            }
-            println!("== {name} {iw}x{ih} bands={}", bands.len());
-            let mut shown = 0;
-            for (s, e) in bands {
-                if e - s < 8 {
-                    continue;
-                }
-                let mut l = None::<u32>;
-                let mut r = None::<u32>;
-                for y in s..=e {
-                    for x in 0..iw {
-                        if dark(x, y as u32) {
-                            l = Some(l.map_or(x, |v| v.min(x)));
-                            r = Some(r.map_or(x, |v| v.max(x)));
-                        }
-                    }
-                }
-                let (l, r) = (l.unwrap_or(0), r.unwrap_or(0));
-                let col = |x: u32| (s..=e).filter(|&y| dark(x, y as u32)).count();
-                let mut cl = Vec::new();
-                let mut x = l;
-                while x <= r {
-                    if col(x) > 0 {
-                        let cs = x;
-                        while x <= r && col(x) > 0 {
-                            x += 1;
-                        }
-                        cl.push((cs, x - 1));
-                    } else {
-                        x += 1;
-                    }
-                }
-                let mut desc = Vec::new();
-                for k in 0..3 {
-                    let item = if k == 2 { cl.first().copied() } else { cl.iter().rev().nth(k).copied() };
-                    if let Some((cs, ce)) = item {
-                        let mut top = e;
-                        let mut bot = s;
-                        for y in s..=e {
-                            for x in cs..=ce {
-                                if dark(x, y as u32) {
-                                    top = top.min(y);
-                                    bot = bot.max(y);
-                                }
-                            }
-                        }
-                        let gap = if k == 0 {
-                            cl.iter()
-                                .rev()
-                                .nth(1)
-                                .map(|p| cs.saturating_sub(p.1 + 1))
-                                .unwrap_or(cs.saturating_sub(l))
-                        } else {
-                            0
-                        };
-                        desc.push(format!(
-                            "{}={:3}..{:3} w={:2} rows={:2}..{:2} gap={:2}",
-                            ["last", "prev", "first"][k],
-                            cs,
-                            ce,
-                            ce - cs + 1,
-                            top,
-                            bot,
-                            gap
-                        ));
-                    }
-                }
-                println!(
-                    "  y={:4}..{:4} ink={:3}..{:3} n={:2} | {}",
-                    s,
-                    e,
-                    l,
-                    r,
-                    cl.len(),
-                    desc.join("  ")
-                );
-                let _ = &mut shown;
-            }
-        }
-    }
-
     /// 段内自动换行的行，渲染出来的墨迹右缘必须都压在右边距上。
     /// 有《》的行与没有的行不许差半格（两端对齐 + 行尾标点右挂的实际效果）。
     #[test]
@@ -3732,87 +3600,6 @@ mod tests {
         println!("核对 {checked} 行，右缘最大偏差 {worst:.2}px");
     }
 
-    /// 临时探针：把含句号的正文按行排版渲染，逐行量墨迹右缘，看行尾标点是否越界。
-    #[test]
-    #[ignore]
-    fn probe_line_end_ink() {
-        let db = crate::platform::font_db();
-        let fonts = glyph::load(std::sync::Arc::new(db), 19.0 * 96.0 / 72.0, None, None)
-            .expect("fonts");
-        let mut rend = crate::render::Renderer::new(fonts);
-        let styles = rend.build_styles(19.0);
-        let em = styles.get("base").map(|m| m.px).unwrap_or(25.0);
-        let (w, pad_x) = (600.0f32, 26.0f32);
-        let mut src = String::new();
-        for i in 15..26 {
-            src.push_str(&format!("<p>{}</p>", format!("{}。{}", "天".repeat(i), "地".repeat(40))));
-        }
-        let view = text::build_reader_view(&src);
-        let boxes = boxes_for(&view, w, pad_x, 800.0, em, &HashMap::new());
-        let ranges = ranges_for(&view);
-        let engine = LayoutEngine::from_arc(styles.clone());
-        let layout = engine.layout(
-            &view.text,
-            &boxes,
-            &ranges,
-            w,
-            "base",
-            "rt",
-            RUBY_GAP,
-            pad_x,
-            0.0,
-            1.0,
-            1.0,
-            &view.emph,
-        );
-        let theme = crate::render::theme::get(0);
-        let bg = theme.bg;
-        let right = w - pad_x;
-        println!("em={em:.2} limit={right}");
-        for (li, line) in layout.lines.iter().enumerate() {
-            if line.cells.is_empty() {
-                continue;
-            }
-            let scroll = line.y_top - 10.0;
-            let fr = crate::render::Frame {
-                layout: &layout,
-                view: &view,
-                theme,
-                width: 600,
-                height: 200,
-                scroll,
-                selection: None,
-                page: Some((li, li)),
-                scale: 1.0,
-                highlights: &[],
-            };
-            let pm = rend.render(&fr, &|_| None);
-            let mut ink_right: Option<f32> = None;
-            for y in 0..pm.height() {
-                for x in 0..pm.width() {
-                    if let Some(p) = pm.pixel(x, y) {
-                        let d = (p.red() as i32 - bg[0] as i32)
-                            .abs()
-                            .max((p.green() as i32 - bg[1] as i32).abs())
-                            .max((p.blue() as i32 - bg[2] as i32).abs());
-                        if d > 32 {
-                            ink_right = Some(ink_right.map_or(x as f32, |v| v.max(x as f32)));
-                        }
-                    }
-                }
-            }
-            let last = line.cells.last().unwrap();
-            println!(
-                "L{li:2} end={:6.2} limit={:6.2} stretch={:5.2} ink={:?} dev={:?} last={:?}",
-                last.x + last.width,
-                right,
-                last.stretch,
-                ink_right,
-                ink_right.map(|v| v - right),
-                last.text.chars().last()
-            );
-        }
-    }
     /// 长按期间手指轻微抖动（不超过容差）不能打断长按判定。
     #[test]
     fn long_press_survives_jitter() {

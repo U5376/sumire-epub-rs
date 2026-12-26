@@ -177,7 +177,7 @@ impl App {
                     let src = ui.fit_text(&src, name_w, 12.0, false);
                     ui.text_left(&src, 50.0, rr.y + 43.0, 12.0, st.dim, false);
                     ui.fill_rect(Rect::new(50.0, rr.bottom() - 0.5, w - 50.0, 0.5), st.line);
-                    // 详情位置条跳转定位：蓝框标出这本书（iReader 7.4 样式）
+                    // 详情位置条跳转定位：蓝框标出这本书（参考阅读器样式）
                     if imp.highlight.as_ref().is_some_and(|p| p == &f.path) {
                         let br = Rect::new(6.0, rr.y + 3.0, w - 12.0, row_h - 6.0);
                         ui.fill_round_rect(br, 4.0, Color::rgba(101, 167, 255, 28));

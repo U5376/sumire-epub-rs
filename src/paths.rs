@@ -43,7 +43,7 @@ pub fn android_external_root() -> Option<PathBuf> {
     None
 }
 
-/// Android 公共可见根目录：`/storage/emulated/0/sumire-epub-rs`（和 iReaderOversea 一样
+/// Android 公共可见根目录：`/storage/emulated/0/sumire-epub-rs`（和同类海外阅读器一样
 /// 直接放在 SD 卡根目录，文件管理器里能看到、能直接打开、能往里放字体）。
 ///
 /// 往里建目录需要「所有文件访问」权限；没授权时 `create_dir_all` 会失败，这里返回 `None`，

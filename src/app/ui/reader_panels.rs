@@ -1,4 +1,4 @@
-//! 阅读页的浮层与整屏页：总绘制入口、底部设置面板（按 iReader 三页：亮度主题 /
+//! 阅读页的浮层与整屏页：总绘制入口、底部设置面板（按 参考阅读器三页：亮度主题 /
 //! 字号排版 / 翻页操作，展开时盖住底栏两行）、目录抽屉（目录/书签/笔记，目录带层级
 //! 折叠）、整屏搜索、划线笔记浮窗。
 
@@ -797,7 +797,7 @@ impl App {
         }
     }
 
-    /// 自定义主题子面板（对照 iReader）：日间 / 夜间各 3 个保存槽 + 背景 / 字体色板 +
+    /// 自定义主题子面板（对照 参考阅读器）：日间 / 夜间各 3 个保存槽 + 背景 / 字体色板 +
     /// 自选颜色（HSV 色域方块 + 色相条）+ 即时预览（任何改动立刻套到阅读页并重绘，无需再点「应用」）。
     #[allow(clippy::too_many_arguments)]
     fn panel_theme_edit(&mut self, ui: &mut Ui, base: Rect, live: bool, fg: Color, dim: Color, faint: Color, hover: Color, w: f32, left: f32, right: f32) {
@@ -1262,7 +1262,7 @@ impl App {
     }
 
 // ========================================================================
-    // 侧边目录（iReader 7.4 `WindowUIChapList` 1:1）
+    // 侧边目录（参考阅读器`WindowUIChapList` 1:1）
     // 面板宽 0.8875W（横屏 0.618W）；400ms Decelerate 开合 + 1:1 拖拽；
     // 遮罩 alpha = 露出比例 * 0.7；右侧 5dp 投影；标题 17sp / 作者 12sp；
     // ZYTabView 55dp 三等宽（书签 / 笔记 / 目录，默认目录）+ 全宽 2dp 指示条（250ms 橡皮筋）。
@@ -1494,7 +1494,7 @@ impl App {
         }
     }
 
-    /// 空态图标（iReader 的三个空态位图用矢量占位近似）：w×h 的描边图标 + 下方 14sp 文案。
+    /// 空态图标（参考阅读器的三个空态位图用矢量占位近似）：w×h 的描边图标 + 下方 14sp 文案。
     fn drawer_empty(ui: &mut Ui, body: Rect, w: f32, h: f32, text: &str, icon: u8, glyph: Color, txt: Color) {
         // 垂直居中：图标 (h) + 10 + 文字行高(20) + 10
         let total = h + 10.0 + 20.0 + 10.0;
@@ -1715,7 +1715,7 @@ impl App {
             if !date.is_empty() {
                 ui.text_right(date, rr.right() - pad - 28.0, y + *hgt - 13.0 - 9.0, 13.0, lk.meta, false);
             }
-            // 删除按钮：右上角小 ×（iReader 无此按钮，保留以防误加后无法撤销）
+            // 删除按钮：右上角小 ×（参考阅读器无此按钮，保留以防误加后无法撤销）
             let dr = Rect::new(rr.right() - 40.0, y + 6.0, 28.0, 28.0);
             let dresp = ui.hit(wid("mk_del", i as i64), dr);
             let dc = if dresp.hover { lk.accent } else { lk.hint };

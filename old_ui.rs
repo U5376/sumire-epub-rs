@@ -353,7 +353,7 @@ fn slider_row_pct(
     .inner
 }
 
-/// 橡皮筋阻尼：位移越大越吃力，永远拉不过上限（iReader 式过伸手感）。
+/// 橡皮筋阻尼：位移越大越吃力，永远拉不过上限（参考阅读器式过伸手感）。
 fn rubber(d: f32) -> f32 {
     const CAP: f32 = 120.0;
     let a = d.abs();
@@ -529,7 +529,7 @@ fn magnifier(p: &egui::Painter, tex: egui::TextureId, canvas: Rect, at: Pos2, ac
     );
 }
 
-/// 划线预设色：iReader 7.4 `HighLighter` 里四个标记色的原值
+/// 划线预设色：参考阅读器`HighLighter` 里四个标记色的原值
 /// （橙 `#ff7200` / 绿 `#56bb36` / 蓝 `#42a9f1` / 紫 `#a45fdf`），顺序照原版取色条。
 const HL_PRESETS: [[u8; 3]; 4] = [
     [0xFF, 0x72, 0x00],
@@ -1728,7 +1728,7 @@ impl App {
         }
     }
 
-    /// 页眉页脚（仿 iReader）：左上章节标题，左下页码，右下时间 | 电量。
+    /// 页眉页脚（仿 参考阅读器）：左上章节标题，左下页码，右下时间 | 电量。
     fn page_overlay(&mut self, ctx: &egui::Context, th: theme::Theme) {
         let base = match self.canvas_rect {
             Some(r) => r,
@@ -1908,7 +1908,7 @@ impl App {
         );
     }
 
-    /// 阅读页中央呼出面板（仿 iReader 6.8）：顶栏（返回 + 书名 + 搜索）、
+    /// 阅读页中央呼出面板（仿 参考阅读器）：顶栏（返回 + 书名 + 搜索）、
     /// 底部进度条与四图标工具栏、上滑展开的三页分页设置面板与底部页标签。
     fn reader_bars(&mut self, ctx: &egui::Context, th: theme::Theme) {
         let base = match self.canvas_rect {
@@ -1945,7 +1945,7 @@ impl App {
             ctx.request_repaint();
         }
         let a = (t * 255.0) as u8;
-        // iReader 的菜单底色是中性深灰（#2C2C2C），不是纯黑，正文透出来也不发灰。
+        // 参考阅读器的菜单底色是中性深灰（#2C2C2C），不是纯黑，正文透出来也不发灰。
         let bar = Color32::from_rgba_unmultiplied(44, 44, 44, a);
         let c = BarCols {
             fg: Color32::from_rgba_unmultiplied(255, 255, 255, a),
@@ -2259,7 +2259,7 @@ impl App {
                 // 目录/夜间/设置也一起收起，面板直接落到屏幕底边。三层叠着放，
                 // 菜单会高到屏幕一半，7.4 里也是面板盖住这两行。
                 if panel_t > 0.001 {
-                    // 面板与下方那一行之间的细分隔线，跟 iReader 一致。
+                    // 面板与下方那一行之间的细分隔线，跟 参考阅读器一致。
                     p.line_segment(
                         [
                             pos2(rect.left(), prog_top),
@@ -2537,7 +2537,7 @@ impl App {
                 base.left() + 6.0,
                 (base.right() - size.x - 6.0).max(base.left() + 6.0),
             );
-            // 浮窗挂在进度条正上方（仿 iReader 的 jump 提示）：横向跟着滑钮走，
+            // 浮窗挂在进度条正上方（仿 参考阅读器的 jump 提示）：横向跟着滑钮走，
             // 不做画布水平居中；垂直方向贴着滑条往上让一个间距，拖动时视线不用离开手指。
             let by = (track.top() - size.y - 10.0).max(base.top() + 6.0);
             let pop = Rect::from_min_size(pos2(bx, by), size);
@@ -2834,7 +2834,7 @@ impl App {
         let w = (base.width() - 48.0).clamp(220.0, 420.0);
         let left = base.center().x - w * 0.5 + off;
         let right = left + w;
-        // 三页按 iReader 7.4 的分页顺序排：
+        // 三页按 参考阅读器的分页顺序排：
         // 第一页亮度主题（亮度 + 系统亮度开关 + 色卡 + 显示信息占位），
         // 第二页字号排版（字号字体 + 三档预设 + 自定义入口 + 已存方案），
         // 第三页翻页操作（翻页动画 / 翻页热区 / 上滑返回 / 界面大小）。
@@ -2856,7 +2856,7 @@ impl App {
             )
         };
         let mut act: Option<BarAct> = None;
-        // 选中态统一用蓝色描边：iReader 的色卡高亮就是蓝框，
+        // 选中态统一用蓝色描边：参考阅读器的色卡高亮就是蓝框，
         // 面板强调色是暖橙，画在羊皮纸 / 护眼这类底色上会糊成一片。
         let sel = c.sel;
         if page == 0 {
@@ -3475,7 +3475,7 @@ impl App {
                 }
             }
         }
-        // 行间细分隔线：iReader 的排版面板每行之间压着一条极淡的分隔线，
+        // 行间细分隔线：参考阅读器的排版面板每行之间压着一条极淡的分隔线，
         // 行距收紧后靠它划出行界，比靠堆行间距省高度。
         for k in 1..rows as usize {
             let y = y0 + row_h * k as f32;
@@ -7736,7 +7736,7 @@ impl App {
                 if has_line {
                     self.notes.remove(&key, ch, a, b);
                 } else {
-                    // 与 iReader 一致：划线时先弹窗选颜色/样式，默认沿用上次的选择。
+                    // 与 参考阅读器一致：划线时先弹窗选颜色/样式，默认沿用上次的选择。
                     self.open_note(a, b, String::new(), Some(pos));
                 }
                 self.canvas_key = None;

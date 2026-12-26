@@ -133,7 +133,7 @@ pub fn smart_roots() -> Vec<PathBuf> {
         if let Some(d) = crate::paths::android_external_root() {
             push(d);
         }
-        // 用户可见的公共根目录 `/storage/emulated/0/sumire-epub-rs`（和 iReaderOversea 一样）：
+        // 用户可见的公共根目录 `/storage/emulated/0/sumire-epub-rs`（和同类海外阅读器一样）：
         // 往它的 books/ 里放书也能被扫描到。没授权时这个目录不存在，push 会自动跳过。
         if let Some(d) = crate::paths::android_public_root() {
             push(d.join("books"));
@@ -301,7 +301,7 @@ pub fn sort_found(v: &mut [Found], sort: ImportSort) {
 /// 智能扫描（阻塞，调用方放到后台线程）。
 ///
 /// 安卓优先走系统媒体索引：一次 `ContentResolver` 查询就拿到全部 EPUB，
-/// 不遍历目录、不逐个 stat，这就是「打开就有」的来源（iReader 那类阅读器用的是同一套）。
+/// 不遍历目录、不逐个 stat，这就是「打开就有」的来源（同类阅读器用的是同一套）。
 /// 索引拿不到（没授予存储权限 / 查询失败）才退回白名单目录的限量扫描。
 pub fn scan_smart() -> Vec<Found> {
     let v = scan_smart_raw();

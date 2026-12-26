@@ -1,4 +1,4 @@
-//! 书架：iReader 7.4 式顶栏（纯图标）+ 直角封面网格（默认 3 列、2dp 间距、183:260 封面、
+//! 书架：参考阅读器式顶栏（纯图标）+ 直角封面网格（默认 3 列、2dp 间距、183:260 封面、
 //! 占位书名最多两行、底部进度条）+ 编辑模式（长按 300ms）+ 底部导航（书架 / 我的），
 //! 以及「我的」、书籍详情、移除确认、排序方式这几个整屏页面。
 
@@ -13,13 +13,13 @@ use std::sync::Arc;
 /// 网格四边内边距与横纵间距都强制为 2dp。
 const GRID_PAD: f32 = 2.0;
 const GRID_GAP: f32 = 2.0;
-/// 文件夹页顶部暗色区高度：文件夹名贴在内容区上方（iReader 样式位置），点暗色区其它地方返回书架。
+/// 文件夹页顶部暗色区高度：文件夹名贴在内容区上方（参考阅读器样式位置），点暗色区其它地方返回书架。
 pub(crate) const FOLDER_HEADER_H: f32 = 88.0;
 /// 封面在格子里的留白：左右各 10dp、上 12dp、下 10dp。
 const COVER_SIDE: f32 = 10.0;
 const COVER_TOP: f32 = 12.0;
 const COVER_BOTTOM: f32 = 10.0;
-/// iReader 封面标准比例 183:260。
+/// 参考阅读器封面标准比例 183:260。
 const COVER_RATIO: f32 = 260.0 / 183.0;
 /// 书架内容区底色 `bookshelf_all_bg`。
 const SHELF_BG: Color = Color::rgb(0xFC, 0xFC, 0xFC);
@@ -795,7 +795,7 @@ impl App {
         }
     }
 
-    /// 文件夹格（iReader 7.4 `BookImageFolderView` 样式）：
+    /// 文件夹格（参考阅读器`BookImageFolderView` 样式）：
     /// 封面区域里把文件夹内的书封按 **两列** 排成 2×2 小格（最多显示 4 本，封面等比完整显示不裁剪，
     /// 不足 4 本的空位是白卡片），底部一条 `#98B5E2` 蓝色标签条（随格子等比增高、直角、居中白字）。
     fn draw_folder_cell(&mut self, ui: &mut Ui, name: &str, cell: Rect, g: &ShelfGrid, hi: bool, sel: bool) {
@@ -873,7 +873,7 @@ impl App {
                 }
             }
         }
-        // 底部蓝色标签条（iReader：直角、浅蓝 #98B5E2、白字，随格子高度等比变化）
+        // 底部蓝色标签条（参考阅读器：直角、浅蓝 #98B5E2、白字，随格子高度等比变化）
         let bar = Rect::new(x, y + h - bar_h, w, bar_h);
         ui.fill_rect(bar, Color::rgb(0x98, 0xB5, 0xE2));
         let label = ui.fit_text(name, bar.w - 6.0, label_px, false);
@@ -1325,7 +1325,7 @@ impl App {
 
     // ---------------- 文件夹页（点书架上的文件夹进入） ----------------
 
-    /// 文件夹页（iReader 7.4 样式）：
+    /// 文件夹页（参考阅读器样式）：
     /// * 顶部约 88dp 半透明暗色区（透出被压暗的书架背景），文件夹名白色 16sp 居中贴在内容区正上方；
     ///   点名字可改名（清空图标 + 确定），点暗色区其它地方 / 系统返回键 → 回书架（不画返回箭头）；
     /// * 内容区 #F3F2EE，与主书架同一套格子几何；书按主书架当前排序逻辑排；滚动与过伸回弹独立；
@@ -1949,7 +1949,7 @@ impl App {
 
     // ---------------- 移动到（书 / 文件夹 / 新建文件夹） ----------------
 
-    /// iReader「移动到」：把编辑态选中的书放回主书架、放进某个已有文件夹，或全部归入一个新建文件夹。
+    /// 参考阅读器「移动到」：把编辑态选中的书放回主书架、放进某个已有文件夹，或全部归入一个新建文件夹。
     pub fn draw_move_to(&mut self, ui: &mut Ui, st: &Style) {
         self.screen_bg(ui, st);
         self.top_bar(ui, "移动到", st.panel, st.text, &[]);
@@ -2064,7 +2064,7 @@ impl App {
         }
     }
 
-    // ---------------- 书籍详情（iReader BookDetailFrameLayout 浮窗） ----------------
+    // ---------------- 书籍详情（参考阅读器BookDetailFrameLayout 浮窗） ----------------
 
     /// 1:1 还原手册 §6：居中白卡片（宽 430dp、高约 310dp、角 2dp）、外部 50% 压暗、
     /// 左 92×125 封面 + 「自定义封面」、右 18sp 书名 + 三行 14sp 信息（标签 #AAAAAA / 值 #666666）、
@@ -2228,7 +2228,7 @@ impl App {
         // ---- 位置条：#E5E4E0 圆角 5dp、高 35dp、marginTop 10、14sp #AAAAAA、中间省略 ----
         let loc = Rect::new(left + ox, top + 156.0 + 10.0, card_w - 40.0, 35.0);
         ui.fill_round_rect(loc, 5.0, LOC_BG);
-        // 位置条可点：跳到导入列表里对应书籍位置，并用蓝框标出（iReader 7.4 样式）
+        // 位置条可点：跳到导入列表里对应书籍位置，并用蓝框标出（参考阅读器样式）
         let loc_resp = ui.hit(wid("detail_loc", 0), loc);
         if loc_resp.down {
             ui.fill_round_rect(loc, 5.0, Color::rgb(0xDA, 0xD9, 0xD4));

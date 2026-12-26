@@ -1,9 +1,11 @@
 name: windows
 
-# 桌面 exe 只在手动触发时构建：日常提交只跑 android.yml。
-# 需要出包时到 Actions 页点 "Run workflow"。
+# 桌面 exe 只在手动触发时构建（也供 release.yml 一键发版复用）：
+# 日常提交不自动跑，需要出包时到 Actions 页点 "Run workflow"。
 on:
   workflow_dispatch:
+  # 被 release.yml 复用
+  workflow_call:
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,8 +26,10 @@ jobs:
       - name: 单元测试
         run: cargo test --all-targets --locked
 
+      # 只编 bin：完整 build 会把 lib 的 cdylib 也编出来，和 bin 同名（sumire.pdb）冲突告警；
+      # PC 端用不到 cdylib（那是安卓 libsumire.so 用的）。
       - name: 构建 release
-        run: cargo build --release --locked
+        run: cargo build --release --locked --bin sumire
 
       # 出两个附件：未压缩版（sumire.exe）与 UPX 压缩版（sumire-upx 附件里的 sumire.exe）。
       - name: 准备无压缩版与 UPX 压缩版

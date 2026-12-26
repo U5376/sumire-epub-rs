@@ -25,6 +25,8 @@ use winit::event::{ElementState, Ime, MouseScrollDelta, TouchPhase, WindowEvent}
 use winit::event::MouseButton;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{Key as WKey, ModifiersState, NamedKey};
+#[cfg(not(target_os = "android"))]
+use winit::window::Icon;
 use winit::window::{Window, WindowId, WindowLevel};
 
 use crate::epub::Book;
@@ -496,7 +498,7 @@ pub struct App {
     pub backups: Option<Vec<(String, PathBuf)>>,
     pub backups_scroll: f32,
     pub cover_target: Option<PathBuf>,
-    /// 书籍详情浮窗（iReader BookDetailFrameLayout）：多选时可按顺序左右滑切换的书单 / 当前下标 / 拖动状态。
+    /// 书籍详情浮窗（参考阅读器BookDetailFrameLayout）：多选时可按顺序左右滑切换的书单 / 当前下标 / 拖动状态。
     pub detail_list: Vec<PathBuf>,
     pub detail_idx: usize,
     pub detail_swipe_on: bool,
@@ -983,6 +985,9 @@ impl App {
                 attrs = attrs
                     .with_inner_size(LogicalSize::new(w as f32, h as f32))
                     .with_position(LogicalPosition::new(x as f32, y as f32));
+            }
+            if let Some(ic) = window_icon() {
+                attrs = attrs.with_window_icon(Some(ic));
             }
             attrs
         };
@@ -2240,6 +2245,15 @@ fn make_presenter(window: &Rc<Window>) -> Result<Box<dyn Presenter>, String> {
     Ok(Box::new(crate::platform::desktop::WindowPresenter::new(
         window.clone(),
     )?))
+}
+
+/// 窗口/任务栏图标：编译期嵌入的 256×256 PNG，运行时解成 RGBA 交给 winit。
+#[cfg(not(target_os = "android"))]
+fn window_icon() -> Option<Icon> {
+    let bytes = include_bytes!("../../assets/icon_256.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
 #[cfg(target_os = "android")]

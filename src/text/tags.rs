@@ -565,7 +565,7 @@ pub fn transform(
                             out.push('※');
                             out_map.push(at);
                         } else if has_visible_text(&out[start_len..]) {
-                            // 注标按 iReader 样式：蓝色 + 粗体 + 下划线
+                            // 注标按 参考阅读器样式：蓝色 + 粗体 + 下划线
                             // （颜色由渲染端按弹注区间上色，图片注标不受影响）。
                             out.insert(start_len, SO_UNDER_OPEN);
                             out_map.insert(start_len, at);
@@ -621,7 +621,7 @@ pub fn transform(
                 out_map.push(at);
                 out.push(mark_idx_char(k));
                 out_map.push(at);
-                // 链接内容统一加下划线（iReader 样式）：
+                // 链接内容统一加下划线（参考阅读器样式）：
                 // 由样式管线生成 deco 区间，绘制端按链接区间上蓝色。
                 out.push(SO_UNDER_OPEN);
                 out_map.push(at);

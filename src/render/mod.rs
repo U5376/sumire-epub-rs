@@ -26,7 +26,7 @@ type CharInkKey = (u32, char);
 /// 单字墨迹缓存值：(上缘, 下缘, 左缘, 右缘)（前两者相对基线，后两者相对字身原点）。
 type CharInkMap = Arc<Mutex<HashMap<CharInkKey, (f32, f32, f32, f32)>>>;
 
-/// 弹注锚点（iReader 风格）的蓝色：文字与下划线同色。
+/// 弹注锚点（参考阅读器风格）的蓝色：文字与下划线同色。
 pub const NOTE_BLUE: [u8; 3] = [26, 106, 194];
 
 /// 整页主题底图的跨线程共享缓存：UI 与两条预取线程共用同一份铺好的底图（约 7~8MB），
@@ -794,7 +794,7 @@ fn hsl_l(c: [u8; 3]) -> f32 {
     (c[0].max(c[1]).max(c[2]) as f32 + c[0].min(c[1]).min(c[2]) as f32) / 510.0
 }
 
-/// iReader 的划线亮度适配系数：原版 `Config_Read.isNightMode` 里算出来喂给
+/// 参考阅读器的划线亮度适配系数：原版 `Config_Read.isNightMode` 里算出来喂给
 /// `HighLighter.setColorLightPercent` 的那个值（`HighLighter.mColorLightPercent`）：
 /// * 夜间主题：字色亮度的一半，不低于 0.1（夜里的字本来就压暗，划线跟着暗）；
 /// * 日间带底图：不调，保持原色，免得颜色被底图吃掉；
@@ -829,7 +829,7 @@ pub fn hl_color_for(th: &theme::Theme, base: [u8; 3]) -> [u8; 3] {
 }
 
 /// 有笔记划线的尾端标识矩形（未缩放排版坐标）：(x, y, 宽, 高)。
-/// 样式照 iReader 7.4 的 `shape_mark_*.xml` + `mark_point.png`：接在划线末端的
+/// 样式照 参考阅读器的 `shape_mark_*.xml` + `mark_point.png`：接在划线末端的
 /// 一枚圆角标签，里面点三个白点，表示这段划线挂着笔记。
 /// 原版量出来是 25dip × 11dip、圆角 2dip，点径 2.7dip、点距 4.7dip、纯白 #f6f6f6，
 /// 这里按排版单位等比照抄（排版单位 ≈ dip，正文 16 号字时基本 1:1）。
@@ -1424,7 +1424,7 @@ impl Renderer {
                 let color = hl_color_for(&fr.theme, color);
                 paint.set_color(Color::from_rgba8(color[0], color[1], color[2], 255));
                 let rects = fr.layout.underline_rects_for_range(ca, cb);
-                // 有笔记的划线：尾端接一枚圆角标签，里面点三个点（iReader 样式）。
+                // 有笔记的划线：尾端接一枚圆角标签，里面点三个点（参考阅读器样式）。
                 // 只有划线终点就落在本页时才画标记，免得标记跑到邻页页底。
                 // 先算出标记位置：波浪 / 点线不许画进标记底下，否则标记边缘的抗锯齿
                 // 会把线从缝里透出来一点，看着像线「穿出」了标记。
@@ -1495,7 +1495,7 @@ impl Renderer {
                         }
                     }
                 }
-                // 有笔记的划线：尾端接一枚圆角标签，里面点三个点（iReader 样式）。
+                // 有笔记的划线：尾端接一枚圆角标签，里面点三个点（参考阅读器样式）。
                 if let Some((x, y, w, h)) = badge {
                     let bx = x * s;
                     let by = (y - fr.scroll) * s;
@@ -1569,7 +1569,7 @@ impl Renderer {
         let s = scale_of(fr);
         let bg = bg_u32(fr.theme.bg);
         let ink = Ink::new(fr.theme.fg, fr.theme.bg);
-        // 弹注锚点文字按 iReader 样式上蓝色。
+        // 弹注锚点文字按 参考阅读器样式上蓝色。
         let has_blue = !fr.view.noterefs.is_empty() || !fr.view.links.is_empty();
         let note_ink = has_blue.then(|| Ink::new(NOTE_BLUE, fr.theme.bg));
         for li in a..=b.min(fr.layout.lines().len().saturating_sub(1)) {
@@ -1775,7 +1775,7 @@ impl Renderer {
             255,
         ));
         for (start, end, kind) in &fr.view.deco {
-            // 弹注锚点的下划线跟文字同色（iReader 蓝色），其余装饰用正文色。
+            // 弹注锚点的下划线跟文字同色（参考阅读器蓝色），其余装饰用正文色。
             let is_note = fr
                 .view
                 .noterefs

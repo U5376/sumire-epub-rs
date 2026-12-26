@@ -1,4 +1,4 @@
-//! 阅读页：CPU 画布直绘 + iReader 翻页动画（仿真 / 滑动 / 覆盖 / 无）
+//! 阅读页：CPU 画布直绘 + 参考阅读器翻页动画（仿真 / 滑动 / 覆盖 / 无）
 //! + 顶底栏 + 底部设置面板（覆在页面上） + 目录抽屉 + 选区笔记 + 整屏搜索。
 
 use super::{ease_out, ease_smooth, mark_label_at, page_label, wid, ACCENT};
@@ -282,7 +282,7 @@ fn paint_static(ui: &mut Ui, pic: &Pic, dx: i32, dy: i32) {
     blit_pic(ui.surface, pic, dx, dy, 0, w as i32, 0, h as i32);
 }
 
-/// iReader 7.4 式仿真翻页一帧（手册 §4.2 纵向卷轴剥页）：
+/// 参考阅读器式仿真翻页一帧（手册 §4.2 纵向卷轴剥页）：
 /// `dir = +1` 下一页（右侧揭起）/ `-1` 上一页（左侧揭起）；`fold_px` 折线位置，`band_px` 圆柱带宽，
 /// `sc` 每 dp 像素数（圆角 8dp、阴影 12dp/6dp 按 dp 换算）。
 #[allow(clippy::too_many_arguments)]
@@ -2168,7 +2168,7 @@ impl App {
             let peeled = fx_px.abs().min(w_px);
             let anim = self.settings.anim;
             if anim == 1 {
-                // 仿真（iReader 纵向卷轴剥页）：折线 1:1 跟手——下一页从右边界向左（fx<0），
+                // 仿真（参考阅读器纵向卷轴剥页）：折线 1:1 跟手——下一页从右边界向左（fx<0），
                 // 上一页从左边界向右（fx>0）；带宽 clamp(20+0.22·拖动距离, 24, 120)dp；
                 // 松手后 d.fx 由 ui_tick 按 ease-out 补完到屏外（±(w+带宽)）或回弹到 0。
                 let sc = ui.scale.max(0.1);
@@ -2950,7 +2950,7 @@ fn draw_bars(&mut self, ui: &mut Ui, _th: &Theme, _st: &Style) {
             }
         }
         let a = (255.0 * t) as u8;
-        // iReader 菜单底色是中性深灰 #2C2C2C，不是纯黑
+        // 参考阅读器菜单底色是中性深灰 #2C2C2C，不是纯黑
         let bar_c = Color::rgba(44, 44, 44, a);
         let fg = Color::rgba(255, 255, 255, a);
         let dim = Color::rgba(255, 255, 255, (255.0 * t * 0.88) as u8);

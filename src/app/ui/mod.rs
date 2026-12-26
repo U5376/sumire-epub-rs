@@ -141,7 +141,7 @@ pub fn page_label(cur: Option<usize>, total: Option<usize>) -> String {
     }
 }
 
-/// 划线预设色：iReader 7.4 `HighLighter` 四个标记色。
+/// 划线预设色：参考阅读器`HighLighter` 四个标记色。
 pub const HL_PRESETS: [[u8; 3]; 4] = [
     [0xFF, 0x72, 0x00],
     [0x56, 0xBB, 0x36],
@@ -848,7 +848,7 @@ impl App {
 
     // ---------------- 共享组件 ----------------
 
-    /// iReader 顶栏：56dp、左侧返回 48dp、标题 18sp、右侧动作图标 48dp。
+    /// 参考阅读器顶栏：56dp、左侧返回 48dp、标题 18sp、右侧动作图标 48dp。
     /// 返回被点击的右侧图标（下标 0 起）。
     pub fn top_bar(
         &mut self,

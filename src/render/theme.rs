@@ -1,4 +1,4 @@
-//! 主题表：照抄 iReader 6.8 脱壳资源里的 `theme_*.xml`（SPEC §8.10）。
+//! 主题表：照抄 参考阅读器脱壳资源里的 `theme_*.xml`（SPEC §8.10）。
 //!
 //! 原版把主题分成两套独立体系：
 //! * 日间主题（`theme_bg1..5`、`theme_bg_huyan`、`theme_pager`、`theme_bgfine`），
@@ -76,7 +76,7 @@ pub const ACCENT_DAY: [u8; 3] = [0x65, 0xA7, 0xFF];
 /// 夜间界面强调色（`color_custom_night`）。
 pub const ACCENT_NIGHT: [u8; 3] = [0xB2, 0x49, 0x97];
 
-/// 夜间主题：纯色，无背景图；与日间主题完全独立（iReader 点「夜间」切到这一套）。
+/// 夜间主题：纯色，无背景图；与日间主题完全独立（参考阅读器点「夜间」切到这一套）。
 const fn mk_night(name: &'static str, bg: [u8; 3], fg: [u8; 3]) -> Theme {
     Theme {
         name,

@@ -10,6 +10,13 @@ on:
         type: choice
         default: "23"
         options: ["21", "22", "23", "24", "26", "28"]
+  # 被 release.yml 复用（workflow_call 不支持 choice，这里用 string）
+  workflow_call:
+    inputs:
+      min_api:
+        description: "minSdkVersion"
+        type: string
+        default: "23"
 
 env:
   CARGO_TERM_COLOR: always
@@ -26,8 +33,8 @@ jobs:
     name: Android APK
     runs-on: ubuntu-latest
     env:
-      # 手动触发时可选 21~28，不填默认 23；用 github.event.inputs 而不是 inputs 以兼容无输入场景。
-      ANDROID_API: ${{ github.event.inputs.min_api || '23' }}
+      # workflow_dispatch 和 workflow_call 两条路都从这里取值，取不到就默认 23。
+      ANDROID_API: ${{ inputs.min_api || github.event.inputs.min_api || '23' }}
       ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
       ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
       ANDROID_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
@@ -137,11 +144,18 @@ jobs:
           done
           ls -lh "$BUILD/lib"/*/libsumire.so "$BUILD/symbols"/*/libsumire.so
 
-          cp "$BUILD/base.apk" "$BUILD/app.apk"
-          (cd "$BUILD" && zip -0 -r app.apk lib)
-
-          # 4) 对齐（.so 按页对齐，-p）后签名
-          "$BT/zipalign" -f -p 4 "$BUILD/app.apk" "$BUILD/aligned.apk"
+          # 4) 出 4 个 APK：universal（三架构全带、任何设备可装）
+          #    + 每 ABI 一份（体积省一半以上，发版按后缀区分）。
+          #    清单/资源都来自 base.apk，只是往里 zip 的 lib 不同。
+          # .so 不压缩：安装后直接从 APK 映射，省一次解压。
+          sign_apk () {  # $1=未签名apk $2=输出
+            "$BT/apksigner" sign \
+              --ks "$BUILD/sumire.jks" \
+              --ks-pass "pass:$KS_PASS" \
+              --key-pass "pass:$KS_PASS" \
+              --out "$2" "$1"
+            "$BT/apksigner" verify --print-certs "$2" > /dev/null
+          }
 
           # 签名必须固定：临时密钥每次构建都不同，手机上覆盖安装会因签名不一致被拒。
           # 配了 ANDROID_KEYSTORE_BASE64 就复用同一个密钥；没配只能临时生成，
@@ -158,18 +172,45 @@ jobs:
               -storepass "$KS_PASS" -keypass "$KS_PASS" \
               -alias "$KS_ALIAS" -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Sumire"
           fi
-          "$BT/apksigner" sign \
-            --ks "$BUILD/sumire.jks" \
-            --ks-pass "pass:$KS_PASS" \
-            --key-pass "pass:$KS_PASS" \
-            --out "$BUILD/sumire.apk" \
-            "$BUILD/aligned.apk"
-          "$BT/apksigner" verify --print-certs "$BUILD/sumire.apk"
+
+          # universal：全部 ABI
+          cp "$BUILD/base.apk" "$BUILD/app-universal.apk"
+          (cd "$BUILD" && zip -0 -q -r app-universal.apk lib)
+          "$BT/zipalign" -f -p 4 "$BUILD/app-universal.apk" "$BUILD/aligned-universal.apk"
+          sign_apk "$BUILD/aligned-universal.apk" "$BUILD/sumire.apk"
+
+          # 单 ABI 版
+          for abi in arm64-v8a armeabi-v7a x86_64; do
+            cp "$BUILD/base.apk" "$BUILD/app-$abi.apk"
+            (cd "$BUILD" && zip -0 -q -r "app-$abi.apk" "lib/$abi")
+            "$BT/zipalign" -f -p 4 "$BUILD/app-$abi.apk" "$BUILD/aligned-$abi.apk"
+            sign_apk "$BUILD/aligned-$abi.apk" "$BUILD/sumire-$abi.apk"
+          done
+          ls -lh "$BUILD"/sumire*.apk
 
       - uses: actions/upload-artifact@v4
         with:
-          name: sumire-android-api${{ env.ANDROID_API }}
+          name: sumire-android-universal-api${{ env.ANDROID_API }}
           path: android/build/sumire.apk
+          if-no-files-found: error
+
+      # 单 ABI APK：四个都随 Release 发布（x86_64 供模拟器与少数 x86 设备）
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sumire-android-arm64
+          path: android/build/sumire-arm64-v8a.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sumire-android-armv7
+          path: android/build/sumire-armeabi-v7a.apk
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sumire-android-x86_64
+          path: android/build/sumire-x86_64.apk
           if-no-files-found: error
 
       # 带符号表的 .so：崩溃日志里只有 offset 时用它还原函数名

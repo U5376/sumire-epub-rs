@@ -39,15 +39,15 @@ pub const ZONE_MAX: f32 = 0.50;
 
 /// 一套排版预设：行距 / 首行缩进 / 段距 / 左右边距 / 上下边距。
 /// 预设只是把这几项参数一次性套上去，落盘仍然是各字段自己的值。
-/// 行距 / 缩进 / 段距取自 iReader 的排版资源（`theme_layout_phone35*.xml`：
+/// 行距 / 缩进 / 段距取自 参考阅读器的排版资源（`theme_layout_phone35*.xml`：
 /// `LineSpace` / `IndentChar` / `SectSpace`）：
-/// - 行距 = 1 + `LineSpace`（iReader 的行间距是「在字高之外额外加的比例」）
+/// - 行距 = 1 + `LineSpace`（参考阅读器的行间距是「在字高之外额外加的比例」）
 /// - 段距 = `SectSpace`（段距本身按行高倍数计）
-/// 边距不照搬 iReader 的 `Padding` + `Margin`：那套值是按设备屏幕宽度归一化的
+/// 边距不照搬 参考阅读器的 `Padding` + `Margin`：那套值是按设备屏幕宽度归一化的
 /// （phone35 合计 0.18、pad70 0.27、pad100 0.32），照搬到桌面窗口后正文会被
 /// 挤成窄条，且窗口越宽越窄。文本到页边的距离是排版属性，用固定逻辑像素，
 /// 三档只体现「紧凑 < 标准 < 宽松」的相对关系。
-/// 字号不在预设里：iReader 的样式资源只有上面这几项，字号是独立的滑条，
+/// 字号不在预设里：参考阅读器的样式资源只有上面这几项，字号是独立的滑条，
 /// 换预设不该顺带把字放大或缩小。
 pub struct TypoPreset {
     pub name: &'static str,
@@ -60,7 +60,7 @@ pub struct TypoPreset {
     pub pad_y: f32,
 }
 
-/// 三档默认排版，分别对应 iReader 的「网文 / 默认 / 清爽」三套样式。
+/// 三档默认排版，分别对应 参考阅读器的「网文 / 默认 / 清爽」三套样式。
 /// 上下边距从 `PAGE_BAND`（页眉页脚文字带占位）起算，三档都留出与文字带的呼吸间距；
 /// 左右边距取同一个值：三档都让上下左右四边等宽，翻页时正文块在页面上才是正的。
 pub const TYPO_PRESETS: [TypoPreset; 3] = [
@@ -530,7 +530,7 @@ pub fn data_dir() -> PathBuf {
 ///
 /// 桌面就是数据目录本身；Android 的数据目录是应用私有的
 /// （`/data/data/<包名>/files`，不 root 根本进不去），所以改用 SD 卡根目录下的
-/// `/storage/emulated/0/sumire-epub-rs`（和 iReaderOversea 一样的位置，文件管理器里直接能打开）。
+/// `/storage/emulated/0/sumire-epub-rs`（和同类海外阅读器一样的位置，文件管理器里直接能打开）。
 /// 这需要「所有文件访问」权限；还没授权时退回应用的外部私有目录
 /// `/storage/emulated/0/Android/data/<包名>/files`，保证功能不崩。
 pub fn user_dir() -> PathBuf {
