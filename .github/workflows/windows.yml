@@ -15,7 +15,7 @@ jobs:
     name: Windows exe
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -43,13 +43,13 @@ jobs:
           & $upx --best --lzma -q -f -o dist/upx/sumire.exe target/release/sumire.exe
           Get-Item dist/clean/sumire.exe, dist/upx/sumire.exe | Select-Object Name, Length, FullName
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sumire-windows-x64
           path: dist/clean/sumire.exe
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sumire-windows-x64-upx
           path: dist/upx/sumire.exe

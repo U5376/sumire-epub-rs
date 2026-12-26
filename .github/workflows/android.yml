@@ -39,7 +39,7 @@ jobs:
       ANDROID_KEYSTORE_PASS: ${{ secrets.ANDROID_KEYSTORE_PASS }}
       ANDROID_KEYSTORE_ALIAS: ${{ secrets.ANDROID_KEYSTORE_ALIAS }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # x86_64 是给模拟器用的：MuMu / AVD 上直接跑原生库，
       # 不用 houdini 转译（转译层会掩盖真实的指针错误，排查时干扰很大）。
@@ -52,7 +52,7 @@ jobs:
           key: android
 
       # sdkmanager 与 apksigner 都要 JDK，固定 17 免得 runner 默认 JDK 变动。
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: "17"
@@ -188,26 +188,26 @@ jobs:
           done
           ls -lh "$BUILD"/sumire*.apk
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sumire-android-universal-api${{ env.ANDROID_API }}
           path: android/build/sumire.apk
           if-no-files-found: error
 
       # 单 ABI APK：四个都随 Release 发布（x86_64 供模拟器与少数 x86 设备）
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sumire-android-arm64
           path: android/build/sumire-arm64-v8a.apk
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sumire-android-armv7
           path: android/build/sumire-armeabi-v7a.apk
           if-no-files-found: error
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sumire-android-x86_64
           path: android/build/sumire-x86_64.apk
@@ -215,7 +215,7 @@ jobs:
 
       # 带符号表的 .so：崩溃日志里只有 offset 时用它还原函数名
       # （llvm-symbolizer / ndk-stack 都能直接吃）。
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: sumire-android-symbols-api${{ env.ANDROID_API }}
           path: android/build/symbols

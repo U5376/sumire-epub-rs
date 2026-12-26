@@ -38,10 +38,10 @@ jobs:
     needs: [windows, android]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       # 两个子流程里 upload-artifact 的产物：按 artifact 名落成子目录
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: sumire-*
           path: rel
@@ -66,17 +66,23 @@ jobs:
           ls -lh assets
 
       - name: 打注释标签并创建 Release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -eu
           V="$VERSION"
           if git ls-remote --exit-code --tags origin "refs/tags/$V" >/dev/null 2>&1; then
-            echo "::error::标签 $V 已存在，请换一个版本号"
+            echo "::notice::标签 $V 已存在，跳过打标签，直接创建 Release"
+          else
+            git config user.name  "sumire-release-bot"
+            git config user.email "sumire-release-bot@users.noreply.github.com"
+            git tag -a "$V" -m "Sumire $V"
+            git push origin "$V"
+          fi
+          if gh release view "$V" >/dev/null 2>&1; then
+            echo "::error::Release $V 已存在，请换一个版本号"
             exit 1
           fi
-          git config user.name  "sumire-release-bot"
-          git config user.email "sumire-release-bot@users.noreply.github.com"
-          git tag -a "$V" -m "Sumire $V"
-          git push origin "$V"
           gh release create "$V" \
             --title "Sumire $V" \
             --generate-notes \
