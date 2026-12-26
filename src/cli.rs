@@ -640,6 +640,7 @@ fn shot_probe(out: &str, book: Option<String>) {
         presenter: Box::new(NullP {}),
         surface: CpuSurface::new(sw, sh),
     });
+    app.client_px = (sw, sh);
     let base_px = app.settings.size * (96.0 / 72.0);
     let fam = if app.settings.font.is_empty() {
         None
@@ -1066,6 +1067,7 @@ fn uitest(out: &str, book: Option<String>) {
         presenter: Box::new(NullP {}),
         surface: CpuSurface::new(sw, sh),
     });
+    app.client_px = (sw, sh);
     let base_px = app.settings.size * (96.0 / 72.0);
     let fonts = match crate::render::glyph::load(app.font_db.clone(), base_px, None, None) {
         Some(f) => f,
@@ -2228,7 +2230,15 @@ fn uitest(out: &str, book: Option<String>) {
     sim.tap(cell.0, cell.1);
     sim.idle(12);
     sim.check("shelf_tap_opens_book", sim.app.reading && sim.app.reader.is_some(), &format!("reading={} view={:?}", sim.app.reading, sim.app.view));
-    sim.check("pages_cache_restored", !sim.app.reader.as_ref().unwrap().pages_pending(), &format!("pending={}", sim.app.reader.as_ref().unwrap().pages_pending()));
+    // 首次真实打开这本书：排版已被前面用例改过，磁盘缓存未必命中当前排版签名，
+    // 允许后台分批统计完成即可（「命中缓存开书立即有总页数」由末尾 reopen_book_pages_cache_hit 单独验证）。
+    for _ in 0..800 {
+        if !sim.app.reader.as_ref().unwrap().pages_pending() {
+            break;
+        }
+        sim.idle(1);
+    }
+    sim.check("pages_ready_after_open", !sim.app.reader.as_ref().unwrap().pages_pending(), &format!("pending={}", sim.app.reader.as_ref().unwrap().pages_pending()));
     let real_key = sim.app.cur_key.clone();
     sim.frame(Some("u15_open_by_tap.png"));
     if !sim.app.reading {
@@ -2523,12 +2533,43 @@ fn uitest(out: &str, book: Option<String>) {
     sim.release(206.0, 380.0);
     sim.idle(3);
     sim.check("pull_down_bookmark_real_key", sim.app.marks.list(&real_key).len() == real_marks0 + 1, "");
-    // 先再造一条笔记（前面那条已删）
-    if let Some((tx_, ty_)) = sim.text_point() {
+    // 先再造一条笔记（前面那条已删）；从有正文可点的页起手，避免搜索命中页 / 封面页落在图片上长按不触发选区。
+    let mut note_tp = None;
+    let nch = sim.app.reader.as_ref().map(|r| r.book.chapters.len()).unwrap_or(0);
+    for ch in 0..nch.min(12) {
+        {
+            let r = sim.app.reader.as_mut().unwrap();
+            r.load_chapter(ch);
+            r.relayout(None);
+            r.snap_to_page();
+            r.sel = None;
+            r.anchor = None;
+            r.press = None;
+            sim.app.canvas_key = None;
+            sim.app.canvas = None;
+            sim.app.canvas_missing = None;
+            sim.app.drag_turn = None;
+            sim.app.turn = None;
+            sim.app.v_drag = None;
+            sim.app.stretch_back = None;
+            sim.app.press = None;
+            sim.app.note_edit = None;
+        }
+        sim.idle(2);
+        if let Some(p) = sim.text_point() {
+            note_tp = Some(p);
+            break;
+        }
+    }
+    if let Some((tx_, ty_)) = note_tp {
         sim.press(tx_, ty_);
         sim.idle(32);
         sim.release(tx_, ty_);
         sim.idle(2);
+        if let Some(ne) = sim.app.note_edit.as_mut() {
+            // 新选区默认只选中不划线；模拟点一下样式格激活后再提交。
+            ne.active = true;
+        }
         if sim.app.note_edit.is_some() {
             sim.app.commit_note();
             sim.idle(2);
@@ -2871,22 +2912,37 @@ fn uitest(out: &str, book: Option<String>) {
             &format!("applied={:.2} saved_scale? {}", sim.app.settings.ui_scale, saved.lines().find(|l| l.starts_with("ui_scale=")).unwrap_or("?")),
         );
     }
-    // 设置页滚动：拖动可一路滚到底（底部多留 46dp，安卓系统导航栏也压不到「关于」整行）
+    // 阅读设置页已去掉与书架「设置」页重复的「数据与系统」卡片，内容不再溢出；
+    // 拖动后滚动量应回到 0（不能出现负滚动或卡在中间）。
     let max_sc = {
         let g1 = 4.0f32;
-        let g4 = 4.0f32;
         let row = 54.0f32;
-        12.0 + 30.0 + (g1 * row + 8.0) + 14.0 + 30.0 + (3.0 * row + 8.0) + 14.0 + 30.0 + (2.0 * row + 8.0) + 14.0 + 30.0 + (g4 * row + 8.0) + 30.0 + 46.0 - (892.0 - 56.0)
+        let content_h = 12.0 + 30.0 + (g1 * row + 8.0) + 14.0 + 30.0 + (3.0 * row + 8.0) + 14.0 + 30.0 + (2.0 * row + 8.0) + 30.0 + 46.0;
+        (content_h - (892.0 - 56.0)).max(0.0)
     };
     sim.drag_steps(206.0, 760.0, 206.0, 380.0, 10);
     sim.release(206.0, 380.0);
     sim.idle(2);
-    sim.check("settings_scroll_to_bottom", sim.app.settings_scroll > max_sc - 2.0 && max_sc > 5.0, &format!("scroll={:.1} max={:.1}", sim.app.settings_scroll, max_sc));
+    sim.check("settings_scroll_to_bottom", (sim.app.settings_scroll - max_sc).abs() < 2.0, &format!("scroll={:.1} max={:.1}", sim.app.settings_scroll, max_sc));
     sim.frame(Some("u23b_settings_bottom.png"));
     sim.app.input.back = true;
     sim.frame(None);
     sim.idle(3);
     sim.check("settings_back", matches!(sim.app.view, crate::app::View::Shelf) && sim.app.shelf_tab == 1, &format!("view={:?}", sim.app.view));
+    // 书架「设置」→「数据备份」→ 返回：应回到书架设置页（tab=1），而不是掉进阅读设置页。
+    {
+        sim.app.view = crate::app::View::Settings;
+        sim.app.settings_sub = 2;
+        sim.app.shelf_tab = 1;
+        sim.app.input.back = true;
+        sim.frame(None);
+        sim.idle(3);
+        sim.check(
+            "backup_back_to_my",
+            matches!(sim.app.view, crate::app::View::Shelf) && sim.app.shelf_tab == 1 && sim.app.settings_sub == 0,
+            &format!("view={:?} tab={} sub={}", sim.app.view, sim.app.shelf_tab, sim.app.settings_sub),
+        );
+    }
     sim.app.input.back = true;
     let rr_back = sim.app.redraw_requests.get();
     sim.frame(None);
@@ -3858,6 +3914,155 @@ fn uitest(out: &str, book: Option<String>) {
             sim.app.toast = None;
         }
         sim.app.shelf_tab = 0;
+
+        // 重开同一本书：页码缓存（pages.txt / 内存 memo）命中时不再重新逐章统计全书页数。
+        // 用 target/debug/books 里的书（不要用外部引用路径，否则 open_path 会把它登记到 refs.txt 污染后续回归）。
+        {
+            let p = sim
+                .app
+                .lib
+                .entries
+                .iter()
+                .find(|e| e.path.starts_with(crate::settings::data_dir().join("books")))
+                .or_else(|| sim.app.lib.entries.first())
+                .map(|e| e.path.clone());
+            if let Some(p) = p {
+                sim.app.open_path(&p);
+                sim.idle(2);
+                let key = sim.app.cur_key.clone();
+                let (sig, total1) = {
+                    let r = sim.app.reader.as_mut().unwrap();
+                    let sig = r.pages_cache_sig();
+                    let mut total = None;
+                    for _ in 0..800 {
+                        let (_, t) = r.book_page();
+                        if t.is_some() {
+                            total = t;
+                            break;
+                        }
+                    }
+                    (sig, total)
+                };
+                // 关闭时会 sync_pages_memo：即使统计是在绘制尾段完成、没等到下一次 ui_tick，也要落盘。
+                sim.app.close_book();
+                let saved = sim.app.pages_memo.get(&key, &sig).is_some();
+                sim.app.open_path(&p);
+                // 命中缓存时开书当下就应拿到全书总页数（不等下一帧重新统计）
+                let immediate = {
+                    let r = sim.app.reader.as_mut().unwrap();
+                    (!r.pages_pending(), r.book_page().1)
+                };
+                sim.idle(2);
+                let pending2 = sim.app.reader.as_ref().unwrap().pages_pending();
+                sim.check(
+                    "reopen_book_pages_cache_hit",
+                    saved && total1.is_some() && immediate.0 && immediate.1 == total1 && !pending2,
+                    &format!("saved={saved} total1={total1:?} immediate={immediate:?} pending2={pending2}"),
+                );
+                sim.app.close_book();
+                // 排版设置/窗口尺寸变过之后，pages.txt 里留着旧签名的条目：
+                // 重新开书必须识别为失效并真正重扫一次，扫完立刻用新签名覆盖旧条目，
+                // 之后再次打开才能直接命中（不能只靠旧总页数遮挡）。
+                if let (Some(total1), true) = (total1, saved) {
+                    // 模拟重启后没有内存里的缓存 Reader：只剩 pages.txt 里的旧签名条目。
+                    sim.app.cached_reader = None;
+                    sim.app.pages_memo.put(&key, "0000000000000000", &[1usize; 16]);
+                    sim.app.open_path(&p);
+                    let miss = sim.app.reader.as_ref().unwrap().pages_pending();
+                    let mut done = false;
+                    for _ in 0..120 {
+                        sim.idle(1);
+                        if !sim.app.reader.as_ref().unwrap().pages_pending() {
+                            done = true;
+                            break;
+                        }
+                    }
+                    sim.app.close_book();
+                    let rewritten = sim
+                        .app
+                        .pages_memo
+                        .get(&key, &sig)
+                        .is_some_and(|c| c.iter().sum::<usize>() == total1);
+                    sim.app.open_path(&p);
+                    let hit = {
+                        let r = sim.app.reader.as_mut().unwrap();
+                        (!r.pages_pending(), r.book_page().1)
+                    };
+                    sim.check(
+                        "stale_pages_cache_rescanned_and_rewritten",
+                        miss && done && rewritten && hit.0 && hit.1 == Some(total1),
+                        &format!("miss={miss} done={done} rewritten={rewritten} hit={hit:?} want={total1}"),
+                    );
+                    sim.app.close_book();
+                }
+                // 快速「打开→返回→再打开」：返回时保留 Reader，重开不再重开 EPUB/重排首章，
+                // 并且上次没扫完的全书页数统计进度也要接着走，不能每次从第 0 章重算。
+                {
+                    sim.app.open_path(&p);
+                    let key = sim.app.cur_key.clone();
+                    sim.app.close_book();
+                    sim.app.pages_memo.remove(&key);
+                    sim.app.open_path(&p);
+                    {
+                        let r = sim.app.reader.as_mut().unwrap();
+                        let sig = (r.w.to_bits(), r.h.to_bits(), r.spacing.to_bits());
+                        r.pages_sig = None;
+                        r.pages_scan = Some((sig, 1));
+                        r.page_counts.clear();
+                        r.page_counts.insert(0, 1);
+                    }
+                    let (pending1, scan1) = {
+                        let r = sim.app.reader.as_ref().unwrap();
+                        (r.pages_pending(), r.pages_scan.map(|(_, i)| i).unwrap_or(0))
+                    };
+                    sim.app.close_book();
+                    sim.app.open_path(&p);
+                    let (pending2, scan2) = {
+                        let r = sim.app.reader.as_ref().unwrap();
+                        (r.pages_pending(), r.pages_scan.map(|(_, i)| i).unwrap_or(0))
+                    };
+                    let mut done = !pending2;
+                    for _ in 0..160 {
+                        if done {
+                            break;
+                        }
+                        sim.idle(1);
+                        done = !sim.app.reader.as_ref().unwrap().pages_pending();
+                    }
+                    let total = sim.app.reader.as_mut().unwrap().book_page().1;
+                    sim.app.close_book();
+                    sim.app.open_path(&p);
+                    let immediate = {
+                        let r = sim.app.reader.as_mut().unwrap();
+                        (!r.pages_pending(), r.book_page().1)
+                    };
+                    sim.check(
+                        "rapid_reopen_reuses_reader_and_scan_progress",
+                        pending1 && pending2 && scan2 >= scan1 && scan1 > 0 && done && total.is_some()
+                            && immediate.0 && immediate.1 == total,
+                        &format!(
+                            "pending1={pending1} scan1={scan1} pending2={pending2} scan2={scan2} done={done} total={total:?} immediate={immediate:?}"
+                        ),
+                    );
+                    sim.app.close_book();
+                }
+                sim.app.view = crate::app::View::Shelf;
+                sim.app.shelf_tab = 0;
+            }
+        }
+
+        // 窗口位置/尺寸记忆：几何变化要标脏并在退出前落盘（之前 Moved 只改内存，退出不重写 settings.txt）
+        {
+            sim.app.remember_window_geometry(123, 77, 900, 780);
+            sim.check("win_geometry_marks_dirty", sim.app.settings_dirty_at.is_some(), "");
+            sim.app.flush_deferred_saves();
+            let txt = std::fs::read_to_string(crate::settings::data_dir().join("settings.txt")).unwrap_or_default();
+            sim.check(
+                "win_geometry_persisted",
+                txt.contains("win=123,77,900,780"),
+                &txt.lines().find(|l| l.starts_with("win=")).unwrap_or("").to_string(),
+            );
+        }
     }
 
     sim.app.notes.clear("__uitest__");

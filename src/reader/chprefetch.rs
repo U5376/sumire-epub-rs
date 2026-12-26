@@ -3,6 +3,7 @@
 //! 跨章翻页后空闲帧会连续卡两次（前一章 + 后一章），点按翻页也容易掉帧。
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 
@@ -40,15 +41,28 @@ pub struct ChapterPrefetcher {
     tx: Sender<PreJob>,
     rx: Receiver<PreDone>,
     next_seq: u64,
+    /// 返回书架 / 换书时置位：工作线程丢掉排队中的旧章任务，尽快退出，不再和书架/新书抢 CPU。
+    closed: Arc<AtomicBool>,
+}
+
+impl Drop for ChapterPrefetcher {
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+    }
 }
 
 impl ChapterPrefetcher {
     pub fn new() -> Self {
         let (tx, rx_job) = channel::<PreJob>();
         let (tx_done, rx_done) = channel::<PreDone>();
+        let closed = Arc::new(AtomicBool::new(false));
+        let closed_w = closed.clone();
         std::thread::spawn(move || {
             let mut cache: Option<(PathBuf, Archive)> = None;
             while let Ok(job) = rx_job.recv() {
+                if closed_w.load(Ordering::Acquire) {
+                    break;
+                }
                 let same = cache.as_ref().is_some_and(|(p, _)| *p == job.path);
                 if !same {
                     cache = Archive::open(Path::new(&job.path))
@@ -57,6 +71,9 @@ impl ChapterPrefetcher {
                 }
                 let Some((_, arc)) = cache.as_ref() else { continue };
                 let Some(source) = arc.read_text(&job.chapter_name) else { continue };
+                if closed_w.load(Ordering::Acquire) {
+                    break;
+                }
                 let mut css_text = text::css::inline_css(&source);
                 for href in text::css::linked_sheets(&source) {
                     let name = normalize_path(&job.dir, &href);
@@ -99,6 +116,9 @@ impl ChapterPrefetcher {
                     .get("base")
                     .map(|s| s.ascent.trunc() + s.descent.trunc())
                     .unwrap_or(20.0);
+                if closed_w.load(Ordering::Acquire) {
+                    break;
+                }
                 let avail_h = (job.h - 2.0 * job.pad_y).max(1.0);
                 let boxes = super::boxes_for(&view, job.w, job.pad_x, avail_h, em, &img_dims);
                 let ranges = super::ranges_for(&view);
@@ -137,6 +157,7 @@ impl ChapterPrefetcher {
             tx,
             rx: rx_done,
             next_seq: 1,
+            closed,
         }
     }
 

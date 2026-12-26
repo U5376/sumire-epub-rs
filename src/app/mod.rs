@@ -198,13 +198,56 @@ pub struct ZoomView {
     pub await_release: bool,
 }
 
+/// 复用缓存阅读器时必须完全一致的输入：书路径 + 影响排版/分页的全部设置 + 视口尺寸。
+#[derive(Clone, PartialEq)]
+pub(crate) struct ReaderStamp {
+    path: std::path::PathBuf,
+    size: u32,
+    font: String,
+    spacing: u32,
+    para_gap: u32,
+    pad_x: u32,
+    pad_y: u32,
+    indent: usize,
+    w: u32,
+    h: u32,
+}
+
+impl ReaderStamp {
+    /// 临时诊断：把 stamp 关键字段展开成可读文本（f32 同时给位模式，便于比对 ULP 级差异）。
+    fn brief(&self) -> String {
+        format!(
+            "path={} size={:?} font={} sp={:?} gap={:?} pad=({:?},{:?}) ind={} wh=({:?} bits {:08x},{:?} bits {:08x})",
+            self.path.display(),
+            f32::from_bits(self.size),
+            self.font,
+            f32::from_bits(self.spacing),
+            f32::from_bits(self.para_gap),
+            f32::from_bits(self.pad_x),
+            f32::from_bits(self.pad_y),
+            self.indent,
+            f32::from_bits(self.w),
+            self.w,
+            f32::from_bits(self.h),
+            self.h,
+        )
+    }
+}
+
 pub struct App {
+    /// 返回书架后保留最近一次打开的阅读器：同一本书、排版与视口都没变时再次打开
+    /// 直接复用已解析的 Book / 当前章版面 / 页数统计进度，不再同步重新打开 EPUB、重排首章。
+    pub(crate) cached_reader: Option<(ReaderStamp, Reader)>,
     pub gfx: Option<Gfx>,
     pub window: Option<Rc<Window>>,
     pub input: cpui::Input,
     pub time: f64,
     pub t0: Instant,
     pub density: f32,
+    /// 最近一次客户区物理尺寸（create_window / resize_surface 时更新）。
+    /// open_path 由书架点击在 build_ui 里触发，那时 self.gfx 已被 paint() take 走，
+    /// 不能临时读 surface，排版视口只能用这里缓存的尺寸。
+    pub client_px: (u32, u32),
     pub settings: Settings,
     pub lib: Library,
     pub progress: Progress,
@@ -306,6 +349,8 @@ pub struct App {
     /// 连点开关、亮度 ±、拖动滑条时不再每一下都同步写盘。
     pub settings_dirty_at: Option<f64>,
     pub progress_dirty_at: Option<f64>,
+    /// 开书记录的「最近阅读」只先更新内存，退出/挂起前再写 library.txt，避免开书同步磁盘 I/O。
+    pub library_dirty: bool,
     /// 重绘请求计数（仅用于回归验证「点击后在同一帧里请求了下一帧」，无窗口的 harness 也能测）。
     pub redraw_requests: std::cell::Cell<u64>,
     /// 进度条拖动中的预览进度 (0..=1)。
@@ -502,6 +547,7 @@ impl App {
             time: 0.0,
             t0: Instant::now(),
             density: 1.0,
+            client_px: (1, 1),
             settings,
             lib: Library::default(),
             progress: Progress::load(),
@@ -577,6 +623,8 @@ impl App {
             ui_scale_pending_at: 0.0,
             settings_dirty_at: None,
             progress_dirty_at: None,
+            library_dirty: false,
+            cached_reader: None,
             redraw_requests: std::cell::Cell::new(0),
             seek_drag: None,
             seek_from: None,
@@ -698,6 +746,28 @@ impl App {
         self.redraw_requests.set(self.redraw_requests.get().wrapping_add(1));
         if let Some(w) = &self.window {
             w.request_redraw();
+        }
+    }
+
+    /// 临时诊断：把开书/收书时的页数缓存命中情况追加到 `log/pages_debug.log`，
+    /// 用于定位「重复打开同一本书页脚仍显示 56/…」。确认根因后移除。
+    /// 时间戳是 Unix 秒，方便和 pages.txt 的修改时间对齐。
+    pub(crate) fn diag_pages_log(&self, msg: &str) {
+        use std::io::Write;
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let t = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .unwrap_or(0.0);
+        let dir = crate::settings::data_dir().join("log");
+        if std::fs::create_dir_all(&dir).is_ok() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dir.join("pages_debug.log"))
+            {
+                let _ = writeln!(f, "[{t:.3}] {msg}");
+            }
         }
     }
 
@@ -923,6 +993,8 @@ impl App {
                 return;
             }
         };
+        // 临时诊断：标记一次新的应用会话，方便对齐 pages_debug.log 里的开书记录。
+        self.diag_pages_log("==== app start ====");
         let presenter = match make_presenter(&window) {
             Ok(p) => p,
             Err(e) => {
@@ -933,6 +1005,7 @@ impl App {
         let size = window.inner_size();
         let surface = CpuSurface::new(size.width.max(1), size.height.max(1));
         self.density = window.scale_factor() as f32;
+        self.client_px = (size.width.max(1), size.height.max(1));
 
         // 渲染器与预载线程不依赖窗口：安卓切后台回来沿用字体与插图缓存。
         if self.renderer.is_none() {
@@ -981,12 +1054,70 @@ impl App {
     }
 
     pub fn apply_top(&self) {
-        if let Some(w) = &self.window {
-            w.set_window_level(if self.settings.top {
-                WindowLevel::AlwaysOnTop
-            } else {
-                WindowLevel::Normal
-            });
+        let Some(w) = &self.window else { return };
+        // Windows 上不能走 winit 的 set_window_level：它会重算整套窗口样式
+        // （to_window_styles 永远带 WS_CAPTION），把刚去掉标题栏的无边框化又恢复成有边框。
+        // 这里直接 SetWindowPos 只改 Z 序，不碰 GWL_STYLE，置顶 / 无边框化互不影响。
+        #[cfg(windows)]
+        {
+            use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+            if let Ok(h) = w.window_handle() {
+                if let RawWindowHandle::Win32(h) = h.as_raw() {
+                    let hwnd = h.hwnd.get() as *mut core::ffi::c_void;
+                    #[link(name = "user32")]
+                    extern "system" {
+                        fn SetWindowPos(
+                            hwnd: *mut core::ffi::c_void,
+                            after: *mut core::ffi::c_void,
+                            x: i32,
+                            y: i32,
+                            cx: i32,
+                            cy: i32,
+                            flags: u32,
+                        ) -> i32;
+                    }
+                    const SWP_NOSIZE: u32 = 0x0001;
+                    const SWP_NOMOVE: u32 = 0x0002;
+                    const SWP_NOACTIVATE: u32 = 0x0010;
+                    const SWP_NOOWNERZORDER: u32 = 0x0200;
+                    let after = if self.settings.top {
+                        (-1isize) as *mut core::ffi::c_void // HWND_TOPMOST
+                    } else {
+                        (-2isize) as *mut core::ffi::c_void // HWND_NOTOPMOST
+                    };
+                    unsafe {
+                        SetWindowPos(
+                            hwnd,
+                            after,
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                        );
+                    }
+                    return;
+                }
+            }
+        }
+        w.set_window_level(if self.settings.top {
+            WindowLevel::AlwaysOnTop
+        } else {
+            WindowLevel::Normal
+        });
+    }
+
+    /// 记录窗口位置与逻辑尺寸；有变化时才标脏，等防抖或退出前统一落盘。
+    /// 之前 `Moved` 只改内存不标脏：只要没顺手改过别的设置，退出时 settings.txt 不会重写，
+    /// 窗口位置/大小就丢了。
+    pub fn remember_window_geometry(&mut self, x: i32, y: i32, w: i32, h: i32) {
+        if w < 200 || h < 150 {
+            return;
+        }
+        let geo = [x, y, w, h];
+        if self.settings.win != Some(geo) {
+            self.settings.win = Some(geo);
+            self.queue_settings_save();
         }
     }
 
@@ -996,12 +1127,13 @@ impl App {
             if let Ok(pos) = w.outer_position() {
                 let size = w.inner_size();
                 let s = w.scale_factor();
-                self.settings.win = Some([
+                let geo = [
                     (pos.x as f64 / s).round() as i32,
                     (pos.y as f64 / s).round() as i32,
                     (size.width as f64 / s).round() as i32,
                     (size.height as f64 / s).round() as i32,
-                ]);
+                ];
+                self.remember_window_geometry(geo[0], geo[1], geo[2], geo[3]);
             }
         }
     }
@@ -1015,13 +1147,86 @@ impl App {
         gfx.surface.resize(sw, sh);
         gfx.presenter.resize(sw, sh);
         self.density = w.scale_factor() as f32;
+        self.client_px = (sw, sh);
     }
 
     /// 进入阅读：打开 EPUB、恢复进度、排版。
+    fn reader_stamp(&self, path: &Path, w: f32, h: f32) -> ReaderStamp {
+        ReaderStamp {
+            path: path.to_path_buf(),
+            size: self.settings.size.to_bits(),
+            font: self.settings.font.clone(),
+            spacing: self.settings.spacing.to_bits(),
+            para_gap: self.settings.para_gap.to_bits(),
+            pad_x: self.settings.pad_x.to_bits(),
+            pad_y: self.settings.pad_y.to_bits(),
+            indent: self.settings.indent.round() as usize,
+            w: crate::reader::snap_view(w).to_bits(),
+            h: crate::reader::snap_view(h).to_bits(),
+        }
+    }
+
+    /// 完整开书：打开 EPUB、恢复进度、排版当前章、恢复页数缓存。
+    fn fresh_reader(&mut self, path: &Path, w: f32, h: f32) -> Option<Reader> {
+        let book = match Book::open(path) {
+            Ok(b) => b,
+            Err(e) => {
+                self.error = Some(format!("打开失败: {e}"));
+                return None;
+            }
+        };
+        crate::mem_stage("Book::open");
+        let id = book.id.clone();
+        self.cur_key = if id.is_empty() {
+            path.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default()
+        } else {
+            id
+        };
+        let renderer = self.renderer.as_mut()?;
+        let styles = renderer.build_styles(self.settings.size);
+        let mut reader = Reader::new(book, styles, w.max(1.0), h.max(1.0));
+        reader.spacing = self.settings.spacing;
+        reader.para_gap = self.settings.para_gap;
+        reader.pad_x = self.settings.pad_x;
+        reader.pad_y = self.settings.pad_y;
+        reader.indent = self.settings.indent.round() as usize;
+        reader.zone = self.settings.zone;
+        let resume = self.progress.get(&self.cur_key).unwrap_or((0, 0));
+        if !reader.load_chapter(resume.0) {
+            reader.load_chapter(0);
+        }
+        // load_chapter 已经按当前排版参数完整重排过一次；这里只把滚动定位到上次偏移，
+        // 不再 relayout 第二遍（旧代码每次开书都把同一章排版两遍，白白多花一次 CPU）。
+        reader.locate_offset(resume.1);
+        // 上次统计过的全书页数缓存：排版签名一致就直接恢复（不重排整本）
+        let pages_sig = reader.pages_cache_sig();
+        let memo_hit = self.pages_memo.get(&self.cur_key, &pages_sig).is_some();
+        if let Some(counts) = self.pages_memo.get(&self.cur_key, &pages_sig) {
+            let counts = counts.to_vec();
+            let ok = reader.restore_pages(&pages_sig, &counts);
+            self.diag_pages_log(&format!(
+                "fresh book={} sig={pages_sig} memo_hit={memo_hit} restore_ok={ok} chapters={}",
+                self.cur_key,
+                reader.book.chapters.len()
+            ));
+        } else {
+            self.diag_pages_log(&format!(
+                "fresh book={} sig={pages_sig} memo_hit=false → rescan",
+                self.cur_key
+            ));
+        }
+        Some(reader)
+    }
+
     pub fn open_path(&mut self, path: &Path) {
         crate::mem_stage("open_path 入口");
         // 阅读页不需要封面预解码；未开始的封面任务直接丢弃，不跟开书抢 CPU。
         self.covers.cancel_pending();
+        // 先停掉上一本遗留的后台页预载 / 邻章预载 / 插图解码，再做任何同步解析，
+        // 避免旧线程在开书瞬间抢 CPU 放大卡顿。
+        self.stop_reading_bg();
         self.resize_t0 = None;
         // 不再因为后台书库扫描没结束就在 UI 线程同步重扫（大书库会明显卡死）；
         // 后台结果到了由 poll_library 接管即可，本文直接用当前书库条目继续开书。
@@ -1039,63 +1244,62 @@ impl App {
                 }
             }
         };
-        let book = match Book::open(&path) {
-            Ok(b) => b,
-            Err(e) => {
-                self.error = Some(format!("打开失败: {e}"));
-                return;
-            }
-        };
-        crate::mem_stage("Book::open");
-        let renderer = match &mut self.renderer {
-            Some(r) => r,
-            None => return,
-        };
-        let styles = renderer.build_styles(self.settings.size);
+        if self.renderer.is_none() {
+            return;
+        }
         // 排版坐标 = 物理像素 / density（base dp），正文大小不随界面缩放变化。
-        let (w, h) = match (&self.gfx, &self.window) {
-            (Some(g), Some(win)) => {
-                let _ = win;
-                let (sw, sh) = g.surface.size();
-                (
-                    sw as f32 / self.density.max(0.5),
-                    sh as f32 / self.density.max(0.5),
-                )
-            }
-            _ => (480.0, 800.0),
-        };
+        // 注意：open_path 由书架点击在 build_ui 期间触发，此时 self.gfx 已被 paint() take 走，
+        // 不能读 gfx.surface——之前会回退成 480×800：先按错尺寸排版+统计，第一帧再被
+        // set_viewport 拉回真实尺寸全部重来，页数缓存签名永远对不上，重复开书每次都重扫。
+        let (sw, sh) = self.client_px;
+        let density = self.density.max(0.5);
+        let (w, h) = (sw.max(1) as f32 / density, sh.max(1) as f32 / density);
+        let stamp = self.reader_stamp(&path, w, h);
         let prev_key = self.cur_key.clone();
-        let id = book.id.clone();
-        self.cur_key = if id.is_empty() {
-            path.file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default()
-        } else {
-            id.clone()
-        };
+        // 刚从书架返回后立刻重开同一本书：直接复用上次关闭时留存的 Reader，
+        // 跳过 EPUB 重解析、首章重排版、页数统计从头再来（也保留未完成的统计进度）。
+        let mut reused = false;
+        if let Some((cs, mut r)) = self.cached_reader.take() {
+            if cs == stamp {
+                reused = true;
+                r.zone = self.settings.zone;
+                let id = r.book.id.clone();
+                self.cur_key = if id.is_empty() {
+                    path.file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default()
+                } else {
+                    id
+                };
+                self.reader = Some(r);
+            } else {
+                // 临时诊断：复用失败时把两边 stamp 都记下来，定位「重复开书仍显示 56/…」。
+                self.diag_pages_log(&format!(
+                    "reuse miss: open=[{}] cached=[{}]",
+                    stamp.brief(),
+                    cs.brief()
+                ));
+            }
+        }
+        if self.reader.is_none() {
+            match self.fresh_reader(&path, w, h) {
+                Some(r) => self.reader = Some(r),
+                None => return,
+            }
+        }
+        // 临时诊断：开书当刻的命中/统计状态。
+        if let Some(r) = &self.reader {
+            let sig = r.pages_cache_sig();
+            let memo = self.pages_memo.get(&self.cur_key, &sig).is_some();
+            self.diag_pages_log(&format!(
+                "open book={} reuse={reused} client=({sw},{sh}) density={density} wh=({},{}) sig={sig} memo={memo} pending={}",
+                self.cur_key,
+                r.w,
+                r.h,
+                r.pages_pending()
+            ));
+        }
         let same_book = prev_key == self.cur_key;
-        let mut reader = Reader::new(book, styles, w.max(1.0), h.max(1.0));
-        reader.spacing = self.settings.spacing;
-        reader.para_gap = self.settings.para_gap;
-        reader.pad_x = self.settings.pad_x;
-        reader.pad_y = self.settings.pad_y;
-        reader.indent = self.settings.indent.round() as usize;
-        reader.zone = self.settings.zone;
-        let resume = self.progress.get(&self.cur_key).unwrap_or((0, 0));
-        if !reader.load_chapter(resume.0) {
-            reader.load_chapter(0);
-        }
-        reader.relayout(Some(resume.1));
-        reader.snap_to_page();
-        // 上次统计过的全书页数缓存：排版签名一致就直接恢复（不重排整本）
-        let pages_sig = reader.pages_cache_sig();
-        if let Some(counts) = self.pages_memo.get(&self.cur_key, &pages_sig) {
-            let counts = counts.to_vec();
-            reader.restore_pages(&pages_sig, &counts);
-        }
-        self.reader = Some(reader);
-        // 上一本书遗留的后台预载 / 插图解码任务立刻停掉：否则返回书架后它们还在后台抢 CPU / 磁盘。
-        self.stop_reading_bg();
         // 预载线程绑定当前 renderer 字体与图片库；每次开书重建，旧书任务随旧对象一起丢弃。
         self.prefetcher = self
             .renderer
@@ -1131,7 +1335,9 @@ impl App {
         self.note_edit = None;
         self.aside = None;
         self.zoom = None;
-        self.lib.touch_open(&path);
+        // 最近阅读排序立即更新内存，library.txt 延迟到退出/挂起前再写，避免开书同步磁盘 I/O。
+        self.lib.touch_open_mem(&path);
+        self.library_dirty = true;
         self.redraw();
     }
 
@@ -1149,11 +1355,55 @@ impl App {
         }
     }
 
+    /// 全书页数统计完成后写进内存 memo / `pages.txt`（未完成或已是最新则什么都不做）。
+    pub fn sync_pages_memo(&mut self) {
+        if !self.reading {
+            return;
+        }
+        let ready = match self.reader.as_mut() {
+            Some(r) => r.pages_counts_final().map(|counts| (r.pages_cache_sig(), counts)),
+            None => None,
+        };
+        let Some((sig, counts)) = ready else { return };
+        let key = self.cur_key.clone();
+        let stale = self
+            .pages_memo
+            .get(&key, &sig)
+            .map(|c| c != counts.as_slice())
+            .unwrap_or(true);
+        if stale {
+            self.pages_memo.put(&key, &sig, &counts);
+            // 临时诊断：全书统计完成并落盘的时刻。
+            self.diag_pages_log(&format!(
+                "scan done book={key} sig={sig} chapters={} saved",
+                counts.len()
+            ));
+        }
+    }
+
     /// 返回书架：保存进度并关闭阅读器。
     pub fn close_book(&mut self) {
+        // 若统计是在最后一帧绘制阶段刚完成的，立即落盘，避免页数缓存丢失、下次重开又重算。
+        self.sync_pages_memo();
         self.stop_reading_bg();
         self.persist();
-        self.reader = None;
+        if let Some(mut r) = self.reader.take() {
+            // 丢弃邻章预载版面和临时交互状态；保留已解析的 Book、当前章版面与页数统计进度，
+            // 同一本书紧接着再打开时直接复用（快速循环打开/返回不再同步重开+重排）。
+            r.clear_preload();
+            r.sel = None;
+            r.press = None;
+            r.seek_pending = None;
+            let pending = r.pages_pending();
+            let stamp = self.reader_stamp(&r.book.path, r.w, r.h);
+            let brief = stamp.brief();
+            self.cached_reader = Some((stamp, r));
+            // 临时诊断：收书时留存的缓存阅读器状态。
+            self.diag_pages_log(&format!(
+                "close book={} pending={pending} cached=[{brief}]",
+                self.cur_key
+            ));
+        }
         self.reading = false;
         self.canvas = None;
         self.canvas_base = None;
@@ -1198,8 +1448,14 @@ impl App {
         self.folder_rename_focus = false;
         self.folder_bg = None;
         self.folder_frame = None;
-        // 退回主书架后留 0.38s 抖动保护，避免返回手势/连点立刻误触书籍或文件夹。
-        self.shelf_tap_guard = self.time + 0.38;
+        // 返回阅读页后书籍格子必须立刻可点：之前这里保留 0.38s 防误触计时，
+        // 快速「开书 → 返回 → 再开书」时点击被静默吞掉，主观上就是卡顿/点不动。
+        // 阅读页返回不存在点击穿透（返回按钮/手势与书架格子不在同一命中层），无需延迟。
+        self.shelf_tap_guard = 0.0;
+        self.shelf_press = None;
+        self.shelf_drag = None;
+        self.drag_slots.clear();
+        self.shelf_lp_done = false;
         // 关键：返回书架必须在同一帧末尾立刻请求重绘。否则点击返回发生在绘制阅读页期间，
         // 本帧已经上屏，要等下一次鼠标移动/计时器才画书架，表现为「时不时返回卡一下 / 不立刻返回」。
         self.redraw();
@@ -1213,11 +1469,14 @@ impl App {
         if let Some(nv) = self.ui_scale_pending.take() {
             self.settings.ui_scale = nv.clamp(crate::settings::UI_SCALE_MIN, crate::settings::UI_SCALE_MAX);
         }
-        if let (Some(r), Some(_)) = (&mut self.reader, &self.gfx) {
+        // 阅读进度只依赖 Reader 的版面状态（章节 + 偏移），不依赖 gfx；
+        // 之前这里要求 gfx 在场，导致点「返回」关书（发生在 build_ui 里、gfx 已被 take）
+        // 时进度永远不落盘，只能等退出程序才保存。
+        if let Some(r) = &mut self.reader {
             let id = self.cur_key.clone();
             let ch = r.chapter;
             let off = r.top_offset();
-            let pct = r.book_percent();
+            let pct = r.book_percent_cached();
             self.progress.set(&id, ch, off, pct);
             self.progress_dirty_at = Some(self.now());
         }
@@ -1230,6 +1489,10 @@ impl App {
 
     /// 立即把延迟队列里的设置 / 阅读进度写盘（退出、挂起、关闭窗口前调用）。
     pub fn flush_deferred_saves(&mut self) {
+        if self.library_dirty {
+            self.library_dirty = false;
+            self.lib.flush_meta();
+        }
         if self.settings_dirty_at.take().is_some() {
             self.settings.save();
         }
@@ -1617,6 +1880,8 @@ impl ApplicationHandler for App {
         match event {
             WindowEvent::CloseRequested => {
                 self.track_geometry();
+                // 若全书统计刚好在最后几帧完成、还没来得及进下一帧 ui_tick 落盘，关闭窗口前补存一次。
+                self.sync_pages_memo();
                 self.persist();
                 self.flush_deferred_saves();
                 el.exit();

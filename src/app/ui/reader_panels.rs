@@ -260,8 +260,12 @@ impl App {
     // ========================================================================
 
     pub fn draw_reader(&mut self, ui: &mut Ui, th: &Theme, st: &Style) {
-        let z = self.settings.ui_scale.clamp(0.5, 3.0);
-        let (lw, lh) = (ui.w * z, ui.h * z);
+        // 与 open_path 用同一口径（物理 surface / density）计算排版视口。
+        // 之前用 ui.w * ui_scale 往返换算，891 / 1.2 * 1.2 会变成 891.00006，
+        // 与开书时的 891.0 相差几个 ULP，导致页数缓存签名永远对不上、每次重开全书重扫。
+        let (sw, sh) = ui.surface.size();
+        let d = self.density.max(0.5);
+        let (lw, lh) = (sw.max(1) as f32 / d, sh.max(1) as f32 / d);
         if let Some(r) = &mut self.reader {
             if (r.zone - self.settings.zone).abs() > 1e-4 {
                 r.zone = self.settings.zone;

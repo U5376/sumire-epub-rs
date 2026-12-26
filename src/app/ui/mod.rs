@@ -316,23 +316,7 @@ impl App {
         // 阅读页：后台逐章统计全书页码（页脚 x/y），每帧 6ms 预算；完成后 pages_pending 变 false
         // 统计完成后写入磁盘缓存（pages.txt），下次打开同一本书同一排版不再重排整本
         if self.reading {
-            if let Some(r) = self.reader.as_mut() {
-                if r.pages_pending() {
-                    let _ = r.book_page();
-                }
-                if let Some(counts) = r.pages_counts_final() {
-                    let sig = r.pages_cache_sig();
-                    let key = self.cur_key.clone();
-                    let stale = self
-                        .pages_memo
-                        .get(&key, &sig)
-                        .map(|c| c != counts.as_slice())
-                        .unwrap_or(true);
-                    if stale {
-                        self.pages_memo.put(&key, &sig, &counts);
-                    }
-                }
-            }
+            self.sync_pages_memo();
         }
         // 书架过伸回弹（0.28s ease-out 回 0）
         if self.shelf_over_anim {
@@ -588,9 +572,18 @@ impl App {
         {
             return true;
         }
-        // 全书页码还在后台统计：继续要帧，页脚「x/y」才能从「x/…」更新成总数
-        if self.reading && self.reader.as_ref().is_some_and(|r| r.pages_pending()) {
-            return true;
+        // 全书页码还在后台统计：继续要帧，页脚「x/y」才能从「x/…」更新成总数。
+        // 统计刚在绘制阶段完成（pages_pending 已变 false）但还没写进 pages_memo 时也要再补一帧：
+        // 否则停在静止画面不再进 ui_tick，pages.txt 没保存，下次开书又会重新统计。
+        if self.reading {
+            if let Some(r) = &self.reader {
+                if r.pages_pending() {
+                    return true;
+                }
+                if self.pages_memo.get(&self.cur_key, &r.pages_cache_sig()).is_none() {
+                    return true;
+                }
+            }
         }
         if self
             .drag_turn
@@ -726,12 +719,24 @@ impl App {
                 self.shelf_lp_done = false;
             }
             View::Settings => {
-                if self.settings_sub != 0 {
+                if self.settings_sub == 2 {
+                    // 数据备份页是从书架底部「设置」页直接点进来的：返回应回到该页，
+                    // 而不是掉进「阅读设置」主页面，否则返回层级和操作预期都不对。
+                    self.settings_sub = 0;
+                    self.settings_scroll = 0.0;
+                    self.view = View::Shelf;
+                    self.shelf_tab = 1;
+                    self.shelf_tap_guard = self.time + 0.38;
+                    self.redraw();
+                } else if self.settings_sub != 0 {
                     self.settings_sub = 0;
                     self.slot_edit = None;
+                    self.settings_scroll = 0.0;
+                    self.redraw();
                 } else {
                     self.view = View::Shelf;
                     self.shelf_tap_guard = self.time + 0.38;
+                    self.redraw();
                 }
             }
             View::Detail(_) => {

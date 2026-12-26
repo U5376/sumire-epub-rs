@@ -25,6 +25,8 @@ impl App {
             1 => "正文字体",
             2 => "数据备份",
             3 => "排版方案",
+            // 书架「设置 → 阅读设置」进入时叫阅读设置；阅读页弹出设置进入时仍叫设置。
+            _ if !from_reader => "阅读设置",
             _ => "设置",
         };
         self.top_bar(ui, title, st.panel, st.text, &[]);
@@ -35,7 +37,7 @@ impl App {
             1 => self.settings_fonts(ui, st, body),
             2 => self.settings_backups(ui, st, body),
             3 => self.settings_slots(ui, st, body),
-            _ => self.settings_main(ui, st, body, from_reader),
+            _ => self.settings_main(ui, st, body),
         }
     }
 
@@ -93,16 +95,14 @@ impl App {
 
     // ---------------- 子页 0：主设置 ----------------
 
-    fn settings_main(&mut self, ui: &mut Ui, st: &Style, body: Rect, from_reader: bool) {
+    fn settings_main(&mut self, ui: &mut Ui, st: &Style, body: Rect) {
         let w = ui.w;
-        let now = self.time;
         let desktop = !cfg!(target_os = "android");
-        let android = cfg!(target_os = "android");
         let g1 = 2 + if desktop { 2 } else { 0 };
-        // 数据与系统卡：立即备份 / 从备份恢复 / 字体目录 / 关于（桌面 4 行，安卓多一行「存储权限」）
-        let g4 = 4 + if android { 1 } else { 0 };
-        // 底部多留 46dp：安卓系统导航栏 / 手势条会盖住屏幕最下沿，留出可把「关于」整行滚上来的余量
-        let content_h = 12.0 + 30.0 + (g1 as f32 * ROW_H + 8.0) + 14.0 + 30.0 + (3.0 * ROW_H + 8.0) + 14.0 + 30.0 + (2.0 * ROW_H + 8.0) + 14.0 + 30.0 + (g4 as f32 * ROW_H + 8.0) + 30.0 + 46.0;
+        // 数据备份 / 字体目录 / 存储权限 / 关于统一收在书架底部「设置」页，这里不再重复一套
+        // 「数据与系统」卡片，避免两个入口状态和返回路径互相打架。
+        // 底部留 46dp 余量，安卓系统导航栏 / 手势条不会压住最后一行。
+        let content_h = 12.0 + 30.0 + (g1 as f32 * ROW_H + 8.0) + 14.0 + 30.0 + (3.0 * ROW_H + 8.0) + 14.0 + 30.0 + (2.0 * ROW_H + 8.0) + 30.0 + 46.0;
         ui.push_clip(body);
         { let mut __sc = self.settings_scroll; self.list_scroll(ui, body, content_h, &mut __sc); self.settings_scroll = __sc; }
         let mut y = body.y + 10.0 - self.settings_scroll;
@@ -129,6 +129,7 @@ impl App {
                 self.settings.top = nv;
                 self.queue_settings_save();
                 self.apply_top();
+                self.redraw();
             }
             ry += ROW_H;
             idx += 1;
@@ -206,6 +207,7 @@ impl App {
             self.settings_sub = 1;
             self.font_scroll = 0.0;
             self.settings_scroll = 0.0;
+            self.redraw();
         }
         ry += ROW_H;
         Self::sep(ui, st, ry, w);
@@ -223,107 +225,8 @@ impl App {
             self.settings_sub = 3;
             self.settings_scroll = 0.0;
             self.slot_edit = None;
+            self.redraw();
         }
-        y = card.bottom() + 14.0;
-
-        // ---- 数据
-        y = Self::group_title(ui, st, y, "数据与系统");
-        card = Self::card(ui, st, y, w, g4);
-        ry = card.y + 4.0;
-        let mut r_idx = 0usize;
-        // 立即备份
-        {
-            let rr = Rect::new(12.0, ry, (w - 24.0).max(100.0), ROW_H);
-            let resp = ui.hit(wid("set_backup_now", 0), rr);
-            if resp.down {
-                ui.fill_rect(rr.inset(4.0), st.press);
-            }
-            ui.text_left("立即备份", 22.0, ry + 19.0, 15.0, st.text, false);
-            let sub = ui.fit_text(&format!("设置、书架、进度、书签与笔记 → {}", crate::settings::backup_root().display()), (rr.w - 120.0).max(40.0), 11.5, false);
-            ui.text_left(&sub, 22.0, ry + 38.0, 11.5, st.dim, false);
-            ui.icon(Icon::ChevronRight, card.right() - 20.0, ry + ROW_H * 0.5, 16.0, st.faint, 1.8);
-            if resp.clicked {
-                match crate::settings::backup_now() {
-                    Ok(p) => self.toast(format!("已备份：{}", p.display())),
-                    Err(e) => self.error = Some(format!("备份失败：{e}")),
-                }
-            }
-            ry += ROW_H;
-            r_idx += 1;
-        }
-        // 从备份恢复
-        Self::sep(ui, st, ry, w);
-        {
-            let rr = Rect::new(12.0, ry, (w - 24.0).max(100.0), ROW_H);
-            let resp = ui.hit(wid("set_backups_link", 0), rr);
-            if resp.down {
-                ui.fill_rect(rr.inset(4.0), st.press);
-            }
-            let n = self.backups.as_ref().map(|v| v.len()).unwrap_or(0);
-            ui.text_left("从备份恢复", 22.0, ry + ROW_H * 0.5, 15.0, st.text, false);
-            ui.text_right(&format!("{n} 个备份"), card.right() - 36.0, ry + ROW_H * 0.5, 12.5, st.dim, false);
-            ui.icon(Icon::ChevronRight, card.right() - 20.0, ry + ROW_H * 0.5, 16.0, st.faint, 1.8);
-            if resp.clicked {
-                self.backups = Some(crate::settings::backups());
-                self.settings_sub = 2;
-                self.backups_scroll = 0.0;
-                self.settings_scroll = 0.0;
-            }
-            ry += ROW_H;
-            r_idx += 1;
-        }
-        // 字体目录
-        Self::sep(ui, st, ry, w);
-        {
-            let rr = Rect::new(12.0, ry, (w - 24.0).max(100.0), ROW_H);
-            let resp = ui.hit(wid("set_fontdir", 0), rr);
-            if resp.down {
-                ui.fill_rect(rr.inset(4.0), st.press);
-            }
-            let dir = crate::settings::fonts_dirs().first().map(|p| p.display().to_string()).unwrap_or_default();
-            ui.text_left("字体目录", 22.0, ry + 19.0, 15.0, st.text, false);
-            let sub = ui.fit_text(&format!("{dir}（点一下复制路径）"), (rr.w - 60.0).max(40.0), 11.5, false);
-            ui.text_left(&sub, 22.0, ry + 38.0, 11.5, st.dim, false);
-            if resp.clicked {
-                self.clip_set(&dir);
-                self.toast("字体目录路径已复制");
-            }
-            ry += ROW_H;
-            r_idx += 1;
-        }
-        if android {
-            Self::sep(ui, st, ry, w);
-            let rr = Rect::new(12.0, ry, (w - 24.0).max(100.0), ROW_H);
-            let resp = ui.hit(wid("set_perm", 0), rr);
-            if resp.down {
-                ui.fill_rect(rr.inset(4.0), st.press);
-            }
-            let ok = crate::platform::perm::has_storage_permission();
-            ui.text_left("存储权限", 22.0, ry + 19.0, 15.0, st.text, false);
-            let sub = if ok { "已授权：可扫描并导入手机存储里的 EPUB".to_string() } else { "未授权：点此去系统设置授权".to_string() };
-            ui.text_left(&sub, 22.0, ry + 38.0, 11.5, if ok { st.dim } else { st.danger }, false);
-            if resp.clicked && !ok {
-                crate::platform::perm::request_storage_permission();
-            }
-            ry += ROW_H;
-            r_idx += 1;
-        }
-        Self::sep(ui, st, ry, w);
-        {
-            let rr = Rect::new(12.0, ry, (w - 24.0).max(100.0), ROW_H);
-            let resp = ui.hit(wid("set_about", 0), rr);
-            if resp.down {
-                ui.fill_rect(rr.inset(4.0), st.press);
-            }
-            ui.text_left("关于", 22.0, ry + 19.0, 15.0, st.text, false);
-            let sub = format!("Sumire EPUB Reader · 自研 CPUI 界面（无 egui）· 书架 {} 本", self.lib.entries.len());
-            let sub = ui.fit_text(&sub, (rr.w - 40.0).max(40.0), 11.5, false);
-            ui.text_left(&sub, 22.0, ry + 38.0, 11.5, st.dim, false);
-            if resp.clicked {
-                self.toast("Sumire EPUB · iReader 7.4 界面复刻");
-            }
-        }
-        let _ = (r_idx, from_reader, now);
         ui.pop_clip();
     }
 
@@ -406,6 +309,7 @@ impl App {
                     self.toast(format!("已备份：{}", p.display()));
                     self.backups = Some(crate::settings::backups());
                     self.backups_scroll = 0.0;
+                    self.redraw();
                 }
                 Err(e) => self.error = Some(format!("备份失败：{e}")),
             }
@@ -414,6 +318,7 @@ impl App {
         if ui.button(wid("bk_refresh", 0), br2, "刷新列表", st.card, st.text, 14.0, 8.0) {
             self.backups = Some(crate::settings::backups());
             self.backups_scroll = 0.0;
+            self.redraw();
         }
         ui.fill_rect(Rect::new(0.0, top.bottom(), w, 0.5), st.line);
         if self.backups.is_none() {
@@ -462,12 +367,16 @@ impl App {
                     self.marks = crate::settings::Bookmarks::load();
                     self.notes = crate::settings::Highlights::load();
                     self.lib = crate::library::Library::scan();
+                    // 数据备份是从书架底部「设置」页进入的，恢复完回到该页，而不是掉进阅读设置子页。
                     self.settings_sub = 0;
                     self.settings_scroll = 0.0;
                     self.backups = Some(crate::settings::backups());
                     self.page_cache.clear();
                     self.canvas = None;
                     self.invalidate_canvas();
+                    self.view = crate::app::View::Shelf;
+                    self.shelf_tab = 1;
+                    self.redraw();
                     self.toast(format!("已恢复备份：{name}"));
                 }
                 Err(e) => self.error = Some(format!("恢复失败：{e}")),

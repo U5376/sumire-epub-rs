@@ -11,13 +11,16 @@ fn main() {
     // 走和真机一样的路径：从文件加载（memmap SharedFile）
     db.load_fonts_dir(std::path::Path::new(&path).parent().unwrap());
     // 只保留这一个文件对应的 face，避免被本机其它字体干扰
+    let want = std::path::Path::new(&path).file_name().map(|s| s.to_os_string());
     let faces: Vec<_> = db
         .faces()
         .filter(|f| {
-            f.source
-                .name()
-                .map(|n| n.ends_with(std::path::Path::new(&path).file_name().unwrap().to_str().unwrap()))
-                .unwrap_or(false)
+            let p = match &f.source {
+                fontdb::Source::File(p) => Some(p.as_path()),
+                fontdb::Source::SharedFile(p, _) => Some(p.as_path()),
+                _ => None,
+            };
+            p.and_then(|p| p.file_name()).map(|n| Some(n.to_os_string()) == want).unwrap_or(false)
         })
         .map(|f| (f.id, f.index, f.families.clone(), f.weight))
         .collect();

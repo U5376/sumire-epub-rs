@@ -1028,6 +1028,12 @@ impl Library {
     }
 
     pub fn touch_open(&mut self, path: &Path) {
+        self.touch_open_mem(path);
+        self.save_meta();
+    }
+
+    /// 只更新内存里的最近阅读时间与排序，不立刻写 library.txt（写盘由调用方延迟到退出/挂起）。
+    pub fn touch_open_mem(&mut self, path: &Path) {
         let key = file_key(path);
         let t = now_secs();
         let added;
@@ -1064,7 +1070,6 @@ impl Library {
             self.sort_entries();
             self.rebuild_recent_top();
         }
-        self.save_meta();
     }
 
     pub fn reorder(&mut self, from: usize, to: usize) {
@@ -1377,6 +1382,11 @@ impl Library {
         let _ = fs::remove_file(cover_file(path));
         self.save_meta();
         err
+    }
+
+    /// 延迟落盘：把内存中已更新的最近阅读/排序写回 library.txt。
+    pub fn flush_meta(&mut self) {
+        self.save_meta();
     }
 
     pub(crate) fn save_meta(&mut self) {

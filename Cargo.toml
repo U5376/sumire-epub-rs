@@ -63,6 +63,8 @@ softbuffer = { version = "0.4", default-features = false }
 rfd = { version = "0.18", default-features = false }
 
 [target.'cfg(target_os = "android")'.dependencies]
+# 备份目录名用本地时间：Android 侧通过 libc::localtime_r 取系统时区。
+libc = "0.2"
 # 智能导入的秒开路径：一次 ContentResolver 查询读系统媒体索引（MediaStore），
 # 不做任何目录遍历。没权限 / 查询失败时退回白名单限量扫描。
 # jni / ndk-context 本来就是 android-activity 的传递依赖，这里只是提到直接依赖。

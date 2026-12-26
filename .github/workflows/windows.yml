@@ -27,8 +27,26 @@ jobs:
       - name: 构建 release
         run: cargo build --release --locked
 
+      # 出两个附件：未压缩版（sumire.exe）与 UPX 压缩版（sumire-upx 附件里的 sumire.exe）。
+      - name: 准备无压缩版与 UPX 压缩版
+        shell: pwsh
+        run: |
+          choco install upx -y --no-progress
+          New-Item -ItemType Directory -Force dist/clean, dist/upx | Out-Null
+          Copy-Item target/release/sumire.exe dist/clean/sumire.exe -Force
+          $upx = (Get-Command upx -ErrorAction SilentlyContinue).Source
+          if (-not $upx) { $upx = 'C:\ProgramData\chocolatey\bin\upx.exe' }
+          & $upx --best --lzma -q -f -o dist/upx/sumire.exe target/release/sumire.exe
+          Get-Item dist/clean/sumire.exe, dist/upx/sumire.exe | Select-Object Name, Length, FullName
+
       - uses: actions/upload-artifact@v4
         with:
           name: sumire-windows-x64
-          path: target/release/sumire.exe
+          path: dist/clean/sumire.exe
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sumire-windows-x64-upx
+          path: dist/upx/sumire.exe
           if-no-files-found: error

@@ -1130,7 +1130,7 @@ impl App {
                 },
                 4,
             ),
-            ("关于", format!("Sumire EPUB Reader · 书架 {} 本 · iReader 7.4 界面复刻", self.lib.entries.len()), 5),
+            ("关于", "Sumire EPUB Reader".to_string(), 5),
         ]);
         // 置顶 / 无边框化 是紧凑开关行（只保留标题 + 开关），比其他行矮；其余行保持 62。
         let row_h_of = |kind: u8| if kind == 8 { 40.0 } else { 62.0 };
@@ -1296,7 +1296,7 @@ impl App {
                         }
                     }
                     _ => {
-                        self.toast("Sumire EPUB · CPUI 界面");
+                        self.toast("Sumire EPUB Reader");
                     }
                 }
             }

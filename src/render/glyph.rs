@@ -386,17 +386,6 @@ fn load_id(db: &fontdb::Database, id: fontdb::ID) -> Option<FontArc> {
     FontVec::try_from_vec_and_index(data, index).ok().map(FontArc::new)
 }
 
-/// 该字面是否自带 CJK 字形（借看原始字节判定，不拷贝字体文件）。
-/// 界面用它判断「已选正文字体」是否还需要再挂一个 CJK 回退字体。
-pub(crate) fn has_cjk(db: &fontdb::Database, id: fontdb::ID) -> bool {
-    db.with_face_data(id, |data, index| {
-        FontRef::try_from_slice_and_index(data, index)
-            .map(|f| f.glyph_id('中').0 != 0 && f.glyph_id('あ').0 != 0)
-            .unwrap_or(false)
-    })
-    .unwrap_or(false)
-}
-
 fn face_id(db: &fontdb::Database, family: &str) -> Option<fontdb::ID> {
     db.query(&fontdb::Query {
         families: &[fontdb::Family::Name(family)],

@@ -273,10 +273,20 @@ pub(crate) fn ranges_for(view: &ReaderView) -> Vec<(usize, usize, String)> {
     }
 }
 
+/// 排版视口统一按 0.5px 归整。
+/// surface/density 与 UI 点往返换算是 f32 计算，同一窗口可能得到 891.0 与 891.00006
+/// 这种仅差几个 ULP 的值；排版缓存签名直接哈希 f32 位模式时会误判为不同排版，
+/// 导致每次重开都全书重扫（页脚 56/…）。归整后同一物理窗口的签名稳定。
+pub fn snap_view(v: f32) -> f32 {
+    (v.max(1.0) * 2.0).round() * 0.5
+}
+
 impl Reader {
     pub fn new(book: Book, styles: Arc<StyleMap>, w: f32, h: f32) -> Self {
+        let w = snap_view(w);
+        let h = snap_view(h);
         let view = text::build_reader_view("");
-        let layout = Rc::new(Layout::new(Vec::new(), w.max(1.0) * PAD_X, styles.clone()));
+        let layout = Rc::new(Layout::new(Vec::new(), w * PAD_X, styles.clone()));
         Reader {
             book,
             chapter: 0,
@@ -287,8 +297,8 @@ impl Reader {
             page: 0,
             anchor: None,
             sel: None,
-            w: w.max(1.0),
-            h: h.max(1.0),
+            w,
+            h,
             spacing: 1.0,
             para_gap: 1.0,
             pad_x: PAD_X,
@@ -775,10 +785,20 @@ impl Reader {
         self.scroll = tops.get(self.page).copied().unwrap_or(self.scroll);
     }
 
+    /// 在已排版好的当前章里定位到某个原文偏移（开书恢复进度用），不重新排版。
+    pub fn locate_offset(&mut self, off: usize) {
+        self.scroll = (self.layout.offset_y(off) - self.pad_y()).max(0.0);
+        let tops = self.page_tops();
+        let limit = self.max_scroll().max(tops.last().copied().unwrap_or(0.0));
+        self.scroll = self.scroll.min(limit);
+        self.page = self.page_of_scroll();
+        self.scroll = tops.get(self.page).copied().unwrap_or(self.scroll);
+    }
+
     pub fn set_viewport(&mut self, w: f32, h: f32) {
-        let w = w.max(1.0);
-        let h = h.max(1.0);
-        if (w - self.w).abs() < 0.5 && (h - self.h).abs() < 0.5 {
+        let w = snap_view(w);
+        let h = snap_view(h);
+        if (w - self.w).abs() < 1e-4 && (h - self.h).abs() < 1e-4 {
             return;
         }
         self.w = w;
@@ -1218,6 +1238,11 @@ impl Reader {
     /// 全书阅读进度（按实时排版页数加权，跨章连续）。
     pub fn book_percent(&mut self) -> f32 {
         self.ensure_all_pages();
+        self.book_percent_cached()
+    }
+
+    /// 只用已统计到的页数估算阅读进度：不触发全书重扫（保存进度 / 返回书架时用，避免同步排版整本）。
+    pub fn book_percent_cached(&self) -> f32 {
         let mut before = 0usize;
         let mut total = 0usize;
         for i in 0..self.book.chapters.len() {
@@ -2631,6 +2656,18 @@ mod tests {
                 assert!(!r.page_marked(&marks), "第 {} 页不应沾到第 {pg} 页的书签", pg + 1);
             }
         }
+    }
+
+    /// 视口按 0.5px 归整：surface/density 与 UI 往返换算产生的 ULP 误差不能改变排版/页数缓存签名。
+    #[test]
+    fn viewport_snap_stabilizes_pages_signature() {
+        let a = snap_view(891.0f32);
+        let b = snap_view((891.0f32 / 1.2f32) * 1.2f32);
+        assert_eq!(a.to_bits(), 891.0f32.to_bits());
+        assert_eq!(b.to_bits(), 891.0f32.to_bits());
+        assert_eq!(snap_view(891.2), 891.0);
+        assert_eq!(snap_view(564.1666), 564.0);
+        assert_eq!(snap_view(564.00006), 564.0);
     }
 
     /// 全书页码：本章与前序章节统计完成后，当前页落在 [1, total] 内且随翻页递增。

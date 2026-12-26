@@ -669,8 +669,17 @@ const BACKUP_DIRS: [&str; 2] = ["covers", "fonts"];
 /// 用目录而不是 zip：手机上没有解压工具时 zip 只能干瞪眼，而目录可以直接
 /// 用文件管理器逐个看、逐个拷。封面与字体都是小文件，体积不是问题。
 pub fn backup_now() -> Result<PathBuf, String> {
-    let stamp = format!("{}", now_stamp());
-    let dir = backup_root().join(stamp);
+    let base = local_stamp();
+    let root = backup_root();
+    let mut stamp = base.clone();
+    let mut dir = root.join(&stamp);
+    // 同一秒内点两次备份时追加 -2 / -3，避免落进同一个目录互相覆盖。
+    let mut seq = 2u32;
+    while dir.exists() {
+        stamp = format!("{base}-{seq}");
+        dir = root.join(&stamp);
+        seq += 1;
+    }
     fs::create_dir_all(&dir).map_err(|e| format!("建备份目录失败：{e}"))?;
     let src = data_dir();
     for name in BACKUP_FILES {
@@ -751,11 +760,100 @@ pub fn restore_from(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn now_stamp() -> u64 {
-    std::time::SystemTime::now()
+/// 备份目录名：本地日期时间精确到秒（`2026-12-25 20-34-27`）。
+/// Windows 文件名不能含冒号，所以时/分/秒之间用 `-`；固定宽度 ISO 顺序，
+/// 直接按目录名倒序就是最新备份在前。
+fn local_stamp() -> String {
+    let (y, mo, d, h, mi, s) = local_now_ymdhms();
+    format!("{y:04}-{mo:02}-{d:02} {h:02}-{mi:02}-{s:02}")
+}
+
+#[cfg(windows)]
+fn local_now_ymdhms() -> (i32, u32, u32, u32, u32, u32) {
+    #[repr(C)]
+    struct WinSystemTime {
+        year: u16,
+        month: u16,
+        day_of_week: u16,
+        day: u16,
+        hour: u16,
+        minute: u16,
+        second: u16,
+        milliseconds: u16,
+    }
+    extern "system" {
+        fn GetLocalTime(lp_system_time: *mut WinSystemTime);
+    }
+    let mut t = WinSystemTime {
+        year: 0,
+        month: 0,
+        day_of_week: 0,
+        day: 0,
+        hour: 0,
+        minute: 0,
+        second: 0,
+        milliseconds: 0,
+    };
+    unsafe { GetLocalTime(&mut t) };
+    (t.year as i32, t.month as u32, t.day as u32, t.hour as u32, t.minute as u32, t.second as u32)
+}
+
+#[cfg(target_os = "android")]
+fn local_now_ymdhms() -> (i32, u32, u32, u32, u32, u32) {
+    unsafe {
+        let t = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&t, &mut tm).is_null() {
+            return utc_now_ymdhms();
+        }
+        (
+            tm.tm_year + 1900,
+            (tm.tm_mon + 1) as u32,
+            tm.tm_mday as u32,
+            tm.tm_hour as u32,
+            tm.tm_min as u32,
+            tm.tm_sec as u32,
+        )
+    }
+}
+
+#[cfg(all(not(windows), not(target_os = "android")))]
+fn local_now_ymdhms() -> (i32, u32, u32, u32, u32, u32) {
+    utc_now_ymdhms()
+}
+
+/// 兜底：Unix 纪元换算成 UTC 年月日时分秒（无时区库时至少保证日期格式合法）。
+#[allow(dead_code)]
+fn utc_now_ymdhms() -> (i32, u32, u32, u32, u32, u32) {
+    let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let days = secs.div_euclid(86_400);
+    let rem = secs.rem_euclid(86_400);
+    let (y, mo, d) = civil_from_days(days);
+    (
+        y as i32,
+        mo as u32,
+        d as u32,
+        (rem / 3600) as u32,
+        ((rem % 3600) / 60) as u32,
+        (rem % 60) as u32,
+    )
+}
+
+#[allow(dead_code)]
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
 /// 递归复制目录（已存在的同名文件直接覆盖）。
@@ -1769,6 +1867,24 @@ pub fn copy_into_library(src: &Path) -> Option<PathBuf> {
 mod tests {
     use super::{decode_note, encode_note, Highlight, Highlights};
     use std::collections::HashMap;
+
+    #[test]
+    fn backup_stamp_is_fixed_width_local_time() {
+        let s = super::local_stamp();
+        let b = s.as_bytes();
+        assert_eq!(b.len(), 19, "格式应为 YYYY-MM-DD HH-MM-SS: {s}");
+        assert_eq!(&s[4..5], "-");
+        assert_eq!(&s[7..8], "-");
+        assert_eq!(&s[10..11], " ");
+        assert_eq!(&s[13..14], "-");
+        assert_eq!(&s[16..17], "-");
+        for i in [0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18] {
+            assert!(b[i].is_ascii_digit(), "非数字位: {s}");
+        }
+        // 同格式按字符串倒序即按时间倒序。
+        assert!("2026-12-25 20-34-28" > "2026-12-25 20-34-27");
+        assert_eq!(super::civil_from_days(0), (1970, 1, 1));
+    }
 
     #[test]
     fn note_escapes_roundtrip() {

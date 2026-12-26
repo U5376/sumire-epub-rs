@@ -1342,9 +1342,8 @@ impl Renderer {
         }
 
         // 当前页可见行对应的显示偏移区间：划线 / 选区 / 装饰都按它裁剪，
-        // 否则邻页那一行的划线会跟着坐标落到页底留白带（甚至压进底栏）里。
-        let vis_offsets = visible_offsets(fr, visible.0, visible.1);
-
+        // 否则邻页那一行的划线会跟着坐标落到页底留白带（甚至压进底栏）里，
+        // 相关裁剪在 draw_highlights 内按可见行计算。
         self.draw_highlights(&mut pm, fr);
 
 
