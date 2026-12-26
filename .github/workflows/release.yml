@@ -29,6 +29,9 @@ jobs:
     uses: ./.github/workflows/android.yml
     with:
       min_api: ${{ inputs.min_api }}
+    # 复用工作流默认拿不到调用方的 secrets；不继承的话 android.yml 里的
+    # ANDROID_KEYSTORE_BASE64 为空，会退化成临时密钥签名，Release 的 APK 无法覆盖安装。
+    secrets: inherit
 
   publish:
     name: 发布 Release
@@ -57,7 +60,9 @@ jobs:
           cp rel/sumire-android-arm64/sumire-arm64-v8a.apk       "assets/sumire-$V-android-arm64.apk"
           cp rel/sumire-android-armv7/sumire-armeabi-v7a.apk     "assets/sumire-$V-android-armv7.apk"
           cp rel/sumire-android-x86_64/sumire-x86_64.apk         "assets/sumire-$V-android-x86_64.apk"
-          (cd rel/sumire-android-symbols-api* && zip -r -q "$GITHUB_WORKSPACE/assets/sumire-$V-android-symbols.zip" symbols)
+          # download-artifact 已把 upload 的 path 根（symbols）剥掉，
+          # 下载后直接是 arm64-v8a / armeabi-v7a / x86_64，没有 symbols 这一层。
+          (cd rel/sumire-android-symbols-api* && zip -r -q "$GITHUB_WORKSPACE/assets/sumire-$V-android-symbols.zip" arm64-v8a armeabi-v7a x86_64)
           ls -lh assets
 
       - name: 打注释标签并创建 Release
