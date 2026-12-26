@@ -106,6 +106,30 @@ fn background_pixmap(bg: theme::BgImg, pw: u32, ph: u32) -> (Option<(Arc<Pixmap>
     (p.map(|pm| (pm, opaque)), false)
 }
 
+/// 主题底图的整屏 Pic：供 UI 浮层（例如侧边目录抽屉）沿用同一张主题背景。
+/// 与整页渲染共用同一份铺好的底图，转成 `Pic` 后缓存复用（只在首次拷贝一次）。
+static BG_PIC_CACHE: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Option<Arc<crate::ui::Pic>>>>> =
+    std::sync::OnceLock::new();
+
+pub(crate) fn background_pic(bg: theme::BgImg, pw: u32, ph: u32) -> Option<Arc<crate::ui::Pic>> {
+    let key = bg_cache_key(bg, pw, ph);
+    let cache = BG_PIC_CACHE.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    if let Ok(g) = cache.lock() {
+        if let Some(v) = g.get(&key) {
+            return v.clone();
+        }
+    }
+    let (res, _) = background_pixmap(bg, pw, ph);
+    let pic = res.map(|(pm, _)| Arc::new(crate::ui::Pic::from_pixmap(pm.as_ref())));
+    if let Ok(mut g) = cache.lock() {
+        if g.len() >= 4 {
+            g.clear();
+        }
+        g.insert(key, pic.clone());
+    }
+    pic
+}
+
 /// 横向亚像素定位：把笔位量化到 1/4 像素，返回整像素基准 + 0~3 档位。
 ///
 /// 亚像素档位只影响贴图位置，字距仍按真实 advance 累加，避免逐字取整后整行漂移。

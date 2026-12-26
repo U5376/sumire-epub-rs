@@ -65,7 +65,8 @@ const fn day(
             [0x00, 0x78, 0xD4, 0x40]
         },
         emph: fg,
-        rule: mix(fg, bg, 1, 5),
+        // <hr> 分隔线：日间浅底用纯黑、深底（夜间 / 深色主题）反色用纯白。
+        rule: if dark { [0xFF, 0xFF, 0xFF] } else { [0x00, 0x00, 0x00] },
         bg_img,
         accent: ACCENT_DAY,
     }
@@ -87,7 +88,8 @@ const fn mk_night(name: &'static str, bg: [u8; 3], fg: [u8; 3]) -> Theme {
         rt_fg: mix(fg, bg, 4, 5),
         sel: [0x4F, 0xA8, 0xE8, 0x50],
         emph: fg,
-        rule: mix(fg, bg, 1, 5),
+        // 夜间主题是深底：分隔线反色为纯白（在深底上像发光的细白线）。
+        rule: [0xFF, 0xFF, 0xFF],
         bg_img: None,
         accent: ACCENT_NIGHT,
     }

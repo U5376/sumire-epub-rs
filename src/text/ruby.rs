@@ -16,6 +16,12 @@ fn rt_space_ok(prev: char, nxt: char) -> bool {
     prev.is_ascii() && nxt.is_ascii()
 }
 
+/// 管线内部标记（链接 / 弹注边界与序号）：绝不进入注音的 base / rt 文本。
+fn is_pipeline_mark(c: char) -> bool {
+    matches!(c, NOTEREF_START | NOTEREF_END | LINK_START | LINK_END)
+        || mark_idx_of(c).is_some()
+}
+
 /// 去掉 ruby 标记；每个 base+rt 配对单独生成注音单元。
 pub fn extract_rubies(
     text: &[char],
@@ -62,7 +68,7 @@ pub fn extract_rubies(
             if in_ruby {
                 if rt_mode {
                     for &c in chunk {
-                        if is_so_char(c) {
+                        if is_so_char(c) || is_pipeline_mark(c) {
                             continue;
                         }
                         if c.is_whitespace() {
@@ -81,7 +87,7 @@ pub fn extract_rubies(
                     }
                 } else {
                     for (k, &c) in chunk.iter().enumerate() {
-                        if is_so_char(c) {
+                        if is_so_char(c) || is_pipeline_mark(c) {
                             continue;
                         }
                         if c.is_whitespace() && c != '\u{a0}' {
@@ -205,10 +211,13 @@ pub fn extract_rubies(
     (out, out_map, rubies)
 }
 
+/// `rt` 是否整段都是标准圏点（兼容模式：把只含 `・` / `･` / `●` 的注音还原成傍点）。
+/// `•`（bullet）与 `·`（middot）不是同一种点号，原字形大小本就不同，不能一起归一成
+/// 统一半径的傍点圆点，所以留在 ruby 里按各自字形绘制。
 fn is_kenten_rt(rt: &str) -> bool {
     !rt.is_empty()
         && rt.chars()
-            .all(|c| matches!(c, '・' | '･' | '•' | '●' | '\u{b7}') || c.is_whitespace())
+            .all(|c| matches!(c, '・' | '･' | '●') || c.is_whitespace())
 }
 
 /// 把「注音整段只是点」的 ruby（兼容模式傍点）还原成普通文字 + 傍点区间。

@@ -4,20 +4,25 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::mpsc::{channel, Receiver};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 use crate::epub::container::{dir_of, normalize_path, Archive};
 use crate::layout::{Layout, LayoutEngine, StyleMap};
 use crate::text::{self, ReaderView};
 
+/// 后台章节队列：`prio` 数字越小越先处理（0 = 目录跳转目标章，1 = 普通邻章预载）。
 pub struct PreJob {
     pub seq: u64,
+    pub prio: u8,
     pub path: PathBuf,
     pub chapter: usize,
     pub chapter_name: String,
     pub dir: String,
     pub sig: u64,
+    /// 目录跳转锚点（普通邻章预载为空串）。
+    pub anchor: String,
     pub indent: usize,
     pub w: f32,
     pub h: f32,
@@ -35,10 +40,17 @@ pub struct PreDone {
     pub view: ReaderView,
     pub layout: Layout,
     pub dims: Vec<(String, (f32, f32))>,
+    /// 若请求带锚点，这里给出锚点在显示文本里的偏移（找不到为 None）。
+    pub anchor_disp: Option<usize>,
+}
+
+struct JobShared {
+    q: Mutex<Vec<PreJob>>,
+    cv: Condvar,
 }
 
 pub struct ChapterPrefetcher {
-    tx: Sender<PreJob>,
+    shared: Arc<JobShared>,
     rx: Receiver<PreDone>,
     next_seq: u64,
     /// 返回书架 / 换书时置位：工作线程丢掉排队中的旧章任务，尽快退出，不再和书架/新书抢 CPU。
@@ -48,18 +60,48 @@ pub struct ChapterPrefetcher {
 impl Drop for ChapterPrefetcher {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
+        self.shared.cv.notify_all();
     }
 }
 
 impl ChapterPrefetcher {
     pub fn new() -> Self {
-        let (tx, rx_job) = channel::<PreJob>();
+        let shared = Arc::new(JobShared {
+            q: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+        });
         let (tx_done, rx_done) = channel::<PreDone>();
         let closed = Arc::new(AtomicBool::new(false));
         let closed_w = closed.clone();
+        let shared_w = shared.clone();
         std::thread::spawn(move || {
             let mut cache: Option<(PathBuf, Archive)> = None;
-            while let Ok(job) = rx_job.recv() {
+            loop {
+                // 按优先级取任务：目录跳转（prio 0）会插到排队的邻章预载前面。
+                let job = {
+                    let mut g = match shared_w.q.lock() {
+                        Ok(g) => g,
+                        Err(e) => e.into_inner(),
+                    };
+                    loop {
+                        if closed_w.load(Ordering::Acquire) {
+                            break None;
+                        }
+                        let pick = g
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(i, j)| (j.prio, *i))
+                            .map(|(i, _)| i);
+                        if let Some(i) = pick {
+                            break Some(g.remove(i));
+                        }
+                        g = match shared_w.cv.wait_timeout(g, Duration::from_millis(60)) {
+                            Ok((ng, _)) => ng,
+                            Err(e) => e.into_inner().0,
+                        };
+                    }
+                };
+                let Some(job) = job else { break };
                 if closed_w.load(Ordering::Acquire) {
                     break;
                 }
@@ -138,6 +180,18 @@ impl ChapterPrefetcher {
                     &view.emph,
                 );
                 let dims: Vec<(String, (f32, f32))> = img_dims.into_iter().collect();
+                // 目录跳转锚点页面偏移在后台一次算好，UI 线程接管后直接翻到该页，
+                // 不用再读一遍章节源码。
+                let anchor_disp = if job.anchor.trim().is_empty() {
+                    None
+                } else {
+                    let a = job.anchor.trim();
+                    super::find_anchor(&source, a).map(|src_off| {
+                        let disp = text::bisect_left(&view.src_map, src_off as u32);
+                        let last = view.src_map.len().saturating_sub(1);
+                        disp.min(last)
+                    })
+                };
                 if tx_done
                     .send(PreDone {
                         seq: job.seq,
@@ -146,6 +200,7 @@ impl ChapterPrefetcher {
                         view,
                         layout,
                         dims,
+                        anchor_disp,
                     })
                     .is_err()
                 {
@@ -154,7 +209,7 @@ impl ChapterPrefetcher {
             }
         });
         Self {
-            tx,
+            shared,
             rx: rx_done,
             next_seq: 1,
             closed,
@@ -165,11 +220,15 @@ impl ChapterPrefetcher {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.wrapping_add(1);
         job.seq = seq;
-        if self.tx.send(job).is_ok() {
-            seq
-        } else {
-            0
+        {
+            let mut g = match self.shared.q.lock() {
+                Ok(g) => g,
+                Err(e) => e.into_inner(),
+            };
+            g.push(job);
         }
+        self.shared.cv.notify_one();
+        seq
     }
 
     pub fn try_take(&self) -> Option<PreDone> {
@@ -193,11 +252,13 @@ pub fn neighbor_job(
     let ch = reader.book.chapters.get(chapter)?;
     Some(PreJob {
         seq: 0,
+        prio: 1,
         path: reader.book.path.clone(),
         chapter,
         chapter_name: ch.name.clone(),
         dir: dir_of(&ch.name),
         sig,
+        anchor: String::new(),
         indent: reader.indent,
         w: reader.w,
         h: reader.h,
@@ -207,4 +268,17 @@ pub fn neighbor_job(
         pad_y: reader.pad_y(),
         styles: reader.styles.clone(),
     })
+}
+
+/// 目录跳转目标章请求：走最高优先级，结果由 `Reader::adopt_jump` 接管为当前章。
+pub fn jump_job(
+    reader: &super::Reader,
+    chapter: usize,
+    sig: u64,
+    anchor: &str,
+) -> Option<PreJob> {
+    let mut job = neighbor_job(reader, chapter, sig)?;
+    job.prio = 0;
+    job.anchor = anchor.trim().to_string();
+    Some(job)
 }

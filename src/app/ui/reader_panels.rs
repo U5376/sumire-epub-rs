@@ -4,7 +4,7 @@
 
 use super::super::{chapter_name, ease_out, hl_color, pg_label, wid, ACCENT, HL_PRESETS};
 use super::{bar_layout, PANEL_CONTENT_H, PANEL_PAGES, PANEL_TABS_H};
-use crate::app::App;
+use crate::app::{App, PendingJump, TocPress, TocRow};
 use crate::epub::{Book, TocNode};
 use crate::render::theme::Theme;
 use crate::settings::{
@@ -12,6 +12,9 @@ use crate::settings::{
     SPACING_MAX, SPACING_MIN, TYPO_PRESETS, TYPO_SLOTS, UI_SCALE_MAX, UI_SCALE_MIN, ZONE_MAX, ZONE_MIN,
 };
 use crate::ui::{Color, Icon, Pos, Rect, Style, Ui};
+
+/// 侧边栏当前选中项颜色（tab 选中态 / 目录当前条目标题）：明亮的暖红 #E8554D。
+const DRAWER_SELECTED: Color = Color::rgb(0xE8, 0x55, 0x4D);
 
 /// 面板展开时的一行设置项：标签 + 中间滑条（粗调） + 深色步进器（精确微调），返回新值（未改动为 None）。
 /// `step` 即步进器精度：显示两位小数用 0.01、一位小数用 0.1、整数用 1；滑条拖动结果也按 step 量化。
@@ -143,16 +146,70 @@ fn panel_tab_icon(ui: &mut Ui, i: usize, cx: f32, cy: f32, col: Color) {
     }
 }
 
-/// 目录树里的一行（扁平化后的显示行）。
-struct TocRow {
-    depth: usize,
-    title: String,
-    ch: Option<usize>,
-    anchor: String,
-    key: String,
-    has_kids: bool,
-    open: bool,
+/// 目录树里是否存在某个标题（含被折叠隐藏的子项）：折叠后用于判断当前章条目是否被藏起来。
+fn toc_has_title(nodes: &[TocNode], title: &str) -> bool {
+    nodes
+        .iter()
+        .any(|n| n.title.trim() == title || toc_has_title(&n.children, title))
 }
+
+/// 在完整目录树里找当前章条目的祖先路径（不含目标自身），返回各祖先节点的折叠 key。
+/// `require_ch=false` 时只按标题匹配（用于同章多条目或沿用前章标题的章节）。
+fn toc_find_path(
+    nodes: &[TocNode],
+    book: &Book,
+    depth: usize,
+    head: &str,
+    cur_ch: usize,
+    require_ch: bool,
+    ancestors: &mut Vec<String>,
+) -> Option<Vec<String>> {
+    for (i, n) in nodes.iter().enumerate() {
+        let title = if n.title.is_empty() {
+            "（无标题）".to_string()
+        } else {
+            n.title.clone()
+        };
+        let raw = if n.href.is_empty() {
+            format!("{}#{}#{}", depth, i, title)
+        } else {
+            n.href.clone()
+        };
+        let key = format!("{}::{}", book.id, raw);
+        let ch_ok = book.chapter_by_href(&n.href) == Some(cur_ch);
+        let is_target = if head.is_empty() {
+            ch_ok
+        } else {
+            n.title.trim() == head && (!require_ch || ch_ok)
+        };
+        if is_target {
+            return Some(ancestors.clone());
+        }
+        ancestors.push(key);
+        if let Some(p) = toc_find_path(&n.children, book, depth + 1, head, cur_ch, require_ch, ancestors) {
+            ancestors.pop();
+            return Some(p);
+        }
+        ancestors.pop();
+    }
+    None
+}
+
+fn toc_find_ancestors(book: &Book, head: &str, cur_ch: usize) -> Option<Vec<String>> {
+    let mut anc = Vec::new();
+    if let Some(p) = toc_find_path(&book.toc, book, 0, head, cur_ch, !head.is_empty(), &mut anc) {
+        return Some(p);
+    }
+    if !head.is_empty() {
+        anc.clear();
+        if let Some(p) = toc_find_path(&book.toc, book, 0, head, cur_ch, false, &mut anc) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+/// 目录树里的一行（扁平化后的显示行）：定义见 `crate::app::TocRow`。
 
 /// 把目录树按折叠表展开成显示行（旧 egui 版同款 key：`book.id::href`，空 href 退化成路径）。
 fn collect_toc(book: &Book, nodes: &[TocNode], depth: usize, collapsed: &std::collections::HashSet<String>, out: &mut Vec<TocRow>) {
@@ -166,6 +223,7 @@ fn collect_toc(book: &Book, nodes: &[TocNode], depth: usize, collapsed: &std::co
             n.href.clone()
         };
         let key = format!("{}::{}", book.id, raw);
+        let uniq = format!("{key}#{depth}#{i}#{title}");
         let has_kids = !n.children.is_empty();
         let open = has_kids && !collapsed.contains(&key);
         out.push(TocRow {
@@ -174,6 +232,7 @@ fn collect_toc(book: &Book, nodes: &[TocNode], depth: usize, collapsed: &std::co
             ch: idx,
             anchor,
             key,
+            uniq,
             has_kids,
             open,
         });
@@ -191,14 +250,25 @@ struct DrawerLook {
     meta: Color,
     /// 时间 / 次要提示（#999999）。
     hint: Color,
-    /// 分隔线（#EEEEEE / 夜间 12% 文字色）。
-    div: Color,
     /// 按压态 #17565656。
     press: Color,
     /// 强调色（日 #65A7FF / 夜 #B24997）。
     accent: Color,
     /// 10% 文字色发丝线。
     hairline: Color,
+}
+
+/// 侧边目录抽屉的背景：沿用主题背景（纯色 + 主题底图，和阅读页同一张底图对齐）。
+fn fill_drawer_bg(ui: &mut Ui, r: Rect, th: &Theme, w: f32, h: f32) {
+    ui.fill_rect(r, Color::rgb(th.bg[0], th.bg[1], th.bg[2]));
+    if let Some(bg) = th.bg_img {
+        let (sw, sh) = ui.surface.size();
+        if let Some(pic) = crate::render::background_pic(bg, sw, sh) {
+            ui.push_clip(r);
+            ui.draw_pic(&pic, Rect::new(0.0, 0.0, w, h), 0.0, 1.0);
+            ui.pop_clip();
+        }
+    }
 }
 
 /// 4×1 点状虚线（`repeat_line.png` 平铺效果）：每 2dp 画 1dp 的点。
@@ -324,6 +394,13 @@ impl App {
         if self.panel_t > 0.002 {
             self.draw_panel(ui, th, st);
         }
+        if self.font_pick_open {
+            if self.show_panel && self.panel_t > 0.002 {
+                self.draw_font_pick(ui);
+            } else {
+                self.font_pick_open = false;
+            }
+        }
         if self.sidebar_t > 0.002 {
             if !self.sidebar {
                 // 收起动画中：抽屉只剩残影，不再吃掉底下底栏按钮的点击
@@ -336,6 +413,9 @@ impl App {
         }
         if self.note_peek.is_some() {
             self.draw_note_peek(ui);
+        }
+        if self.aside.is_some() {
+            self.draw_aside(ui);
         }
         // 选区手柄与放大镜是前景层：压在笔记浮窗 / 其它浮层之上，拖手柄时永远看得见。
         self.draw_selection_overlay(ui, th);
@@ -388,6 +468,108 @@ impl App {
         self.note_rect = Some(win);
     }
 
+    /// 弹注浮窗（对照旧 egui 版 aside_popup）：只显示 aside 注释正文，再点一下任意处关闭。
+    /// 日间夜间统一配色：浅黄气泡 + 深橄榄字，无边框无阴影，带指向锚点的小三角。
+    /// 位置按触发所在行的位置自动上下展开，避免遮住触发当行，并整体夹在屏幕内。
+    fn draw_aside(&mut self, ui: &mut Ui) {
+        let Some((text, at)) = self
+            .aside
+            .as_ref()
+            .map(|(t, _, p)| (t.trim().to_string(), *p))
+        else {
+            return;
+        };
+        const FONT: f32 = 14.0;
+        const PAD: f32 = 10.0;
+        const TAIL_H: f32 = 7.0;
+        const TAIL_W: f32 = 7.0;
+        const GAP: f32 = 5.0;
+        let bg = Color::rgb(0xFF, 0xF7, 0xC2);
+        let ink_col = Color::rgb(0x7F, 0x7B, 0x61);
+        let z = self.settings.ui_scale.clamp(0.5, 3.0);
+        // 触发所在行在屏幕上的上下边界（UI 点）；定位不到时退回点击点附近。
+        let (line_top, line_bot) = self
+            .reader
+            .as_ref()
+            .and_then(|r| {
+                let ly = at.y * z + r.scroll;
+                let li = r.layout.line_index_at_y(ly)?;
+                let ln = &r.layout.lines[li];
+                Some((
+                    (ln.y_top - r.scroll) / z,
+                    (ln.y_top + ln.height - r.scroll) / z,
+                ))
+            })
+            .unwrap_or((at.y - 12.0, at.y + 12.0));
+        // 估算单行内容宽度（CJK 全角、西文半角），只用来定浮层宽度。
+        let ink: f32 = text
+            .chars()
+            .map(|c| if crate::text::is_wide(c) { FONT } else { FONT * 0.55 })
+            .sum();
+        let max_w = (ui.w - 16.0).clamp(120.0, 420.0);
+        let want = (ink + 2.0 * PAD + 8.0).clamp(120.0, max_w);
+        let lines = ui.wrap_text(&text, (want - 2.0 * PAD).max(40.0), FONT, false);
+        let lh = FONT * 1.35;
+        let body_h = lines.len().max(1) as f32 * lh + 2.0 * PAD;
+        let px = (at.x - want * 0.5).clamp(8.0, (ui.w - want - 8.0).max(8.0));
+        // 正文在屏幕上半 → 气泡往下方显示；在下半 → 往上方显示。
+        // 下方：三角在上（占 TAIL_H），气泡顶 = line_bot + GAP + TAIL_H，底 = 顶 + body_h。
+        // 上方：气泡底 = line_top - GAP - TAIL_H，三角在下（占 TAIL_H），气泡顶 = 底 - body_h。
+        let half = ui.h * 0.5;
+        let line_cy = (line_top + line_bot) * 0.5;
+        let mut below = line_cy < half;
+        let below_y = line_bot + GAP + TAIL_H;
+        let above_y = line_top - GAP - TAIL_H - body_h;
+        let fits_below = below_y + body_h <= ui.h - 8.0;
+        let fits_above = above_y >= 8.0;
+        if below && !fits_below && fits_above {
+            below = false;
+        } else if !below && !fits_above && fits_below {
+            below = true;
+        }
+        let py = if below {
+            below_y.clamp(8.0 + TAIL_H, (ui.h - body_h - 8.0).max(8.0 + TAIL_H))
+        } else {
+            above_y.clamp(8.0, (ui.h - body_h - TAIL_H - 8.0).max(8.0))
+        };
+        let win = Rect::new(px, py, want, body_h);
+        // 小三角指向锚点横坐标（夹在气泡内，避免跑到圆角外）。
+        let tx = at.x.clamp(win.x + 12.0, win.right() - 12.0);
+        if below {
+            // 气泡在下方：三角朝上，底边贴气泡顶边
+            ui.fill_poly(
+                &[
+                    (tx - TAIL_W, win.y + 1.0),
+                    (tx + TAIL_W, win.y + 1.0),
+                    (tx, win.y - TAIL_H),
+                ],
+                bg,
+            );
+        } else {
+            // 气泡在上方：三角朝下，底边贴气泡底边
+            let by = win.bottom() - 1.0;
+            ui.fill_poly(
+                &[
+                    (tx - TAIL_W, by),
+                    (tx + TAIL_W, by),
+                    (tx, by + TAIL_H),
+                ],
+                bg,
+            );
+        }
+        ui.fill_round_rect(win, 10.0, bg);
+        for (i, l) in lines.iter().enumerate() {
+            ui.text_left(
+                l,
+                win.x + PAD,
+                win.y + PAD + lh * (i as f32 + 0.5),
+                FONT,
+                ink_col,
+                false,
+            );
+        }
+    }
+
     /// 过伸区域内的内联手势提示（偏黑灰底上的浅色字，不用浮窗胶囊）。
     fn drag_hint(&self, ui: &mut Ui, txt: &str, k: f32, cy: f32) {
         let a = (236.0 * k.clamp(0.0, 1.0)) as u8;
@@ -422,7 +604,9 @@ impl App {
         ui.fill_rect(Rect::new(0.0, y_bot, w, 0.5), faint);
         let mut page = self.panel_page.min(PANEL_PAGES - 1);
         // 设置面板三页支持左右拖动切换（子面板展开时禁用，避免和取色 / 滚动冲突）
-        let sub_open = (page == 1 && self.typo_edit) || (page == 0 && self.theme_edit);
+        let sub_open = (page == 1 && self.typo_edit)
+            || (page == 0 && self.theme_edit)
+            || self.font_pick_open;
         let dt = if ui.input.dt > 0.0 { ui.input.dt } else { 0.016 };
         // ---- 松手吸附动画：平滑滑到相邻页 / 弹回原页 ----
         if self.panel_slide_anim {
@@ -1085,7 +1269,7 @@ impl App {
             self.mark_read_style(now);
         }
 
-        // 第二行：字体（点击在 自动 → 字体列表 → 自动 间轮换，不弹下拉）
+        // 第二行：字体（点击展开下拉列表，选「自动」或字体库里的某个字体族）
         let r1 = Rect::new(left, y0 + row_h, w, row_h);
         ui.text_left("字体", r1.x, r1.cy(), 14.5, fg, false);
         let fname = if self.settings.font.is_empty() { "自动".to_string() } else { self.settings.font.clone() };
@@ -1095,23 +1279,12 @@ impl App {
         ui.stroke_round_rect(fr, 7.0, 1.0, faint);
         let shown = ui.fit_text(&fname, fr.w - 42.0, 13.5, false);
         ui.text_left(&shown, fr.x + 10.0, fr.cy(), 13.5, fg, false);
-        // 上下小箭头提示可循环切换
+        // 向下小箭头提示可展开下拉
         let ax = fr.right() - 14.0;
-        ui.fill_poly(&[(ax - 4.5, ax * 0.0 + fr.cy() - 2.0), (ax + 4.5, fr.cy() - 2.0), (ax, fr.cy() + 3.5)], dim);
-        if fresp.clicked && !self.fonts_list.is_empty() {
-            let n = self.fonts_list.len() + 1;
-            let cur_i = if self.settings.font.is_empty() {
-                0
-            } else {
-                self.fonts_list.iter().position(|f| *f == self.settings.font).map(|i| i + 1).unwrap_or(0)
-            };
-            let next = (cur_i + 1) % n;
-            self.settings.font = if next == 0 { String::new() } else { self.fonts_list[next - 1].clone() };
-            self.queue_settings_save();
-            self.reload_fonts();
-            self.mark_read_style(now);
-            let name = if self.settings.font.is_empty() { "系统默认".to_string() } else { self.settings.font.clone() };
-            self.toast(format!("正文字体：{name}"));
+        ui.fill_poly(&[(ax - 4.5, fr.cy() - 2.0), (ax + 4.5, fr.cy() - 2.0), (ax, fr.cy() + 3.5)], dim);
+        if fresp.clicked {
+            self.font_pick_open = !self.font_pick_open;
+            self.font_pick_scroll = 0.0;
         }
 
         // 第三行：排版预设（紧凑 / 标准 / 宽松 / 自定义）
@@ -1171,6 +1344,82 @@ impl App {
         }
         for k in 1..4 {
             ui.fill_rect(Rect::new(left, y0 + row_h * k as f32, w, 1.0), faint.fade(0.5));
+        }
+    }
+
+    /// 字体下拉选择窗：锚在面板「字体」行上方，列出「自动」+ fonts_list，
+    /// 点选项即切换正文字体；点窗外或返回键关闭。
+    fn draw_font_pick(&mut self, ui: &mut Ui) {
+        let w = ui.w;
+        let h = ui.h;
+        // 全屏遮罩先登记（在下层），点窗外归它收起下拉；选项行后登记压在遮罩之上。
+        let outside = ui.blocker(wid("font_pick_mask", 0), Rect::new(0.0, 0.0, w, h)).clicked;
+        // 与 panel_font_page 同一套几何，定位「字体」按钮，下拉窗右对齐并向上展开。
+        let slide = ease_out(self.bars_t);
+        let (y_bot, _panel_px, _prog_h, _tool_h) = bar_layout(h, self.panel_t, slide);
+        let panel_w = (w - 48.0).clamp(220.0, 420.0);
+        let right = w * 0.5 + panel_w * 0.5;
+        let fr = Rect::new(right - 176.0, y_bot + 16.0 + 52.0 + 8.0, 176.0, 36.0);
+        let pop_w = fr.w.max(200.0);
+        let row_h = 44.0;
+        let n = self.fonts_list.len() + 1;
+        let visible = ((fr.y - 16.0) / row_h).floor().max(1.0) as usize;
+        let show = n.min(visible.max(1).min(8));
+        let pop_h = show as f32 * row_h + 8.0;
+        let pop_x = (fr.right() - pop_w).clamp(8.0, (w - pop_w - 8.0).max(8.0));
+        let pop_y = (fr.y - 6.0 - pop_h).clamp(8.0, (h - pop_h - 8.0).max(8.0));
+        let win = Rect::new(pop_x, pop_y, pop_w, pop_h);
+        ui.fill_round_rect(Rect::new(win.x, win.y + 3.0, win.w, win.h), 8.0, Color::rgba(0, 0, 0, 60));
+        ui.fill_round_rect(win, 8.0, Color::rgb(38, 38, 40));
+        ui.stroke_round_rect(win, 8.0, 1.0, Color::rgba(255, 255, 255, 78));
+        let list = Rect::new(win.x + 4.0, win.y + 4.0, win.w - 8.0, win.h - 8.0);
+        ui.push_clip(list);
+        let content_h = n as f32 * row_h;
+        { let mut __sc = self.font_pick_scroll; self.list_scroll(ui, list, content_h, &mut __sc); self.font_pick_scroll = __sc; }
+        let y0 = list.y - self.font_pick_scroll;
+        let mut pick: Option<String> = None;
+        for i in 0..n {
+            let y = y0 + i as f32 * row_h;
+            if y + row_h < list.y || y > list.bottom() {
+                continue;
+            }
+            let (fam, label) = if i == 0 {
+                (String::new(), "自动".to_string())
+            } else {
+                let f = self.fonts_list[i - 1].clone();
+                (f.clone(), f)
+            };
+            let on = self.settings.font == fam;
+            let rr = Rect::new(list.x, y, list.w, row_h);
+            let resp = ui.hit(wid("font_pick_row", i as i64), rr);
+            if resp.down {
+                ui.fill_rect(rr, Color::rgba(255, 255, 255, 32));
+            } else if on {
+                ui.fill_rect(rr, Color::rgba(255, 255, 255, 18));
+            }
+            let shown = ui.fit_text(&label, rr.w - 44.0, 14.0, on);
+            ui.text_left(&shown, rr.x + 12.0, rr.cy(), 14.0, if on { ACCENT } else { Color::white() }, on);
+            if on {
+                ui.icon(Icon::Check, rr.right() - 18.0, rr.cy(), 16.0, ACCENT, 2.2);
+            }
+            ui.fill_rect(Rect::new(rr.x + 8.0, rr.bottom() - 0.5, rr.w - 16.0, 0.5), Color::rgba(255, 255, 255, 20));
+            if resp.clicked {
+                pick = Some(fam);
+            }
+        }
+        ui.pop_clip();
+        if outside || pick.is_some() {
+            self.font_pick_open = false;
+        }
+        if let Some(f) = pick {
+            if self.settings.font != f {
+                self.settings.font = f;
+                self.queue_settings_save();
+                self.reload_fonts();
+                self.mark_read_style(self.time);
+                let name = if self.settings.font.is_empty() { "自动".to_string() } else { self.settings.font.clone() };
+                self.toast(format!("正文字体：{name}"));
+            }
         }
     }
 
@@ -1279,7 +1528,6 @@ impl App {
         let hairline = Color::rgba(th.fg[0], th.fg[1], th.fg[2], 26); // 10% 文字色
         let item_text = if night { fg_c } else { Color::rgb(0x58, 0x58, 0x58) };
         let press_c = Color::rgba(0x56, 0x56, 0x56, 0x17); // color_chap_select #17565656
-        let div_c = if night { Color::rgba(th.fg[0], th.fg[1], th.fg[2], 30) } else { Color::rgb(0xEE, 0xEE, 0xEE) };
         let meta_c = if night { Color::rgba(th.fg[0], th.fg[1], th.fg[2], 170) } else { Color::rgb(0x66, 0x66, 0x66) };
         let hint_c = if night { Color::rgba(th.fg[0], th.fg[1], th.fg[2], 130) } else { Color::rgb(0x99, 0x99, 0x99) };
 
@@ -1341,7 +1589,8 @@ impl App {
             // 点右侧露出的遮罩关闭（收起动画期间不登记，免得吃掉底栏按钮）
             if ui.hit(wid("drawer_mask", 0), Rect::new(mask_x, 0.0, w - mask_x, h)).clicked {
                 self.drawer_close(0.0);
-                return;
+                // 不能 return：这一帧 sidebar_t 还是打开位置，提前返回会让抽屉先消失、
+                // 下一帧动画再冒出来，收起瞬间闪一下。继续画完本帧，下一帧起平滑滑出。
             }
         }
         // ---- 右侧 5dp 投影：贴边 #55333333 → 向右透明 ----
@@ -1350,7 +1599,7 @@ impl App {
             ui.hgrad(Rect::new(edge, 0.0, sh, h), Color::rgba(0x33, 0x33, 0x33, 0x55), Color::rgba(0x33, 0x33, 0x33, 0));
         }
         let pr = Rect::new(x, 0.0, dw, h);
-        ui.fill_rect(pr, Color::rgb(th.bg[0], th.bg[1], th.bg[2]));
+        fill_drawer_bg(ui, pr, th, w, h);
         let _ = ui.blocker(wid("drawer_bg", 0), pr);
 
         // ---- 标题 / 作者 ----
@@ -1380,11 +1629,11 @@ impl App {
         let div_y = y;
         ui.fill_rect(Rect::new(x, div_y, dw, 1.0), hairline);
 
-        // ---- ZYTabView：55dp，书签 / 笔记 / 目录 ----
+        // ---- ZYTabView：55dp，书签 / 划线/笔记 / 目录 ----
         let tabs_y = div_y + 1.0;
         let tabs_h = 55.0;
         let tw = dw / 3.0;
-        let labels = ["书签", "笔记", "目录"];
+        let labels = ["书签", "划线/笔记", "目录"];
         let cur = (self.toc_tab as usize).min(2);
         for i in 0..3usize {
             let r = Rect::new(x + tw * i as f32, tabs_y, tw, tabs_h);
@@ -1393,29 +1642,53 @@ impl App {
                 self.drawer_select_tab(i as u8);
             }
         }
-        // 底部指示条：高 2dp，圆角 3px，宽 = 面板宽/3；250ms 橡皮筋（左 acc(t,3) / 右 dec(t,3)）
-        let old_i = self.tab_ind_from;
-        let new_i = self.tab_ind_to;
-        let (left_i, right_i) = if self.tab_ind_t0 >= 0.0 {
-            let p = ((self.time - self.tab_ind_t0) / 0.25).clamp(0.0, 1.0) as f32;
-            let acc = p * p * p;
-            let dec = 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p);
-            (old_i + (new_i - old_i) * acc, old_i + 1.0 + (new_i - old_i) * dec)
-        } else {
-            (cur as f32, cur as f32 + 1.0)
+        // 选中指示条：宽度比选中文字略长（文字宽 + 12dp，居中于 tab），高 3dp（原 2dp +1px）；
+        // 250ms 橡皮筋（左 acc(t,3) / 右 dec(t,3)）。
+        let bar_ws = [
+            (ui.text_w(labels[0], 15.0, false) + 12.0).clamp(16.0, tw - 8.0),
+            (ui.text_w(labels[1], 15.0, false) + 12.0).clamp(16.0, tw - 8.0),
+            (ui.text_w(labels[2], 15.0, false) + 12.0).clamp(16.0, tw - 8.0),
+        ];
+        let bar_span = |i: f32| -> (f32, f32) {
+            let i = i.round().clamp(0.0, 2.0) as usize;
+            let bw = bar_ws[i];
+            let cx = x + tw * (i as f32 + 0.5);
+            (cx - bw * 0.5, cx + bw * 0.5)
         };
         for (i, label) in labels.iter().enumerate() {
             let on = i == cur;
-            let col = if on { accent } else { fg_c };
+            let col = if on { DRAWER_SELECTED } else { fg_c };
             ui.text_center(label, x + tw * (i as f32 + 0.5), tabs_y + tabs_h * 0.5 - 1.0, 15.0, col, false);
         }
-        let ind_y = tabs_y + tabs_h - 2.0;
-        let ix0 = x + tw * left_i.max(0.0);
-        let ix1 = x + tw * right_i.min(3.0);
-        if ix1 - ix0 > 1.0 {
-            ui.fill_round_rect(Rect::new(ix0.max(x), ind_y, (ix1 - ix0).min(dw), 2.0), 1.0, accent);
+        let (ix0, ix1) = if self.tab_ind_t0 >= 0.0 {
+            let p = ((self.time - self.tab_ind_t0) / 0.25).clamp(0.0, 1.0) as f32;
+            let acc = p * p * p;
+            let dec = 1.0 - (1.0 - p) * (1.0 - p) * (1.0 - p);
+            let (ol, or) = bar_span(self.tab_ind_from);
+            let (nl, nr) = bar_span(self.tab_ind_to);
+            // 前缘用 decelerate 先走、后缘用 accelerate 慢跟：向右移动时右缘领跑，
+            // 向左移动时左缘领跑，否则左移会让右缘越过左缘把宽度挤成负数导致指示条消失。
+            let (kl, kr) = if self.tab_ind_to > self.tab_ind_from {
+                (acc, dec)
+            } else {
+                (dec, acc)
+            };
+            (ol + (nl - ol) * kl, or + (nr - or) * kr)
+        } else {
+            bar_span(cur as f32)
+        };
+        let ind_h = 3.0;
+        let ind_y = tabs_y + tabs_h - ind_h;
+        ui.fill_rect(Rect::new(x, tabs_y + tabs_h - 1.0, dw, 1.0), hairline);
+        let bx0 = ix0.clamp(x, x + dw);
+        let bx1 = ix1.clamp(x, x + dw);
+        if bx1 - bx0 > 1.0 {
+            ui.fill_round_rect(
+                Rect::new(bx0, ind_y, bx1 - bx0, ind_h),
+                ind_h * 0.5,
+                DRAWER_SELECTED,
+            );
         }
-        ui.fill_rect(Rect::new(x, ind_y + 2.0 - 1.0, dw, 1.0), hairline);
 
         // ---- 内容区 ----
         let body_top = tabs_y + tabs_h;
@@ -1423,9 +1696,9 @@ impl App {
         let body = Rect::new(x, body_top, dw, (h - body_top - export_h).max(1.0));
         ui.push_clip(body);
         match cur {
-            0 => self.draw_marks_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, div: div_c, press: press_c, accent, hairline }),
-            1 => self.draw_notes_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, div: div_c, press: press_c, accent, hairline }),
-            _ => self.draw_toc_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, div: div_c, press: press_c, accent, hairline }),
+            0 => self.draw_marks_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, press: press_c, accent, hairline }),
+            1 => self.draw_notes_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, press: press_c, accent, hairline }),
+            _ => self.draw_toc_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, press: press_c, accent, hairline }),
         }
         ui.pop_clip();
         self.drawer_scroll_to_current = false;
@@ -1433,8 +1706,8 @@ impl App {
         // ---- 笔记 tab 底部导出条：50dp，顶线 0.5dp，蓝字 ----
         if cur == 1 {
             let er = Rect::new(x, h - export_h, dw, export_h);
-            ui.fill_rect(er, Color::rgb(th.bg[0], th.bg[1], th.bg[2]));
-            ui.fill_rect(Rect::new(x, er.y, dw, 0.5), div_c);
+            fill_drawer_bg(ui, er, th, w, h);
+            ui.fill_rect(Rect::new(x, er.y, dw, 0.5), hairline);
             let resp = ui.hit(wid("notes_export", 0), er);
             if resp.down {
                 ui.fill_rect(er, press_c);
@@ -1529,98 +1802,328 @@ impl App {
         ui.text_center(text, cx, y0 + h + 10.0 + 10.0, 14.0, txt, false);
     }
 
-    /// 目录树：按 depth 缩进 20dp/级，行高 52.7dp，15sp；当前章强调色；有子项标题追加 ▼/▶；
-    /// 行间 4×1 点状虚线；按压整行 #17565656；当前章打开时自动滚到可见。
+    /// 目录树：按 depth 缩进 20dp/级，行高 52.7dp，15sp；当前条目强调色；有子项标题追加 ▼/▶；
+    /// 行间 4×1 点状虚线；按压整行 #17565656；当前条目打开时自动滚到可见。
+    ///
+    /// 当前条目按「目标页」判定（无锚点条目指向章首页，有锚点解析到锚点所在页），
+    /// 同一章里多个目录条目分别指向不同页时只高亮当前阅读位置对应的那一条；
+    /// 目标页相同的并列条目（例：同一章开头重复登记）由 `toc_active_key` 记住上次点击项。
     fn draw_toc_list(&mut self, ui: &mut Ui, _st: &Style, body: Rect, lk: &DrawerLook) {
-        let cur = self.reader.as_ref().map(|r| r.chapter).unwrap_or(0);
-        let Some(r) = self.reader.as_ref() else { return };
-        let toc = r.book.toc.clone();
-        let collapsed = self.settings.toc_collapsed.clone();
-        let mut flat: Vec<TocRow> = Vec::new();
-        collect_toc(&r.book, &toc, 0, &collapsed, &mut flat);
+        // 折叠集哈希：只在折叠 / 展开或换书时重建扁平表，避免每帧深拷贝整个目录树
+        // 且逐条 chapter_by_href 扫描（大目录时这就是展开 / 折叠很卡的根因）。
+        let sig_hash = {
+            let mut h = 0u64;
+            for k in &self.settings.toc_collapsed {
+                for b in k.bytes() {
+                    h = h.wrapping_mul(131).wrapping_add(b as u64);
+                }
+                h = h.wrapping_mul(131).wrapping_add(1);
+            }
+            h
+        };
+        let need_rebuild = self.toc_flat_sig.as_ref() != Some(&(self.cur_key.clone(), sig_hash));
+        if need_rebuild {
+            let mut flat = Vec::new();
+            {
+                let Some(r) = self.reader.as_ref() else { return };
+                collect_toc(&r.book, &r.book.toc, 0, &self.settings.toc_collapsed, &mut flat);
+            }
+            self.toc_flat = flat;
+            self.toc_flat_sig = Some((self.cur_key.clone(), sig_hash));
+        }
         let row_h = 52.7;
-        if flat.is_empty() {
-            Self::drawer_empty(ui, body, 57.0, 49.0, "智能断章完成，本书无章节信息", 2, lk.hairline.fade(1.0).mix(lk.text, 0.25), Color::rgba(0x81, 0x81, 0x81, 0x7F));
+        if self.toc_flat.is_empty() {
+            Self::drawer_empty(ui, body, 57.0, 49.0, "智能断章完成，本书无章节信息", 2, lk.hairline.fade(1.0).mix(lk.text, 0.25), lk.hint);
             return;
         }
-        let content_h = flat.len() as f32 * row_h + 8.0;
-        // 打开时把当前章滚到可见（只做一次）
+        let active_i = self.toc_active_index();
+        let content_h = self.toc_flat.len() as f32 * row_h + 8.0;
+        // 打开时把当前条目滚到可见（只做一次）
         if self.drawer_scroll_to_current {
             self.drawer_scroll_to_current = false;
-            if let Some(i) = flat.iter().position(|row| row.ch == Some(cur)) {
+            // 当前条目被折叠隐藏时（active_i=None）不拿同章其它条目顶替，避免滚动条/高亮下移。
+            let target_i = active_i;
+            if let Some(i) = target_i {
                 let want = i as f32 * row_h - (body.h - row_h) * 0.5;
                 self.toc_scroll = want.clamp(0.0, (content_h - body.h).max(0.0));
             }
         }
         { let mut __sc = self.toc_scroll; self.list_scroll(ui, body, content_h, &mut __sc); self.toc_scroll = __sc; }
         let y0 = body.y - self.toc_scroll;
-        let mut jump: Option<(usize, String)> = None;
-        let mut toggle: Option<String> = None;
-        for (i, row) in flat.iter().enumerate() {
+        let mut jump: Option<(usize, String, String)> = None;
+        let press_started = ui.input.press_started;
+        let press_pos = ui.input.press_pos;
+        let mut press_pick: Option<String> = None;
+        let lp_done = self.toc_lp_done;
+        if ui.input.released && self.toc_lp_done {
+            self.toc_lp_done = false;
+        }
+        if press_started {
+            self.toc_lp_done = false;
+        }
+        for (i, row) in self.toc_flat.iter().enumerate() {
             let y = y0 + i as f32 * row_h;
             if y + row_h < body.y || y > body.bottom() {
                 continue;
             }
             let rr = Rect::new(body.x, y, body.w, row_h);
             let resp = ui.hit(wid("toc_row", i as i64), rr);
-            let on = row.ch == Some(cur);
+            let on = active_i == Some(i);
             if resp.down {
                 ui.fill_rect(rr, lk.press);
             }
             let indent = row.depth as f32 * 20.0;
-            let col = if on { lk.accent } else { lk.text };
-            let mut shown = row.title.clone();
-            if row.has_kids {
-                shown.push_str(if row.open { "  ▼" } else { "  ▶" });
-            }
+            // 折叠后隐藏了当前章条目的情况不标选中色（由 toc_active_index 返回 None 处理），
+            // 其余当前条目仍用选中色。
+            let col = if on { DRAWER_SELECTED } else { lk.text };
             let tx = rr.x + indent + 20.0;
-            let max_w = (rr.right() - 20.0 - tx).max(30.0);
-            let lines = ui.wrap_text(&shown, max_w, 15.0, false);
+            // 有子项的行右侧预留箭头位，箭头单独画、不拼进标题文本（避免影响换行位置）。
+            let mark_reserve = if row.has_kids { 22.0 } else { 0.0 };
+            let max_w = (rr.right() - 20.0 - tx - mark_reserve).max(30.0);
+            let lines = ui.wrap_text(&row.title, max_w, 15.0, false);
+            let mut last_w = 0.0f32;
+            let mut last_cy = rr.cy();
+            let mut first_cy = rr.cy();
             if lines.len() > 1 {
                 // 最多两行，放不下就省略
-                let s = ui.fit_text(&shown, max_w * 2.0, 15.0, false);
+                let s = ui.fit_text(&row.title, max_w * 2.0, 15.0, false);
                 let l2: Vec<String> = ui.wrap_text(&s, max_w, 15.0, false);
                 let show: Vec<String> = l2.into_iter().take(2).collect();
                 let lh = 19.0;
                 let sy = rr.cy() - (show.len() as f32 - 1.0) * lh * 0.5;
+                first_cy = sy;
                 for (k, l) in show.iter().enumerate() {
-                    ui.text_left(l, tx, sy + k as f32 * lh, 15.0, col, false);
+                    let ly = sy + k as f32 * lh;
+                    ui.text_left(l, tx, ly, 15.0, col, false);
+                    if k + 1 == show.len() {
+                        last_w = ui.text_w(l, 15.0, false);
+                        last_cy = ly;
+                    }
                 }
             } else {
-                ui.text_left(&shown, tx, rr.cy(), 15.0, col, false);
+                ui.text_left(&row.title, tx, rr.cy(), 15.0, col, false);
+                last_w = ui.text_w(&row.title, 15.0, false);
+            }
+            // 一级目录条目前的中点标记：画在标题左侧的基础缩进留白里，不占用标题文本宽度，
+            // 二级 / 三级仍保持每级 20px 的缩进差；颜色跟随该行文字色（随主题 / 选中态变化）。
+            if row.depth == 0 {
+                ui.fill_circle(rr.x + 11.0, first_cy, 2.6, col);
+            }
+            if row.has_kids {
+                // 折叠箭头：向量实心大三角（展开向下 / 折叠向右，同一尺寸旋转对应，
+                // 不用 Unicode 三角字符——◀▶ 等在系统字体里会出方框或框内小三角）。
+                let cx = (tx + last_w + 11.0).min(rr.right() - 15.0);
+                let ay = last_cy;
+                if row.open {
+                    ui.fill_poly(
+                        &[
+                            (cx - 5.5, ay - 4.5),
+                            (cx + 5.5, ay - 4.5),
+                            (cx, ay + 5.5),
+                        ],
+                        col,
+                    );
+                } else {
+                    ui.fill_poly(
+                        &[
+                            (cx - 4.5, ay - 5.5),
+                            (cx + 5.5, ay),
+                            (cx - 4.5, ay + 5.5),
+                        ],
+                        col,
+                    );
+                }
             }
             // 底部点状虚线：用很淡的文字色（10% 不透明度）而不是灰白线，避免太显眼
             dotted_line(ui, rr.x + indent + 10.0, rr.right() - 10.0, rr.bottom() - 0.5, lk.hairline);
-            if resp.clicked {
-                if row.has_kids {
-                    // 有子节点：点整行折叠 / 展开（与点击行尾三角等价）
-                    toggle = Some(row.key.clone());
-                } else if let Some(ch) = row.ch {
-                    jump = Some((ch, row.anchor.clone()));
+            // 长按标题或标记（整行）开始计时，由 ui_tick 判定 0.45s 后折叠 / 展开。
+            if press_started && press_pick.is_none() && row.has_kids && rr.contains(press_pos) {
+                press_pick = Some(row.key.clone());
+            }
+            // 点击一律跳转（不再用点击做折叠，避免与跳转冲突）；长按抬指那一下不算点击。
+            if resp.clicked && !lp_done {
+                if let Some(ch) = row.ch {
+                    jump = Some((ch, row.anchor.clone(), row.uniq.clone()));
                 }
             }
         }
-        if let Some(key) = toggle {
-            if !self.settings.toc_collapsed.remove(&key) {
-                self.settings.toc_collapsed.insert(key);
+        if press_started {
+            if let Some(key) = press_pick {
+                self.toc_press = Some(TocPress { key, t0: self.time });
+            } else {
+                self.toc_press = None;
             }
+        }
+        if let Some((ch, anchor, key)) = jump {
+            let ready = self.reader.as_ref().is_some_and(|r| r.chapter_jump_ready(ch));
+            if !ready && self.start_async_chapter_jump(ch, &anchor, None, key.clone()) {
+                // 目标章没预载：后台线程解析 / 排版，本帧只收起抽屉；结果到达后
+                // 由 poll_chapter_preloads 接管并翻页，抽屉收起动画不再被同步排版拖顿。
+                self.drawer_close(0.0);
+            } else {
+                let before = self.reader.as_ref().map(|r| (r.chapter, r.page, r.scroll));
+                if let Some(r) = self.reader.as_mut() {
+                    // 无锚点的整章目录条目直接回到章首：章节正文里可能塞着分页 page id 锚点
+                    // 或弹注锚点，它们不是目录入口，不能当首个 id 跳过去。
+                    let anchor = if anchor.is_empty() { None } else { Some(anchor) };
+                    r.load_chapter_at(ch, anchor.as_deref());
+                }
+                self.toc_active_key = Some(key);
+                self.drawer_close(0.0);
+                // 列表滚动量等收起动画结束再归零（见 ui_tick）；这里立刻归零会让收起动画中
+                // 面板内容先跳回顶部再滑出，看起来像闪一下。
+                // 同章同页锚点跳转（目标就在当前页）：不触发画布重绘 / 重排，只收起抽屉。
+                let after = self.reader.as_ref().map(|r| (r.chapter, r.page, r.scroll));
+                let changed = match (before, after) {
+                    (Some(a), Some(b)) => a.0 != b.0 || a.1 != b.1 || (a.2 - b.2).abs() > 0.01,
+                    _ => true,
+                };
+                if changed {
+                    self.after_page_change();
+                }
+            }
+        }
+    }
+
+    /// 发起异步章节跳转：把未预载目标章交给后台预载线程解析 / 排版，返回是否成功入队。
+    /// 不是当前章、也不是已预载邻章时调用；完成后由 `poll_chapter_preloads` 接管。
+    pub(crate) fn start_async_chapter_jump(
+        &mut self,
+        ch: usize,
+        anchor: &str,
+        offset: Option<usize>,
+        key: String,
+    ) -> bool {
+        let Some(r) = self.reader.as_ref() else { return false };
+        let sig = r.layout_sig();
+        let Some(job) = crate::reader::chprefetch::jump_job(r, ch, sig, anchor) else { return false };
+        let Some(pf) = self.chapter_prefetch.as_mut() else { return false };
+        let seq = pf.submit(job);
+        if seq == 0 {
+            return false;
+        }
+        self.pending_jump = Some(PendingJump {
+            seq,
+            chapter: ch,
+            anchor: anchor.trim().to_string(),
+            offset,
+            sig,
+            key,
+        });
+        // 旧邻章预载结果对即将切走的新章没有意义，清掉等待表避免误接管。
+        self.pre_pending.clear();
+        true
+    }
+
+    /// 打开书籍 / 重启恢复阅读位置后：如果当前（标蓝）目录条目的祖先被折叠隐藏，
+    /// 自动展开到该条目所在路径。只移除这条路径上的折叠 key，其它折叠状态保持不动；
+    /// 当前条目自身若带子项并处于折叠态也保持折叠（它本身已经可见）。
+    pub(crate) fn expand_toc_to_current(&mut self) {
+        let path = {
+            let Some(r) = self.reader.as_ref() else { return };
+            toc_find_ancestors(&r.book, r.chapter_title().trim(), r.chapter)
+        };
+        let Some(path) = path else { return };
+        let mut changed = false;
+        for k in path {
+            if self.settings.toc_collapsed.remove(&k) {
+                changed = true;
+            }
+        }
+        if changed {
+            self.toc_flat_sig = None;
             self.queue_settings_save();
         }
-        if let Some((ch, anchor)) = jump {
-            if let Some(r) = self.reader.as_mut() {
-                // 目录条目无锚点时按需读目标章节找首个 id（只在点击跳转时做一次，
-                // 不再在 Book::open / 书库扫描时把每个目录目标都解压一遍）。
-                let anchor = if anchor.is_empty() {
-                    r.book.chapter_source(ch).and_then(|s| crate::epub::first_anchor(&s))
-                } else {
-                    Some(anchor)
-                };
-                r.load_chapter_at(ch, anchor.as_deref());
+    }
+
+    /// 当前阅读位置对应的目录条目在 `toc_flat` 中的下标。
+    /// 优先与顶栏 / 页眉显示的章节标题对齐（同一章多个目录条目、以及目录缺条目而
+    /// 沿用前一章标题的章节都以顶栏显示为准）；章节标题为空（目录给的空白标题条目）
+    /// 时再退回按当前章 + 目标页匹配。并列条目优先上次点击项 `toc_active_key`。
+    pub(crate) fn toc_active_index(&mut self) -> Option<usize> {
+        let (cur_ch, head) = {
+            let r = self.reader.as_ref()?;
+            (r.chapter, r.chapter_title().trim().to_string())
+        };
+        if !head.is_empty() {
+            let matched: Vec<usize> = self
+                .toc_flat
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.title.trim() == head)
+                .map(|(i, _)| i)
+                .collect();
+            if !matched.is_empty() {
+                if let Some(&i) = matched.iter().find(|&&i| self.toc_flat[i].ch == Some(cur_ch)) {
+                    return Some(i);
+                }
+                if let Some(k) = self.toc_active_key.as_ref() {
+                    if let Some(&i) = matched
+                        .iter()
+                        .find(|&&i| self.toc_flat.get(i).is_some_and(|row| &row.uniq == k))
+                    {
+                        return Some(i);
+                    }
+                }
+                return matched.first().copied();
             }
-            self.drawer_close(0.0);
-            self.toc_scroll = 0.0;
-            self.after_page_change();
+            // 标题在完整目录树里存在但当前被折叠隐藏：不拿同章其它条目顶替
+            // （否则折叠父条目后高亮会标蓝下移到同章的别的条目，如 emoji）。
+            if self
+                .reader
+                .as_ref()
+                .is_some_and(|r| toc_has_title(&r.book.toc, &head))
+            {
+                return None;
+            }
         }
+        let mut cands: Vec<(usize, usize)> = Vec::new(); // (toc_flat 下标, 目标页)
+        let cur_pg = {
+            let Some(r) = self.reader.as_mut() else { return None };
+            let cur_pg = r.current_page();
+            for (i, row) in self.toc_flat.iter().enumerate() {
+                if row.ch != Some(cur_ch) {
+                    continue;
+                }
+                let off = if row.anchor.is_empty() {
+                    0
+                } else {
+                    r.anchor_offset(&row.anchor).unwrap_or(0)
+                };
+                let pg = r.layout.page_of_y(r.layout.offset_y(off), r.h, r.pad_y());
+                cands.push((i, pg));
+            }
+            cur_pg
+        };
+        if cands.is_empty() {
+            return None;
+        }
+        let pick = |tied: &[usize]| -> Option<usize> {
+            if let Some(k) = self.toc_active_key.as_ref() {
+                if let Some(&i) = tied
+                    .iter()
+                    .find(|&&i| self.toc_flat.get(i).is_some_and(|row| &row.uniq == k))
+                {
+                    return Some(i);
+                }
+            }
+            tied.first().copied()
+        };
+        let same: Vec<usize> = cands.iter().filter(|&&(_, pg)| pg == cur_pg).map(|&(i, _)| i).collect();
+        if !same.is_empty() {
+            return pick(&same);
+        }
+        let mut best_pg: Option<usize> = None;
+        for &(_, pg) in &cands {
+            if pg <= cur_pg {
+                best_pg = Some(best_pg.map_or(pg, |b| b.max(pg)));
+            }
+        }
+        if let Some(bp) = best_pg {
+            let tied: Vec<usize> = cands.iter().filter(|&&(_, pg)| pg == bp).map(|&(i, _)| i).collect();
+            return pick(&tied);
+        }
+        cands.first().map(|&(i, _)| i)
     }
 
     /// 书签列表（`pop_read_mark_item.xml`）：标题 13sp #585858 最多 2 行；左下章节名 / 右下日期 13sp #666666；
@@ -1638,7 +2141,7 @@ impl App {
             .collect();
         items.sort_by_key(|m| (m.0, m.1));
         if items.is_empty() {
-            Self::drawer_empty(ui, body, 39.5, 49.0, "本书暂时没有书签信息", 0, lk.hairline.mix(lk.text, 0.25), Color::rgba(0x81, 0x81, 0x81, 0x7F));
+            Self::drawer_empty(ui, body, 39.5, 49.0, "本书暂时没有书签信息", 0, lk.hairline.mix(lk.text, 0.25), lk.hint);
             return;
         }
         // 每行预排版：标题（原文摘录或书签文案，最多 2 行）+ 底部左侧「第 N 页 · xx.x%」（拿不到页码时退回章节名）
@@ -1727,19 +2230,23 @@ impl App {
                 jump = Some((*ch, *off));
             }
             // 1px #EEEEEE 分隔线，左右缩进 15dp
-            ui.fill_rect(Rect::new(rr.x + 15.0, rr.bottom() - 0.5, (rr.w - 30.0).max(1.0), 1.0), lk.div);
+            ui.fill_rect(Rect::new(rr.x + 15.0, rr.bottom() - 0.5, (rr.w - 30.0).max(1.0), 1.0), lk.hairline);
             y += *hgt;
         }
         if let Some((ch, off)) = del {
             self.marks.remove(&key, ch, off);
             self.toast("已删除书签");
         } else if let Some((ch, off)) = jump {
-            if let Some(r) = &mut self.reader {
-                r.jump_to(ch, off);
+            let ready = self.reader.as_ref().is_some_and(|r| r.chapter_jump_ready(ch));
+            if !ready && self.start_async_chapter_jump(ch, "", Some(off), String::new()) {
+                self.drawer_close(0.0);
+            } else {
+                if let Some(r) = &mut self.reader {
+                    r.jump_to(ch, off);
+                }
+                self.drawer_close(0.0);
+                self.after_page_change();
             }
-            self.drawer_close(0.0);
-            self.toc_scroll = 0.0;
-            self.after_page_change();
         }
     }
 
@@ -1751,7 +2258,7 @@ impl App {
         let mut items: Vec<crate::settings::Highlight> = self.notes.list(&key).to_vec();
         items.sort_by_key(|h| (h.chapter, h.start));
         if items.is_empty() {
-            Self::drawer_empty(ui, body, 53.0, 51.5, "暂无笔记，阅读时长按文字添加", 1, lk.hairline.mix(lk.text, 0.25), Color::rgba(0x81, 0x81, 0x81, 0x7F));
+            Self::drawer_empty(ui, body, 53.0, 51.5, "暂无笔记，阅读时长按文字添加", 1, lk.hairline.mix(lk.text, 0.25), lk.hint);
             return;
         }
         let pad = 20.0;
@@ -1843,7 +2350,7 @@ impl App {
             } else if resp.clicked {
                 jump = Some((row.h.chapter, row.h.start));
             }
-            ui.fill_rect(Rect::new(rr.x + 15.0, rr.bottom() - 0.5, (rr.w - 30.0).max(1.0), 1.0), lk.div);
+            ui.fill_rect(Rect::new(rr.x + 15.0, rr.bottom() - 0.5, (rr.w - 30.0).max(1.0), 1.0), lk.hairline);
             y += row.hgt;
         }
         if let Some((ch, a, b)) = del {
@@ -1851,12 +2358,16 @@ impl App {
             self.invalidate_canvas();
             self.toast("已删除笔记");
         } else if let Some((ch, off)) = jump {
-            if let Some(r) = &mut self.reader {
-                r.jump_to(ch, off);
+            let ready = self.reader.as_ref().is_some_and(|r| r.chapter_jump_ready(ch));
+            if !ready && self.start_async_chapter_jump(ch, "", Some(off), String::new()) {
+                self.drawer_close(0.0);
+            } else {
+                if let Some(r) = &mut self.reader {
+                    r.jump_to(ch, off);
+                }
+                self.drawer_close(0.0);
+                self.after_page_change();
             }
-            self.drawer_close(0.0);
-            self.toc_scroll = 0.0;
-            self.after_page_change();
         }
     }
 

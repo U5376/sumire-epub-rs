@@ -487,6 +487,13 @@ pub fn transform(
             continue;
         }
 
+        // ruby 内的 `<a id="..."></a>` 多为停点锚（无 href、非弹注），既无链接语义，
+        // 又会往 rt/base 注入 LINK_START / NOTEREF_START 等管线标记污染注音。
+        // 开合标签一律无视：a_stack、ctx.links 都不动，正文里的正常链接不受影响。
+        if ruby_depth > 0 && name == "a" {
+            continue;
+        }
+
         // CSS 子集：维护元素祖先链，按级联解析当前标签的声明。
         // `display:none` 的元素连同整棵子树都不进正文（复用 suppress 的深度计数，
         // 因此这类元素不入栈，子元素同样不入栈，栈深度保持自洽）；

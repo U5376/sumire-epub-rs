@@ -1,4 +1,4 @@
-//! 应用外壳：winit 收事件 → CPUI 直接画进 CPU 帧缓冲 → [`Presenter`] 上屏。
+//! 应用外壳：winit 收事件 → 内置 CPU UI 层直接画进 CPU 帧缓冲 → [`Presenter`] 上屏。
 //!
 //! 去掉 egui 之后整条链路只剩「事件 → 状态 → 直接画像素」：
 //! - 输入由 [`crate::ui::Input`] 统一维护（指针在物理像素，帧内换算 UI 点）；
@@ -38,7 +38,7 @@ use crate::reader::{self, Reader};
 use crate::render::prefetch::PagePrefetcher;
 use crate::render::{glyph, Renderer};
 use crate::settings::{books_dir, Bookmarks, Highlights, Progress, Settings};
-use crate::ui as cpui;
+use crate::ui as ui_layer;
 use crate::ui::Pic;
 
 /// 窗口 + 上屏后端 + 软件帧缓冲。安卓切后台回来时整组重建，
@@ -94,8 +94,43 @@ pub struct ShelfPress {
     /// 文件夹名；按在书上时为 None。
     pub folder: Option<String>,
     pub t0: f64,
-    pub pos: cpui::Pos,
+    pub pos: ui_layer::Pos,
     pub cell: crate::ui::Rect,
+}
+
+/// 目录树里长按折叠 / 展开的按压状态。
+#[derive(Clone, Debug)]
+pub struct TocPress {
+    /// 目录节点 key（只在有子项的节点上记录）。
+    pub key: String,
+    pub t0: f64,
+}
+
+/// 目录跳转待后台线程解析 / 排版的目标章（未预载章节走异步跳转，不阻塞侧边栏收起）。
+#[derive(Clone, Debug)]
+pub struct PendingJump {
+    pub seq: u64,
+    pub chapter: usize,
+    pub anchor: String,
+    /// 书签 / 笔记跳转目标偏移（目录锚点在后台已解析好，走 `anchor` 字段）。
+    pub offset: Option<usize>,
+    pub sig: u64,
+    pub key: String,
+}
+
+/// 侧边目录树扁平化后的一行（缓存复用）。
+#[derive(Clone, Debug)]
+pub struct TocRow {
+    pub depth: usize,
+    pub title: String,
+    pub ch: Option<usize>,
+    pub anchor: String,
+    /// 折叠状态持久化用 key（`book.id::href`，保持与旧配置兼容）。
+    pub key: String,
+    /// 当前条目高亮用的唯一标识（同 href 的多个目录条目也不撞 key）。
+    pub uniq: String,
+    pub has_kids: bool,
+    pub open: bool,
 }
 
 /// 高亮笔记编辑面板的会话状态。
@@ -106,7 +141,7 @@ pub struct NoteEdit {
     pub b: usize,
     /// 正在编辑已有高亮时的原区间（提交时会把旧区间删掉）。
     pub seed: Option<(usize, usize)>,
-    pub text: cpui::Edit,
+    pub text: ui_layer::Edit,
     pub color: [u8; 3],
     pub style: u8,
     pub scroll: f32,
@@ -242,7 +277,7 @@ pub struct App {
     pub(crate) cached_reader: Option<(ReaderStamp, Reader)>,
     pub gfx: Option<Gfx>,
     pub window: Option<Rc<Window>>,
-    pub input: cpui::Input,
+    pub input: ui_layer::Input,
     pub time: f64,
     pub t0: Instant,
     pub density: f32,
@@ -280,6 +315,8 @@ pub struct App {
     pub chapter_prefetch: Option<reader::chprefetch::ChapterPrefetcher>,
     /// 已发出的邻章预载请求：`(seq, 方向 ±1, 目标章, 排版签名)`，用于丢弃过期结果。
     pub pre_pending: Vec<(u64, i32, usize, u64)>,
+    /// 异步目录跳转：等待后台线程解析目标章，完成后接管为当前章。
+    pub pending_jump: Option<PendingJump>,
     pub prefetch_slots: Vec<u64>,
     pub prefetch_fail: Vec<u64>,
     pub prefetch_view: Option<(usize, Arc<reader::ReaderView>)>,
@@ -319,7 +356,7 @@ pub struct App {
     pub toc_scroll: f32,
     pub show_search: bool,
     pub search_q: String,
-    pub search_edit: cpui::Edit,
+    pub search_edit: ui_layer::Edit,
     pub search_focus: bool,
     pub search_hits: Vec<(usize, usize)>,
     pub search_idx: usize,
@@ -332,7 +369,7 @@ pub struct App {
     pub settings_scroll: f32,
     pub settings_sub: u8,
     pub font_scroll: f32,
-    pub slot_edit: Option<(usize, cpui::Edit)>,
+    pub slot_edit: Option<(usize, ui_layer::Edit)>,
     /// 排版槽位命名输入框的焦点：`(槽位, 是否聚焦)`。
     pub slot_focus: Option<(usize, bool)>,
     /// 底部设置面板内容区的滚动量。
@@ -361,6 +398,10 @@ pub struct App {
     pub seek_from: Option<(usize, usize, f64)>,
     /// 面板底部分页标签的切换动画起点（旧页 → 新页，已简化为直接切换）。
     pub panel_prev: usize,
+    /// 第 2 页字体下拉选择窗是否展开（选项为「自动」+ fonts_list）。
+    pub font_pick_open: bool,
+    /// 字体下拉列表的滚动量。
+    pub font_pick_scroll: f32,
     /// 第 2 页「自定义排版」子面板是否展开。
     pub typo_edit: bool,
     /// 第 1 页「自定义主题」子面板是否展开（背景 / 字体色板 + 3 槽）。
@@ -382,11 +423,11 @@ pub struct App {
     pub panel_slide_anim: bool,
 
     // ---- 浮窗（上下文菜单 / 划线编辑 / 便签）----
-    pub menu: Option<cpui::Pos>,
-    pub note_pos: Option<cpui::Pos>,
+    pub menu: Option<ui_layer::Pos>,
+    pub note_pos: Option<ui_layer::Pos>,
     /// 划线笔记浮窗被拖动后的自定义位置 (左上角 UI 坐标)；None 时按选区自动定位。
     pub note_win: Option<(f32, f32)>,
-    pub note_peek: Option<(usize, usize, String, cpui::Pos)>,
+    pub note_peek: Option<(usize, usize, String, ui_layer::Pos)>,
     pub note_rect: Option<crate::ui::Rect>,
     pub note_closed: bool,
     /// 下拉手势当前位移（UI 点，正数），松手时用于加/减书签。
@@ -406,7 +447,8 @@ pub struct App {
     pub long_sel: bool,
     pub press: Option<CanvasPress>,
     pub note_edit: Option<NoteEdit>,
-    pub aside: Option<(String, f64)>,
+    /// 弹注浮窗：(注释正文, 打开时刻, 点击位置的 UI 点坐标)。
+    pub aside: Option<(String, f64, crate::ui::Pos)>,
     pub zoom: Option<ZoomView>,
 
     // ---- 翻页动画 / 手势 ----
@@ -453,6 +495,15 @@ pub struct App {
     pub shelf_drag: Option<ShelfDrag>,
     /// 长按进入编辑态 / 拖拽落位的那次按压：抬指不算点击。
     pub shelf_lp_done: bool,
+    /// 目录树长按折叠 / 展开的按压状态（按住不动 0.45s 触发）。
+    pub toc_press: Option<TocPress>,
+    /// 目录长按已触发：这次抬指不算点击跳转。
+    pub toc_lp_done: bool,
+    /// 目录树扁平化缓存：折叠集/换书变化才重建，避免每帧深拷贝与重复查章。
+    pub toc_flat: Vec<TocRow>,
+    pub toc_flat_sig: Option<(String, u64)>,
+    /// 最近点击的目录条目 key：同一目标的多个条目（同章同页）用它区分当前高亮。
+    pub toc_active_key: Option<String>,
     /// 文件夹页的滚动量。
     pub folder_scroll: f32,
     // ---- 文件夹页独立过伸回弹（不与主书架共用）----
@@ -464,7 +515,7 @@ pub struct App {
     pub folder_edit: bool,
     pub folder_edit_at: f64,
     /// 文件夹重命名输入状态：`(原文件夹名, Edit)`。
-    pub folder_rename: Option<(String, cpui::Edit)>,
+    pub folder_rename: Option<(String, ui_layer::Edit)>,
     pub folder_rename_focus: bool,
     /// 文件夹页底图快照（压暗的静态书架背景），避免每帧重画整排封面。
     /// 只存顶部 20% 的物理像素条（文件夹内容区 80% 是不透明底色，全屏存图既慢又浪费内存）。
@@ -517,7 +568,7 @@ pub struct App {
     pub quit: bool,
     pub perm_asked: bool,
     pub ime_on: bool,
-    pub ime_want: Option<cpui::Pos>,
+    pub ime_want: Option<ui_layer::Pos>,
     pub drag_hover: bool,
     pub mods: ModifiersState,
     pub touch_id: Option<u64>,
@@ -545,7 +596,7 @@ impl App {
         App {
             gfx: None,
             window: None,
-            input: cpui::Input::default(),
+            input: ui_layer::Input::default(),
             time: 0.0,
             t0: Instant::now(),
             density: 1.0,
@@ -572,6 +623,7 @@ impl App {
             prefetcher: None,
             chapter_prefetch: None,
             pre_pending: Vec::new(),
+            pending_jump: None,
             prefetch_slots: Vec::new(),
             prefetch_fail: Vec::new(),
             prefetch_view: None,
@@ -603,7 +655,7 @@ impl App {
             toc_scroll: 0.0,
             show_search: false,
             search_q: String::new(),
-            search_edit: cpui::Edit::default(),
+            search_edit: ui_layer::Edit::default(),
             search_focus: false,
             search_hits: Vec::new(),
             search_idx: 0,
@@ -631,6 +683,8 @@ impl App {
             seek_drag: None,
             seek_from: None,
             panel_prev: 0,
+            font_pick_open: false,
+            font_pick_scroll: 0.0,
             typo_edit: false,
             theme_edit: false,
             theme_scroll: 0.0,
@@ -690,6 +744,11 @@ impl App {
             shelf_press: None,
             shelf_drag: None,
             shelf_lp_done: false,
+            toc_press: None,
+            toc_lp_done: false,
+            toc_flat: Vec::new(),
+            toc_flat_sig: None,
+            toc_active_key: None,
             folder_scroll: 0.0,
             folder_over: 0.0,
             folder_over_from: 0.0,
@@ -791,7 +850,7 @@ impl App {
     }
 
     /// 输入框聚焦状态同步给系统输入法（安卓软键盘 / 桌面 IME）。
-    pub fn set_ime(&mut self, focused: bool, at: Option<cpui::Pos>) {
+    pub fn set_ime(&mut self, focused: bool, at: Option<ui_layer::Pos>) {
         let Some(w) = &self.window else { return };
         if focused != self.ime_on {
             w.set_ime_allowed(focused);
@@ -1312,6 +1371,7 @@ impl App {
             .map(|r| PagePrefetcher::new(r.fonts.clone(), r.store.clone()));
         self.chapter_prefetch = Some(reader::chprefetch::ChapterPrefetcher::new());
         self.pre_pending.clear();
+        self.pending_jump = None;
         self.reading = true;
         self.canvas_key = None;
         self.canvas_missing = None;
@@ -1343,6 +1403,8 @@ impl App {
         // 最近阅读排序立即更新内存，library.txt 延迟到退出/挂起前再写，避免开书同步磁盘 I/O。
         self.lib.touch_open_mem(&path);
         self.library_dirty = true;
+        // 重新打开书籍 / 重启恢复时，确保当前阅读位置对应的目录条目是展开可见的。
+        self.expand_toc_to_current();
         self.redraw();
     }
 
@@ -1351,6 +1413,7 @@ impl App {
         self.prefetcher = None;
         self.chapter_prefetch = None;
         self.pre_pending.clear();
+        self.pending_jump = None;
         self.prefetch_slots.clear();
         self.prefetch_fail.clear();
         self.prefetch_view = None;
@@ -1671,7 +1734,7 @@ impl App {
         let mut named = false;
         match &event.logical_key {
             WKey::Named(NamedKey::Escape) => {
-                self.input.push_key(cpui::Key::Escape);
+                self.input.push_key(ui_layer::Key::Escape);
                 self.input.back = true;
                 named = true;
             }
@@ -1680,61 +1743,61 @@ impl App {
                 named = true;
             }
             WKey::Named(NamedKey::Enter) => {
-                self.input.push_key(cpui::Key::Enter);
+                self.input.push_key(ui_layer::Key::Enter);
                 named = true;
             }
             WKey::Named(NamedKey::Backspace) => {
-                self.input.push_key(cpui::Key::Backspace);
+                self.input.push_key(ui_layer::Key::Backspace);
                 named = true;
             }
             WKey::Named(NamedKey::Delete) => {
-                self.input.push_key(cpui::Key::Delete);
+                self.input.push_key(ui_layer::Key::Delete);
                 named = true;
             }
             WKey::Named(NamedKey::ArrowLeft) => {
-                self.input.push_key(cpui::Key::Left);
+                self.input.push_key(ui_layer::Key::Left);
                 named = true;
             }
             WKey::Named(NamedKey::ArrowRight) => {
-                self.input.push_key(cpui::Key::Right);
+                self.input.push_key(ui_layer::Key::Right);
                 named = true;
             }
             WKey::Named(NamedKey::ArrowUp) => {
-                self.input.push_key(cpui::Key::Up);
+                self.input.push_key(ui_layer::Key::Up);
                 named = true;
             }
             WKey::Named(NamedKey::ArrowDown) => {
-                self.input.push_key(cpui::Key::Down);
+                self.input.push_key(ui_layer::Key::Down);
                 named = true;
             }
             WKey::Named(NamedKey::Tab) => {
-                self.input.push_key(cpui::Key::Tab);
+                self.input.push_key(ui_layer::Key::Tab);
                 named = true;
             }
             WKey::Named(NamedKey::Home) => {
                 // 没有输入框聚焦时，Home 键当「返回」用（安卓遥控 / 键盘 Home）；编辑文字时仍是行首。
                 let editing = self.note_focus || self.search_focus || self.slot_focus.is_some_and(|(_, f)| f);
                 if editing {
-                    self.input.push_key(cpui::Key::Home);
+                    self.input.push_key(ui_layer::Key::Home);
                 } else {
                     self.input.back = true;
                 }
                 named = true;
             }
             WKey::Named(NamedKey::End) => {
-                self.input.push_key(cpui::Key::End);
+                self.input.push_key(ui_layer::Key::End);
                 named = true;
             }
             WKey::Named(NamedKey::F11) => {
-                self.input.push_key(cpui::Key::F11);
+                self.input.push_key(ui_layer::Key::F11);
                 named = true;
             }
             WKey::Character(c) if ctrl => {
                 match c.to_lowercase().as_str() {
-                    "c" => self.input.push_key(cpui::Key::Copy),
-                    "x" => self.input.push_key(cpui::Key::Cut),
-                    "v" => self.input.push_key(cpui::Key::Paste),
-                    "a" => self.input.push_key(cpui::Key::SelectAll),
+                    "c" => self.input.push_key(ui_layer::Key::Copy),
+                    "x" => self.input.push_key(ui_layer::Key::Cut),
+                    "v" => self.input.push_key(ui_layer::Key::Paste),
+                    "a" => self.input.push_key(ui_layer::Key::SelectAll),
                     _ => {}
                 }
                 named = true;
@@ -1776,7 +1839,7 @@ impl App {
         let ui_scale = self.settings.ui_scale.clamp(0.5, 3.0);
         let covers_before = self.covers.done_seq();
         {
-            let mut ui = cpui::Ui::begin(
+            let mut ui = ui_layer::Ui::begin(
                 &mut gfx.surface,
                 &fonts,
                 self.density,
@@ -2073,7 +2136,19 @@ impl ApplicationHandler for App {
                     self.redraw();
                     return;
                 }
-                self.open_path(&path);
+                // 拖入 EPUB：只加入书架，不直接打开阅读。
+                match self.lib.add(&path) {
+                    Some(p) => {
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| "书籍".to_string());
+                        self.toast(format!("已加入书架：{name}"));
+                    }
+                    None => {
+                        self.error = Some("不是 EPUB 文件".to_string());
+                    }
+                }
                 self.redraw();
             }
             _ => {}
@@ -2224,14 +2299,14 @@ impl ApplicationHandler for App {
             self.collect_prefetched();
             wake_at(Instant::now() + Duration::from_millis(25));
         }
-        // 邻章后台预载：低频查看结果；拿到后只重绘一帧装进 Reader 并立刻安排跨章邻页预渲染。
-        if self.reading && !self.pre_pending.is_empty() {
+        // 邻章后台预载 / 异步目录跳转：低频查看结果；拿到后只重绘一帧装进 Reader。
+        if self.reading && (self.pending_jump.is_some() || !self.pre_pending.is_empty()) {
             if self.poll_chapter_preloads() {
                 self.redraw();
                 el.set_control_flow(ControlFlow::Wait);
                 return;
             }
-            wake_at(Instant::now() + Duration::from_millis(40));
+            wake_at(Instant::now() + Duration::from_millis(20));
         }
         match wake {
             Some(t) => el.set_control_flow(ControlFlow::WaitUntil(t)),

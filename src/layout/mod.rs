@@ -1365,14 +1365,30 @@ impl<'a> LineBuilder<'a> {
             .unwrap_or((self.ascent, self.descent))
     }
 
-    /// 注音墨迹带在基线之上的总高：底字墨迹上缘 + 间隙 + 注音墨迹高。
+    /// ruby 底图顶到基线的高度（底图底边贴基线；多张取最高者）。
+    fn ruby_img_h(b: &InlineBox) -> f32 {
+        b.base_imgs
+            .iter()
+            .map(|(_, _, h)| *h)
+            .fold(0.0_f32, f32::max)
+    }
+
+    /// ruby 底字的视觉上缘（基线之上）：底字墨迹与底图顶取较高者。
+    /// 底图按 1.3em 排时比文字墨迹高，注音和行顶都得跟着它上移。
+    fn ruby_base_top(&self, style: &str, b: &InlineBox) -> f32 {
+        self.ink_ascent(style, &b.base_text)
+            .max(Self::ruby_img_h(b))
+    }
+
+    /// 注音墨迹带在基线之上的总高：底字视觉上缘 + 间隙 + 注音墨迹高。
     ///
     /// 按墨迹（而不是字身 ascent + 字身 descent）算，注音才贴着正文排；
     /// 字身盒比墨迹高出 20% 以上，按字身排会在注音与底字之间空出半行。
     ///
-    /// 这里用采样墨迹（字集最大值）而不是逐串实测值：采样值对所有注音行都一样，
-    /// 行高才处处一致（逐串量会让行高随注音字形起伏，行距忽松忽紧）。
-    fn ruby_band(&self, style: &str) -> f32 {
+    /// 底字上缘用采样墨迹（字集最大值）与底图高的较大者，而不是逐串实测值：
+    /// 采样值对所有注音行都一样，行高才处处一致（逐串量会让行高随注音字形起伏，
+    /// 行距忽松忽紧）；带底图的 ruby 则由底图高决定行顶上移量。
+    fn ruby_band(&self, style: &str, img_h: f32) -> f32 {
         let (ra, rd) = self
             .engine
             .style_metrics(self.rt_style_name(style))
@@ -1383,7 +1399,7 @@ impl<'a> LineBuilder<'a> {
             .style_metrics(style)
             .map(|m| m.ink_ascent)
             .unwrap_or(self.ascent);
-        ba + self.ruby_gap + rd + ra
+        ba.max(img_h) + self.ruby_gap + rd + ra
     }
 
     /// 取原子盒（注音/图片/分隔线）宽度：首次计算后缓存到盒子上。
@@ -1457,8 +1473,10 @@ impl<'a> LineBuilder<'a> {
         for cell in &cells {
             if cell.kind == CellKind::Box {
                 if let Some(b) = &cell.r#box {
-                    if b.kind == BoxKind::Ruby && !b.rt_text.is_empty() {
-                        ink_h = ink_h.max(self.ruby_band(&cell.style));
+                    if b.kind == BoxKind::Ruby
+                        && (!b.rt_text.is_empty() || !b.base_imgs.is_empty())
+                    {
+                        ink_h = ink_h.max(self.ruby_band(&cell.style, Self::ruby_img_h(b)));
                     }
                 }
                 continue;
@@ -1492,8 +1510,12 @@ impl<'a> LineBuilder<'a> {
         for cell in &cells {
             if cell.kind == CellKind::Box {
                 if let Some(b) = &cell.r#box {
-                    if b.kind == BoxKind::Ruby && !b.rt_text.is_empty() {
-                        let want = (self.ruby_band(&cell.style) - ascent).max(0.0) + clearance;
+                    if b.kind == BoxKind::Ruby
+                        && (!b.rt_text.is_empty() || !b.base_imgs.is_empty())
+                    {
+                        let want = (self.ruby_band(&cell.style, Self::ruby_img_h(b)) - ascent)
+                            .max(0.0)
+                            + clearance;
                         if want > extra_top {
                             extra_top = want;
                         }
@@ -1547,19 +1569,16 @@ impl<'a> LineBuilder<'a> {
                 None => continue,
             };
             if b.kind == BoxKind::Ruby {
+                let base_top = self.ruby_base_top(&cell.style, &b);
                 if b.rt_text.is_empty() {
                     cell.rt_baseline = baseline;
-                    cell.top = baseline - ascent;
+                    cell.top = baseline - base_top;
                     cell.bottom = baseline + descent;
                 } else {
-                    // 注音墨迹底边压在底字墨迹顶边之上 `ruby_gap` 处：
-                    // rt 基线 = 底字墨迹顶 - 间隙 - 注音墨迹下缘，盒顶即墨迹上缘。
+                    // 注音墨迹底边压在底字视觉顶（文字墨迹与底图顶取高者）之上 `ruby_gap` 处：
+                    // rt 基线 = 底字视觉顶 - 间隙 - 注音墨迹下缘，盒顶即墨迹上缘。
                     let (ra, rd) = self.rt_ink(&cell.style, &b.rt_text);
-                    let rt_top = baseline
-                        - self.ink_ascent(&cell.style, &b.base_text)
-                        - self.ruby_gap
-                        - rd
-                        - ra;
+                    let rt_top = baseline - base_top - self.ruby_gap - rd - ra;
                     cell.rt_baseline = rt_top + ra;
                     cell.top = rt_top;
                     cell.bottom = baseline + descent;
@@ -1676,7 +1695,8 @@ impl<'a> LineBuilder<'a> {
                 // 注音行：`cell.top` 是注音墨迹上缘。注音带顶在「行顶 + 额外行距」之上，
                 // 不把它算进墨迹上缘，页首留白就量在正文墨迹上，注音行看着比别的行
                 // 更贴页顶（页底量的是基线，注音在上方，不受影响）。
-                let ruby = b.kind == BoxKind::Ruby && !b.rt_text.is_empty();
+                let ruby = b.kind == BoxKind::Ruby
+                    && (!b.rt_text.is_empty() || !b.base_imgs.is_empty());
                 if b.height > 0.0 || ruby {
                     ink_top = Some(ink_top.map_or(c.top, |v| v.min(c.top)));
                 }
@@ -2064,6 +2084,43 @@ mod tests {
             "注音行高 {} 应为 {}",
             line.height,
             normal + band
+        );
+    }
+
+    /// ruby 底图高过文字墨迹时：rt 注音与行顶要随底图顶上移，行高同步增加。
+    #[test]
+    fn ruby_with_base_image_raises_rt_and_line_top() {
+        let mut with_img = InlineBox::ruby(0, "", "あめ");
+        with_img.base_imgs.push(("gaiji.png".into(), 30.0, 32.0));
+        with_img.base_img_w = 30.0;
+        let lay = layout("\u{fffc}", vec![with_img], Vec::new());
+        let plain = layout("\u{fffc}", vec![InlineBox::ruby(0, "雨", "あめ")], Vec::new());
+        let line = &lay.lines[0];
+        let cell = &line.cells[0];
+        let plain_line = &plain.lines[0];
+        let plain_cell = &plain_line.cells[0];
+        // 底图顶在 baseline - 32（比文字墨迹顶 16 高 16），注音墨迹底边压在底图顶之上 gap(1)。
+        let (ra, rd) = (10.0, 2.0);
+        let expect_rt_base = line.baseline - 32.0 - 1.0 - rd;
+        assert!((cell.rt_baseline - expect_rt_base).abs() < 0.01);
+        assert!((cell.top - (expect_rt_base - ra)).abs() < 0.01);
+        assert!((cell.top - line.y_top).abs() < 0.01, "注音顶应贴行顶");
+        assert!((line.ink_top.unwrap() - cell.top).abs() < 0.01);
+        // 注音相对正文基线抬高 16；同时整行顶部抬高、基线下移 16，行高增加 16。
+        let shift = (line.baseline - cell.rt_baseline)
+            - (plain_line.baseline - plain_cell.rt_baseline);
+        assert!((shift - 16.0).abs() < 0.01, "rt 相对基线应上移 16，实际 {shift}");
+        assert!(
+            (line.baseline - plain_line.baseline - 16.0).abs() < 0.01,
+            "基线应下移 16，实际 {} vs {}",
+            line.baseline,
+            plain_line.baseline
+        );
+        assert!(
+            (line.height - plain_line.height - 16.0).abs() < 0.01,
+            "行高应随底图增加 16，实际 {} vs {}",
+            line.height,
+            plain_line.height
         );
     }
 

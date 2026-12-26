@@ -197,6 +197,8 @@ impl App {
         self.sidebar_dur = 0.4;
         self.sidebar_anim = true;
         self.drawer_drag = None;
+        self.toc_press = None;
+        self.toc_lp_done = false;
         self.drawer_scroll_to_current = true;
         // 打开目录时收起面板 / 工具栏残留
         self.show_panel = false;
@@ -218,6 +220,8 @@ impl App {
         self.sidebar_dur = dur;
         self.sidebar_anim = true;
         self.drawer_drag = None;
+        self.toc_press = None;
+        self.toc_lp_done = false;
     }
 
     /// 选中目录 tab（带 250ms 橡皮筋指示条动画）。
@@ -229,6 +233,8 @@ impl App {
             self.tab_ind_t0 = self.time;
             self.toc_tab = t;
             self.toc_scroll = 0.0;
+            self.toc_press = None;
+            self.toc_lp_done = false;
         }
     }
 }
@@ -278,6 +284,8 @@ impl App {
                 if self.sidebar_to <= 0.001 {
                     self.sidebar_t = 0.0;
                     self.drawer_drag = None;
+                    // 收起动画彻底结束后再复位列表滚动量：动画过程中归零会让内容先跳回顶部。
+                    self.toc_scroll = 0.0;
                 }
             }
         }
@@ -490,6 +498,21 @@ impl App {
             self.shelf_press = None;
             self.shelf_drag = None;
         }
+        // 目录树长按 450ms 折叠 / 展开（有子项的目录行）：按住不动才触发，
+        // 拖动 / 关闭抽屉即取消；松手那一下由 draw_toc_list 跳过点击跳转。
+        if let Some(pr) = self.toc_press.clone() {
+            if !self.sidebar || !self.input.down || self.input.active_moved {
+                self.toc_press = None;
+            } else if now - pr.t0 >= 0.45 {
+                self.toc_press = None;
+                self.toc_lp_done = true;
+                if !self.settings.toc_collapsed.remove(&pr.key) {
+                    self.settings.toc_collapsed.insert(pr.key);
+                }
+                self.queue_settings_save();
+                self.redraw();
+            }
+        }
         // 退出书架/切换页面时清理无关浮层
         if !self.reading {
             self.show_panel = false;
@@ -600,7 +623,7 @@ impl App {
                 return true;
             }
         }
-        if let Some((_, t)) = &self.aside {
+        if let Some((_, t, _)) = &self.aside {
             if self.time - *t < 0.25 {
                 return true;
             }
@@ -613,6 +636,11 @@ impl App {
             }
         }
         if let Some(pr) = &self.shelf_press {
+            if self.time - pr.t0 < 0.45 {
+                return true;
+            }
+        }
+        if let Some(pr) = &self.toc_press {
             if self.time - pr.t0 < 0.45 {
                 return true;
             }
@@ -659,12 +687,17 @@ impl App {
             self.aside = None;
             return;
         }
+        if self.font_pick_open {
+            self.font_pick_open = false;
+            return;
+        }
         if self.sidebar {
             self.sidebar = false;
             return;
         }
         if self.show_panel {
             self.show_panel = false;
+            self.font_pick_open = false;
             self.typo_edit = false;
             self.theme_edit = false;
             self.seek_drag = None;
@@ -693,6 +726,7 @@ impl App {
             if self.bars_shown {
                 self.bars_shown = false;
                 self.show_panel = false;
+                self.font_pick_open = false;
                 self.typo_edit = false;
                 self.theme_edit = false;
                 self.seek_drag = None;

@@ -63,22 +63,27 @@ impl Book {
         let toc = load_toc(&archive, &meta, &dir);
 
         // 章节标题跟随目录：精确匹配取第一条（同一文件多条目录时以最先出现的条目为准，
-        // 条目本身无标题时也保留空串，交给顶栏回退书名），没有条目的文件归到前面最近的目录条目。
+        // 条目本身无标题时也保留空串——这是目录明确给出的空标题，不能被正文兜底或
+        // 前一章标题覆盖，否则 0008.xhtml 这种空白条目章会张冠李戴成上一章标题），
+        // 目录里完全没有条目的文件沿用前面最近的目录条目标题。
         let mut entries: Vec<(usize, String)> = Vec::new();
         for (href, title) in flatten_toc(&toc) {
             if let Some(ci) = chapter_index_of(&chapters, &href) {
                 entries.push((ci, title));
             }
         }
+        let mut pinned = vec![false; chapters.len()];
         for (i, ch) in chapters.iter_mut().enumerate() {
-            let exact = entries.iter().find(|(ci, _)| *ci == i);
-            let chosen = exact.or_else(|| {
-                entries
+            if let Some((_, t)) = entries.iter().find(|(ci, _)| *ci == i) {
+                ch.title = t.clone();
+                pinned[i] = true;
+            } else {
+                let chosen = entries
                     .iter()
                     .filter(|(ci, t)| *ci <= i && !t.is_empty())
-                    .max_by_key(|(ci, _)| *ci)
-            });
-            ch.title = chosen.map(|(_, t)| t.clone()).unwrap_or_default();
+                    .max_by_key(|(ci, _)| *ci);
+                ch.title = chosen.map(|(_, t)| t.clone()).unwrap_or_default();
+            }
         }
 
         let cover = meta
@@ -98,7 +103,7 @@ impl Book {
 
         // 目录没给标题的章节（目录缺失或 href 与正文对不上）：用正文首个标题兜底，
         // 不再按 spine 顺序臆造「第 N 章」——那样会凭空多出并不存在的章号。
-        fill_titles_from_content(&mut chapters, &archive, &title);
+        fill_titles_from_content(&mut chapters, &pinned, &archive, &title);
         Ok(Book {
             path: path.to_path_buf(),
             id,
@@ -158,51 +163,7 @@ impl Book {
 }
 
 fn load_toc(archive: &Archive, meta: &opf::Opf, dir: &str) -> Vec<TocNode> {
-    // 不再在 Book::open 时把目录里每个无锚点 href 指向的章节都解压一遍找首个 id：
-    // 大书/书库扫描会被这笔 I/O 拖慢。改为点目录条目跳转时按需解析（见 reader_panels）。
     load_toc_raw(archive, meta, dir)
-}
-
-/// 取一段 XHTML 首个 `id="..."`（与参考实现 `_entry_anchor` 口径一致），用于目录无锚点条目按需定位。
-pub fn first_anchor(text: &str) -> Option<String> {
-    first_id(text)
-}
-
-/// 取首个 `id="..."`（要求 id 前有空白，与参考实现的正则 `\sid\s*=` 一致）。
-fn first_id(text: &str) -> Option<String> {
-    let chars: Vec<char> = text.chars().collect();
-    let n = chars.len();
-    let mut i = 1;
-    while i + 1 < n {
-        if chars[i - 1].is_whitespace()
-            && chars[i].to_ascii_lowercase() == 'i'
-            && chars[i + 1].to_ascii_lowercase() == 'd'
-        {
-            let mut j = i + 2;
-            while j < n && chars[j].is_whitespace() {
-                j += 1;
-            }
-            if j < n && chars[j] == '=' {
-                j += 1;
-                while j < n && chars[j].is_whitespace() {
-                    j += 1;
-                }
-                if j < n && (chars[j] == '"' || chars[j] == '\'') {
-                    let q = chars[j];
-                    let start = j + 1;
-                    let mut k = start;
-                    while k < n && chars[k] != q {
-                        k += 1;
-                    }
-                    if k < n && k > start {
-                        return Some(chars[start..k].iter().collect());
-                    }
-                }
-            }
-        }
-        i += 1;
-    }
-    None
 }
 
 fn load_toc_raw(archive: &Archive, meta: &opf::Opf, dir: &str) -> Vec<TocNode> {
@@ -276,9 +237,21 @@ fn flatten_toc(nodes: &[TocNode]) -> Vec<(String, String)> {
 /// 用正文首个标题（h1~h3，其次 <title>）补上没有目录标题的章节名。
 /// 同一份正文里多个 spine 文件共用一章时（文件里没有标题），沿用上一个标题。
 /// `<title>` 恰好是书名时不算章节名（生成式 EPUB 常把书名写进每个文件）。
-fn fill_titles_from_content(chapters: &mut [Chapter], archive: &Archive, book_title: &str) {
+fn fill_titles_from_content(
+    chapters: &mut [Chapter],
+    pinned: &[bool],
+    archive: &Archive,
+    book_title: &str,
+) {
     let mut prev = String::new();
-    for ch in chapters.iter_mut() {
+    for (i, ch) in chapters.iter_mut().enumerate() {
+        // 目录精确给出的章节标题（含空标题）不再被正文标题 / 前一章兜底覆盖。
+        if pinned.get(i).copied().unwrap_or(false) {
+            if !ch.title.trim().is_empty() {
+                prev = ch.title.clone();
+            }
+            continue;
+        }
         if !ch.title.trim().is_empty() {
             prev = ch.title.clone();
             continue;

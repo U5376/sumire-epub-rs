@@ -1,4 +1,4 @@
-//! CPUI 绘制内核：矩形 / 圆角 / SDF / 文字 / 图标 / 图片 blit。
+//! 内置 CPU UI 绘制内核：矩形 / 圆角 / SDF / 文字 / 图标 / 图片 blit。
 //!
 //! 所有坐标参数都是 UI 点，内部乘 `self.scale` 落到物理像素；裁切统一使用
 //! 物理像素开区间 `clip = (x0, y0, x1, y1)`。帧缓冲是预乘 RGBA8888 且整屏
@@ -543,9 +543,18 @@ impl<'a> Ui<'a> {
                                 continue;
                             }
                             if a >= 255 {
-                                dst[0] = cr as u8;
-                                dst[1] = cg as u8;
-                                dst[2] = cb as u8;
+                                // 覆盖率为 100% 的字形内部也要乘文字 alpha 混合到目标像素：
+                                // 之前直接写入预乘后的暗色 RGB，淡出时笔画内部变成硬暗块 / 残影像素。
+                                if ca >= 255 {
+                                    dst[0] = cr as u8;
+                                    dst[1] = cg as u8;
+                                    dst[2] = cb as u8;
+                                } else {
+                                    let inv = 255 - ca;
+                                    dst[0] = (cr + (dst[0] as u32 * inv + 127) / 255).min(255) as u8;
+                                    dst[1] = (cg + (dst[1] as u32 * inv + 127) / 255).min(255) as u8;
+                                    dst[2] = (cb + (dst[2] as u32 * inv + 127) / 255).min(255) as u8;
+                                }
                                 dst[3] = 255;
                                 continue;
                             }

@@ -1481,10 +1481,12 @@ fn uitest(out: &str, book: Option<String>) {
     };
     let kid_row = flat.iter().position(|r| r.1);
     if let Some(k) = kid_row {
-        // 整行可点：点有子节点的行 = 折叠 / 展开
+        // 长按标题 / 标记行折叠 / 展开（点击改为跳转条目）
         let tri_y = d_top + k as f32 * d_row + d_row * 0.5;
         let tri_x = dw * 0.5;
-        sim.tap(tri_x, tri_y);
+        sim.press(tri_x, tri_y);
+        sim.idle(30);
+        sim.release(tri_x, tri_y);
         sim.idle(4);
         let flat_after = {
             fn count(book: &crate::epub::Book, nodes: &[crate::epub::TocNode], collapsed: &std::collections::HashSet<String>) -> usize {
@@ -1510,7 +1512,9 @@ fn uitest(out: &str, book: Option<String>) {
         let _ = flat_after;
         sim.check("toc_collapse_toggle", !sim.app.settings.toc_collapsed.is_empty(), &format!("collapsed={}", sim.app.settings.toc_collapsed.len()));
         sim.frame(Some("u05_drawer_folded.png"));
-        sim.tap(tri_x, tri_y);
+        sim.press(tri_x, tri_y);
+        sim.idle(30);
+        sim.release(tri_x, tri_y);
         sim.idle(4);
         sim.check("toc_collapse_again", sim.app.settings.toc_collapsed.is_empty(), "");
     } else {
@@ -1557,6 +1561,148 @@ fn uitest(out: &str, book: Option<String>) {
     sim.check("drawer_drag_snaps_open", sim.app.sidebar && sim.app.sidebar_t > 0.99, &format!("sidebar={} t={:.2}", sim.app.sidebar, sim.app.sidebar_t));
     sim.tap(400.0, 300.0);
     sim.idle(32);
+
+    // ---------------- 目录当前条目高亮（同章多锚点条目） ----------------
+    {
+        let ch8 = sim.app.reader.as_ref().and_then(|r| r.book.chapter_by_href("Section0009.xhtml"));
+        if let Some(ch8) = ch8 {
+            if let Some(r) = sim.app.reader.as_mut() {
+                r.load_chapter(ch8);
+            }
+            sim.app.canvas_key = None;
+            sim.app.canvas = None;
+            sim.app.canvas_missing = None;
+            sim.app.toc_active_key = None;
+            sim.app.drawer_open(Some(2));
+            sim.app.drawer_scroll_to_current = false;
+            sim.app.toc_scroll = 0.0;
+            sim.idle(32);
+            let find_row = |sim: &Sim, key: &str| -> Option<usize> {
+                sim.app.toc_flat.iter().position(|r| r.title.contains(key))
+            };
+            // 再次打开书籍 / 重启恢复：当前标蓝条目的祖先若被折叠，应自动展开到它（其它折叠项保留）。
+            if let Some(parent_key) = sim
+                .app
+                .toc_flat
+                .iter()
+                .find(|r| r.title == "（无标题）" && r.has_kids)
+                .map(|r| r.key.clone())
+            {
+                let other_key = "keep-other::key".to_string();
+                sim.app.settings.toc_collapsed.insert(parent_key.clone());
+                sim.app.settings.toc_collapsed.insert(other_key.clone());
+                sim.app.expand_toc_to_current();
+                let ok = !sim.app.settings.toc_collapsed.contains(&parent_key)
+                    && sim.app.settings.toc_collapsed.contains(&other_key);
+                sim.check(
+                    "toc_open_expands_active_path",
+                    ok,
+                    &format!("parent={parent_key} collapsed={:?}", sim.app.settings.toc_collapsed),
+                );
+                sim.app.settings.toc_collapsed.remove(&other_key);
+                sim.app.toc_flat_sig = None;
+                sim.idle(2);
+            } else {
+                sim.check("toc_expand_parent_row", false, "目录里没找到带子项的「（无标题）」");
+            }
+            // 点击「一面板简易综合测试🎵」：无锚点 → 章首页；高亮与顶栏章节标题对齐
+            let plain_idx = find_row(&sim, "一面板简易综合测试");
+            if let Some(idx) = plain_idx {
+                sim.tap(dw * 0.5, d_top + idx as f32 * d_row + d_row * 0.5);
+                sim.idle(4);
+                let ok = sim.app.reader.as_ref().is_some_and(|r| r.chapter == ch8 && r.page == 0);
+                sim.check("toc_plain_jump_to_chapter_start", ok && !sim.app.sidebar, &format!("ch={} page={}", ch8, sim.app.reader.as_ref().map(|r| r.page).unwrap_or(99)));
+                sim.app.drawer_open(Some(2));
+                sim.app.drawer_scroll_to_current = false;
+                sim.app.toc_scroll = 0.0;
+                sim.idle(32);
+                let active = sim.app.toc_active_index();
+                sim.check("toc_active_plain_entry", active == Some(idx), &format!("active={active:?} want={idx}"));
+            } else {
+                sim.check("toc_plain_row", false, "目录里没找到「一面板简易综合测试」");
+            }
+            // 点击「gaiji测试」：带锚点 → 锚点标题所在页；高亮仍对齐顶栏（一面板章）
+            if let Some(idx) = find_row(&sim, "gaiji测试") {
+                sim.tap(dw * 0.5, d_top + idx as f32 * d_row + d_row * 0.5);
+                sim.idle(4);
+                let want_pg = sim.app.reader.as_mut().map(|r| {
+                    let off = r.anchor_offset("sigil_toc_id_2").unwrap_or(0);
+                    r.layout.page_of_y(r.layout.offset_y(off), r.h, r.pad_y())
+                });
+                let now_pg = sim.app.reader.as_ref().map(|r| r.page).unwrap_or(99);
+                sim.check("toc_anchor_jump_page", want_pg.is_some_and(|w| w > 0 && w == now_pg), &format!("want={want_pg:?} now={now_pg}"));
+                sim.app.drawer_open(Some(2));
+                sim.app.drawer_scroll_to_current = false;
+                sim.app.toc_scroll = 0.0;
+                sim.idle(32);
+                let active = sim.app.toc_active_index();
+                sim.check("toc_active_anchor_entry", active == plain_idx, &format!("active={active:?} want={plain_idx:?}"));
+            } else {
+                sim.check("toc_anchor_row", false, "目录里没找到「gaiji测试」");
+            }
+            // 点击「emoji🎉✖️🌟」：同章另一条无锚点条目；高亮同样对齐顶栏
+            if let Some(idx) = find_row(&sim, "emoji") {
+                sim.tap(dw * 0.5, d_top + idx as f32 * d_row + d_row * 0.5);
+                sim.idle(4);
+                sim.app.drawer_open(Some(2));
+                sim.app.drawer_scroll_to_current = false;
+                sim.app.toc_scroll = 0.0;
+                sim.idle(32);
+                let active = sim.app.toc_active_index();
+                sim.check("toc_active_duplicate_entry", active == plain_idx, &format!("active={active:?} want={plain_idx:?}"));
+            } else {
+                sim.check("toc_emoji_row", false, "目录里没找到「emoji」");
+            }
+            sim.app.drawer_close(0.0);
+            sim.app.toc_active_key = None;
+            sim.app.toc_flat.clear();
+            sim.app.toc_flat_sig = None;
+            sim.idle(32);
+            // Section0005 两页：第二页有 531 锚点，但顶栏仍是「多余样式标签兼容轻微测试」，
+            // 目录高亮应对齐顶栏而不是锚点页。
+            if let Some(ch4) = sim.app.reader.as_ref().and_then(|r| r.book.chapter_by_href("Section0005.xhtml")) {
+                let pg = sim.app.reader.as_mut().map(|r| {
+                    r.load_chapter(ch4);
+                    r.anchor_offset("sigil_toc_id_1").map(|off| {
+                        let p = r.layout.page_of_y(r.layout.offset_y(off), r.h, r.pad_y());
+                        r.goto_page(p);
+                        p
+                    })
+                }).flatten();
+                if let Some(pg) = pg {
+                    sim.app.canvas_key = None;
+                    sim.app.canvas = None;
+                    sim.app.canvas_missing = None;
+                    sim.app.drawer_open(Some(2));
+                    sim.app.drawer_scroll_to_current = false;
+                    sim.app.toc_scroll = 0.0;
+                    sim.idle(32);
+                    let active = sim.app.toc_active_index();
+                    let head = sim.app.reader.as_ref().map(|r| r.chapter_title().to_string()).unwrap_or_default();
+                    let at = active.and_then(|i| sim.app.toc_flat.get(i)).map(|r| r.title.clone());
+                    sim.check(
+                        "toc_active_matches_topbar_multi_anchor",
+                        at.as_deref() == Some(head.trim()) && head.trim() == "多余样式标签兼容轻微测试",
+                        &format!("pg={pg:?} active={at:?} head={head:?}"),
+                    );
+                    sim.app.drawer_close(0.0);
+                    sim.app.toc_active_key = None;
+                    sim.app.toc_flat.clear();
+                    sim.app.toc_flat_sig = None;
+                    sim.idle(32);
+                } else {
+                    sim.check("toc_anchor_531", false, "Section0005 没找到 sigil_toc_id_1 锚点");
+                }
+            }
+            // 空白目录条目（Section0008）的章节标题应保持为空
+            if let Some(ch7) = sim.app.reader.as_ref().and_then(|r| r.book.chapter_by_href("Section0008.xhtml")) {
+                let blank = sim.app.reader.as_ref().is_some_and(|r| r.title_at(ch7).is_empty());
+                sim.check("toc_blank_chapter_title", blank, &format!("ch7={ch7} title={:?}", sim.app.reader.as_ref().map(|r| r.title_at(ch7).to_string())));
+            }
+        } else {
+            sim.check("toc_chapter_fixture", false, "测试书里没找到 Section0009");
+        }
+    }
 
     // 回到第 0 章第 0 页，准备进度条 / 笔记测试
     {
@@ -1661,6 +1807,35 @@ fn uitest(out: &str, book: Option<String>) {
     sim.idle(4);
     sim.check("panel_tab_font", sim.app.panel_page == 1, &format!("page={}", sim.app.panel_page));
     sim.frame(Some("u08_panel_font.png"));
+    // 字体下拉窗：点字体行展开，选列表里第一个字体族，再点开复原为「自动」
+    {
+        let y_bot = 892.0 - 292.0;
+        let fr_cx = 388.0 - 88.0;
+        let fr_cy = y_bot + 16.0 + 52.0 + 8.0 + 18.0;
+        sim.tap(fr_cx, fr_cy);
+        sim.idle(3);
+        sim.check("font_pick_open", sim.app.font_pick_open, "");
+        let n = sim.app.fonts_list.len() + 1;
+        let fr_y = y_bot + 16.0 + 52.0 + 8.0;
+        let visible = ((fr_y - 16.0) / 44.0).floor().max(1.0) as usize;
+        let show = n.min(visible.max(1).min(8));
+        let pop_h = show as f32 * 44.0 + 8.0;
+        let pop_y = (fr_y - 6.0 - pop_h).clamp(8.0, (892.0 - pop_h - 8.0).max(8.0));
+        let idx = if n > 1 { 1 } else { 0 };
+        let row_cy = pop_y + 4.0 + idx as f32 * 44.0 + 22.0;
+        let want = if idx == 0 { String::new() } else { sim.app.fonts_list[0].clone() };
+        sim.tap(fr_cx, row_cy);
+        sim.idle(3);
+        sim.check(
+            "font_pick_select",
+            !sim.app.font_pick_open && sim.app.settings.font == want,
+            &format!("open={} font={:?} want={:?}", sim.app.font_pick_open, sim.app.settings.font, want),
+        );
+        // 复原为「自动」，不影响后续用例
+        sim.app.settings.font.clear();
+        sim.app.reload_fonts();
+        sim.app.mark_read_style(sim.app.time);
+    }
     let size0 = sim.app.settings.size;
     // 字号 +
     sim.tap(388.0 - 20.0, 892.0 - 292.0 + 16.0 + 26.0);
@@ -2154,6 +2329,66 @@ fn uitest(out: &str, book: Option<String>) {
             sim.idle(2);
         } else {
             sim.check("link_fixture", false, "测试书里没找到同章锚点链接");
+        }
+    }
+
+    // ---------------- 弹注锚点点击 -> 注释浮窗 ----------------
+    {
+        let z = sim.app.settings.ui_scale.clamp(0.5, 3.0);
+        let mut hit_note: Option<(usize, usize, f32, f32)> = None;
+        if let Some(r) = sim.app.reader.as_mut() {
+            for ch in 0..r.book.chapters.len() {
+                if !r.load_chapter(ch) {
+                    continue;
+                }
+                r.relayout(None);
+                let noterefs: Vec<(usize, usize, String)> = r.view.noterefs.clone();
+                for (ni, (a, b, _)) in noterefs.iter().enumerate() {
+                    let Some(&(rx, ry, rw, rh)) = r.layout.rects_for_range(*a, *b).first() else {
+                        continue;
+                    };
+                    let mut pg = 0usize;
+                    for (pi, &top) in r.page_tops().iter().enumerate() {
+                        if top <= ry + 1.0 {
+                            pg = pi;
+                        }
+                    }
+                    r.goto_page(pg);
+                    let ux = (rx + rw * 0.5) / z;
+                    let uy = (ry + rh * 0.5 - r.scroll) / z;
+                    if ux > 12.0 && ux < 400.0 && uy > 80.0 && uy < 800.0 {
+                        hit_note = Some((ch, ni, ux, uy));
+                        break;
+                    }
+                }
+                if hit_note.is_some() {
+                    break;
+                }
+            }
+        }
+        if let Some((ch, ni, ux, uy)) = hit_note {
+            sim.app.bars_shown = false;
+            sim.app.canvas_key = None;
+            sim.app.canvas = None;
+            sim.app.canvas_missing = None;
+            sim.idle(2);
+            sim.tap(ux, uy);
+            sim.idle(3);
+            sim.check(
+                "aside_popup_opened",
+                sim.app.aside.is_some(),
+                &format!("ch={ch} ni={ni} aside={:?}", sim.app.aside.as_ref().map(|(t, _, _)| t)),
+            );
+            sim.frame(Some("u25c_aside_popup.png"));
+            sim.tap(206.0, 430.0);
+            sim.idle(3);
+            sim.check("aside_popup_closed", sim.app.aside.is_none(), "");
+            sim.app.canvas_key = None;
+            sim.app.canvas = None;
+            sim.app.canvas_missing = None;
+            sim.idle(2);
+        } else {
+            sim.check("aside_fixture", false, "测试书里没找到弹注锚点");
         }
     }
 

@@ -157,7 +157,7 @@ pub(super) fn bar_icon(ui: &mut Ui, kind: usize, cx: f32, cy: f32, color: Color)
 }
 const CANVAS_ID: u64 = 0x00CA_11A5_0000_0001;
 
-fn cpui_pos(x: f32, y: f32) -> crate::ui::Pos {
+fn ui_pos(x: f32, y: f32) -> crate::ui::Pos {
     crate::ui::Pos { x, y }
 }
 /// 选区手柄命中半径（排版 dp）。
@@ -1336,6 +1336,43 @@ impl App {
         }
         let mut adopted = false;
         for d in done {
+            // 异步目录 / 书签 / 笔记跳转结果优先：直接接管为当前章并定位。
+            if let Some(pj) = self.pending_jump.as_ref().filter(|p| p.seq == d.seq).cloned() {
+                let sig_ok = d.sig == pj.sig
+                    && d.chapter == pj.chapter
+                    && self.reader.as_ref().is_some_and(|r| r.layout_sig() == pj.sig);
+                let mut ok = false;
+                if sig_ok {
+                    if let Some(r) = self.reader.as_mut() {
+                        if r.adopt_jump(d) {
+                            if let Some(off) = pj.offset {
+                                r.jump_to(pj.chapter, off);
+                            }
+                            ok = true;
+                        }
+                    }
+                }
+                if !ok {
+                    // 兜底：等待期间排版签名变了（例如刚好改了字号）时回退同步装载，
+                    // 避免跳转请求静默丢失。
+                    if let Some(r) = self.reader.as_mut() {
+                        let anchor = if pj.anchor.is_empty() { None } else { Some(pj.anchor.as_str()) };
+                        r.load_chapter_at(pj.chapter, anchor.as_deref());
+                        if let Some(off) = pj.offset {
+                            if pj.anchor.is_empty() {
+                                r.jump_to(pj.chapter, off);
+                            }
+                        }
+                    }
+                }
+                if !pj.key.is_empty() {
+                    self.toc_active_key = Some(pj.key.clone());
+                }
+                self.pending_jump = None;
+                self.after_page_change();
+                adopted = true;
+                continue;
+            }
             let Some(pos) = self.pre_pending.iter().position(|(seq, _, _, _)| *seq == d.seq) else {
                 continue;
             };
@@ -1397,6 +1434,10 @@ impl App {
         let animating = self.turn.is_some() || self.drag_turn.is_some();
         if !animating {
             self.poll_chapter_preloads();
+            // 等待异步跳转目标章期间不继续为旧章预取邻页 / 邻章，把后台线程留给跳转任务。
+            if self.pending_jump.is_some() {
+                return;
+            }
             self.collect_prefetched();
         }
         let now = self.time;
@@ -1482,9 +1523,10 @@ impl App {
             self.note_closed = false;
             return;
         }
-        // 简易笔记弹窗打开时：再点一下任意位置关闭（不翻页、不误触其它手势）
-        if self.note_peek.is_some() {
+        // 弹注浮窗 / 简易笔记弹窗打开时：再点一下任意位置关闭（不翻页、不误触其它手势）
+        if self.aside.is_some() || self.note_peek.is_some() {
             if inp.released || inp.press_started {
+                self.aside = None;
                 self.note_peek = None;
                 self.redraw();
             }
@@ -1585,26 +1627,36 @@ impl App {
                     // 浮窗内 / 浮窗外都交给 draw_note_edit：按钮照常点，点外面自动保存提交。
                     return;
                 }
-                // 点中已有链接 / 划线 → 松手时跳转 / 打开笔记编辑或简易笔记弹窗。
+                // 点中弹注锚点 / 链接 / 划线 → 松手时弹注释 / 跳转 / 打开笔记编辑或简易笔记弹窗。
                 let ch = self.chapter_now();
                 let hl = self.notes.ranges(&self.cur_key, ch);
                 let hit_hl: Option<(u8, usize)> = match self.reader.as_ref() {
                     Some(r) => {
                         let ly_s = ly + r.scroll;
                         let mut h: Option<(u8, usize)> = None;
-                        // 链接优先（蓝字下划线）：命中范围是文字行矩形
-                        for (i, (a, b, _)) in r.view.links.iter().enumerate() {
-                            if r.layout.hit_range(*a, *b, lx, ly_s) {
-                                h = Some((6, i));
-                                break;
-                            }
+                        // 弹注锚点优先（它与 noteref 同源，通常也带链接，不能被链接抢走）：
+                        // 只按锚点自身的矩形命中（`offset_at` 会把行下方留白也映到末行，
+                        // 行尾的注标导致下面全都能触发）。
+                        if let Some(i) = r.view.noterefs.iter().position(|(a, b, _)| {
+                            r.layout.hit_range(*a, *b, lx, ly_s)
+                        }) {
+                            h = Some((7, i));
                         }
-                        // 划线：以画出来的那条线为中心（上下 16px / 左右 8px），不是整行文字都能触发
                         if h.is_none() {
-                            for (i, x) in hl.iter().enumerate() {
-                                if r.layout.hit_underline(x.0, x.1, lx, ly_s) {
-                                    h = Some((4, i));
+                            // 链接（蓝字下划线）：命中范围是文字行矩形
+                            for (i, (a, b, _)) in r.view.links.iter().enumerate() {
+                                if r.layout.hit_range(*a, *b, lx, ly_s) {
+                                    h = Some((6, i));
                                     break;
+                                }
+                            }
+                            // 划线：以画出来的那条线为中心（上下 16px / 左右 8px），不是整行文字都能触发
+                            if h.is_none() {
+                                for (i, x) in hl.iter().enumerate() {
+                                    if r.layout.hit_underline(x.0, x.1, lx, ly_s) {
+                                        h = Some((4, i));
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -1724,7 +1776,7 @@ impl App {
                             }
                             // 长按已自动选中整段：直接弹出浮动「划线笔记」窗（可再拖手柄微调）
                             if let Some((a, b)) = self.reader.as_ref().and_then(|r| r.sel) {
-                                let pos = cpui_pos(ptr.x, ptr.y);
+                                let pos = ui_pos(ptr.x, ptr.y);
                                 self.open_note_at(a, b, String::new(), Some(pos), false, None);
                             }                        }
                     }
@@ -1884,6 +1936,22 @@ impl App {
                         if !p.moved {
                             if let Some(i) = p.hl_idx {
                                 self.follow_link(i);
+                            }
+                        }
+                    }
+                    // 点弹注锚点：弹出注释正文浮窗（不按链接跳转）
+                    7 => {
+                        if !p.moved {
+                            if let Some(i) = p.hl_idx {
+                                let text = self
+                                    .reader
+                                    .as_ref()
+                                    .and_then(|r| r.view.noterefs.get(i))
+                                    .map(|(_, _, t)| t.clone());
+                                if let Some(text) = text {
+                                    self.aside = Some((text, now, ui_pos(ptr.x, ptr.y)));
+                                    self.redraw();
+                                }
                             }
                         }
                     }
@@ -2208,8 +2276,8 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
         let marks = self.marks.list(&key).to_vec();
         let (mut title0, mut pages0, marked0) = {
             let Some(r) = self.reader.as_mut() else { return };
+            // 页眉章节名直接取章节标题：目录条目为空标题时就显示空白，不拿书名顶替。
             let t = r.chapter_title().to_string();
-            let t = if t.is_empty() { r.book.title.clone() } else { t };
             let (cur, total) = r.book_page();
             let marked = r.page_marked(&marks);
             (t, page_label(cur, total), marked)
@@ -2348,7 +2416,7 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
                 lx >= bx - 6.0 && lx <= bx + bw + 6.0 && ly_s >= by - 6.0 && ly_s <= by + bh + 6.0
             });
         let scroll = self.reader.as_ref().map(|r| r.scroll).unwrap_or(0.0);
-        let pos = cpui_pos(lx / z, (ly_s - scroll) / z);
+        let pos = ui_pos(lx / z, (ly_s - scroll) / z);
         if on_badge {
             let note = self
                 .notes
@@ -2400,6 +2468,7 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
         if ch == cur_ch && anchor.is_empty() {
             return;
         }
+        let before = self.reader.as_ref().map(|r| (r.chapter, r.page, r.scroll));
         let ok = match self.reader.as_mut() {
             Some(r) => r.load_chapter_at(ch, if anchor.is_empty() { None } else { Some(anchor.as_str()) }),
             None => false,
@@ -2413,7 +2482,15 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
         self.seek_drag = None;
         self.sel_handle = None;
         self.sel_fixed = None;
-        self.after_page_change();
+        // 同章同页的锚点跳转只定位，不重新渲染 / 排版。
+        let after = self.reader.as_ref().map(|r| (r.chapter, r.page, r.scroll));
+        let changed = match (before, after) {
+            (Some(a), Some(b)) => a.0 != b.0 || a.1 != b.1 || (a.2 - b.2).abs() > 0.01,
+            _ => true,
+        };
+        if changed {
+            self.after_page_change();
+        }
     }
 
     /// 跳回指定章节 / 页（浮窗返回按钮用）。
@@ -2945,6 +3022,7 @@ fn draw_bars(&mut self, ui: &mut Ui, _th: &Theme, _st: &Style) {
             if mr.clicked {
                 self.bars_shown = false;
                 self.show_panel = false;
+                self.font_pick_open = false;
                 self.typo_edit = false;
                 self.seek_drag = None;
             }
@@ -2976,14 +3054,8 @@ fn draw_bars(&mut self, ui: &mut Ui, _th: &Theme, _st: &Style) {
         }
         let pinned = self.settings.top;
         let head = match self.reader.as_ref() {
-            Some(r) => {
-                let t = r.chapter_title().to_string();
-                if t.is_empty() {
-                    r.book.title.clone()
-                } else {
-                    t
-                }
-            }
+            // 顶栏章节名同样不排除空白标题（不再回退书名），保证与目录当前条目一致。
+            Some(r) => r.chapter_title().to_string(),
             None => String::new(),
         };
         // 安卓不显示「窗口置顶」：只保留返回 + 搜索，标题可用宽度 w-100 居中不被遮。

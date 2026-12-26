@@ -1,6 +1,6 @@
 //! 位图容器：预乘 RGBA8888。
 //!
-//! CPUI 不再经过 egui 纹理商店，页面画布 / 封面 / 主题缩略图统一用 `Pic`：
+//! 内置 UI 层不再经过 egui 纹理商店，页面画布 / 封面 / 主题缩略图统一用 `Pic`：
 //! `tiny_skia::Pixmap` 渲染结果直接拷进 `Pic`，上屏时按物理像素 1:1 贴进
 //! [`crate::platform::cpu::CpuSurface`]（同尺寸走整行 memcpy，翻页动画时只做裁剪拷贝）。
 

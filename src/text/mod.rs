@@ -713,4 +713,40 @@ mod tests {
         let hrefs: Vec<&str> = v.links.iter().map(|(_, _, h)| h.as_str()).collect();
         assert_eq!(hrefs, vec!["#a1", "ch2.xhtml"], "links={:?}", v.links);
     }
+
+    /// rt 里的 `•` 与 `·` 不并入统一傍点大小：保留为普通注音按各自字形绘制；
+    /// 标准圏点 `・` 仍按傍点转换。
+    #[test]
+    fn ruby_dot_markers_keep_distinct_sizes() {
+        let html = r#"<html><body><p><ruby>こ<rt>•</rt>の<rt>·</rt>身<rt>・</rt></ruby></p></body></html>"#;
+        let v = build_reader_view(html);
+        let rts: Vec<&str> = v.rubies.iter().map(|u| u.rt.as_str()).collect();
+        assert_eq!(rts, vec!["•", "·"], "rubies={:?}", v.rubies);
+        assert_eq!(v.emph.len(), 1, "emph={:?}", v.emph);
+    }
+
+    /// ruby 内 `<a id="..."></a>` 停点锚：注音不混入管线标记，也不污染链接表；
+    /// 正文里正常链接与弹注锚点不受影响。
+    #[test]
+    fn ruby_ignores_bare_anchor_tags() {
+        let html = r##"<html><body>
+<p>組曲『<ruby>沈黙の魔女<rt><a id="GBS.0228.01"></a>サイレント・ウイツチ</rt></ruby>』が完成するわ</p>
+<p>調理器具は一応一通り<ruby>揃<rt><a id="GBS.0258.01"></a>そろ</rt></ruby>っているが、<ruby>殆<rt>ほとん</rt></ruby>ど使った形跡がない。</p>
+<p>本文<a href="ch2.xhtml">リンク</a>と<a epub:type="noteref" href="#n1">注</a></p>
+<aside epub:type="footnote" id="n1"><p>注释内容。</p></aside>
+</body></html>"##;
+        let v = build_reader_view(html);
+        let rts: Vec<&str> = v.rubies.iter().map(|u| u.rt.as_str()).collect();
+        assert_eq!(rts, vec!["サイレント・ウイツチ", "そろ", "ほとん"], "rubies={:?}", v.rubies);
+        assert!(
+            v.rubies.iter().all(|u| !u.rt.chars().any(|c| {
+                matches!(c, NOTEREF_START | NOTEREF_END | LINK_START | LINK_END)
+                    || mark_idx_of(c).is_some()
+            })),
+            "注音里残留管线标记"
+        );
+        assert_eq!(v.links.len(), 1, "links={:?}", v.links);
+        assert_eq!(v.links[0].2, "ch2.xhtml");
+        assert_eq!(v.noterefs.len(), 1, "noterefs={:?}", v.noterefs);
+    }
 }

@@ -108,6 +108,11 @@ pub struct Reader {
     /// 排版参数一变，旧代数下画出来的页一律不再命中——不必再靠「改一次清一次缓存」
     /// 来保证画面正确，缓存条目自然被淘汰。
     typo_epoch: u64,
+    /// 当前章目录锚点 → 源码字符偏移的缓存（换章清空；显示偏移每次用当前 src_map 映射，
+    /// 缩进重排等文本变化也能跟着走）。
+    anchor_cache: HashMap<String, Option<usize>>,
+    /// 是否已经装载过章节正文（`Reader::new` 初始是空视图，同章跳转不能跳过首次装载）。
+    loaded: bool,
 }
 
 /// 按视口生成行内原子盒（注音 / 图片 / 分隔线）。
@@ -142,7 +147,8 @@ pub(crate) fn boxes_for(
     let mut boxes: Vec<InlineBox> = Vec::new();
     for u in &view.rubies {
         let mut b = InlineBox::ruby(u.start, &u.base, &u.rt);
-        // gaiji：base 里的图片按 1em 见方等比缩放，与底字一起居中排在注音下方。
+        // gaiji：base 里的图片按 1em 见方等比缩放，与底字一起居中排在注音下方；
+        // 底图底边贴基线。
         if u.base.contains(IMG_MARK) {
             b.base_text = u.base.chars().filter(|&c| c != IMG_MARK).collect();
             for src in &u.base_srcs {
@@ -315,6 +321,8 @@ impl Reader {
             pre_prev: None,
             css_cache: HashMap::new(),
             typo_epoch: 0,
+            anchor_cache: HashMap::new(),
+            loaded: false,
         }
     }
 
@@ -387,6 +395,7 @@ impl Reader {
             self.layout = p.layout;
             self.sel = None;
             self.anchor = None;
+            self.anchor_cache.clear();
             // 页首滚动量取分页后的页顶（= 首行墨迹上缘 - 页边距），不能直接归零：
             // 跨章翻页时邻章首页的纹理是按页顶画的，落位后若把滚动拉回 0，
             // 整页会比动画里低半个行距（插图尤其明显，看着向下抖一下）。
@@ -394,6 +403,7 @@ impl Reader {
             self.scroll = tops.first().copied().unwrap_or(0.0);
             self.page = 0;
             self.page_counts.insert(index, tops.len().max(1));
+            self.loaded = true;
             return true;
         }
         let source = match self.book.chapter_source(index) {
@@ -401,6 +411,7 @@ impl Reader {
             None => return false,
         };
         self.chapter = index;
+        self.anchor_cache.clear();
         let sheet = self.chapter_css(index, &source);
         crate::mem_stage("chapter_css");
         self.view = text::build_reader_view_with_indent(&source, &sheet, self.indent);
@@ -414,6 +425,7 @@ impl Reader {
         self.page = 0;
         self.sel = None;
         self.anchor = None;
+        self.loaded = true;
         true
     }
 
@@ -595,22 +607,114 @@ impl Reader {
         true
     }
 
+    /// 目标章当前是否已在内存里可直接切换（当前章，或已按当前排版签名预载好的邻章）。
+    pub fn chapter_jump_ready(&self, index: usize) -> bool {
+        if self.loaded && self.chapter == index {
+            return true;
+        }
+        let sig = self.layout_sig();
+        self.pre_next
+            .as_ref()
+            .is_some_and(|p| p.chapter == index && p.sig == sig)
+            || self
+                .pre_prev
+                .as_ref()
+                .is_some_and(|p| p.chapter == index && p.sig == sig)
+    }
+
+    /// 接管后台线程异步解析 / 排版好的任意章节作为当前章（目录跳转用）。
+    /// 结果里的锚点页偏移直接用于定位，不占用 UI 线程重新解析章节。
+    pub fn adopt_jump(&mut self, done: chprefetch::PreDone) -> bool {
+        if done.chapter >= self.book.chapters.len() || done.sig != self.layout_sig() {
+            return false;
+        }
+        for (src, d) in done.dims {
+            self.img_dims.entry(src).or_insert(d);
+        }
+        let anchor_disp = done.anchor_disp;
+        self.chapter = done.chapter;
+        self.view = done.view;
+        self.layout = Rc::new(done.layout);
+        self.sel = None;
+        self.anchor = None;
+        self.anchor_cache.clear();
+        // 换章后旧邻章的预载不再对应；后续空闲帧会按新章重新预载。
+        self.pre_next = None;
+        self.pre_prev = None;
+        self.loaded = true;
+        let tops = self.layout.page_tops(self.h, self.pad_y());
+        self.scroll = tops.first().copied().unwrap_or(0.0);
+        self.page = 0;
+        self.page_counts.insert(done.chapter, tops.len().max(1));
+        if let Some(disp) = anchor_disp {
+            if !self.view.src_map.is_empty() {
+                let last = self.view.src_map.len().saturating_sub(1);
+                let y = self.layout.offset_y(disp.min(last));
+                let pg = self.page_of_scroll_y(y);
+                if pg > 0 {
+                    self.goto_page(pg);
+                }
+            }
+        }
+        true
+    }
+
     /// 装载章节并定位到目录锚点（锚点在正文里找不到时停在章首，与参考实现一致）。
+    /// 同章跳转只翻页，不重新解析 / 排版整章（也不丢预载与缓存）。
+    /// 无锚点的整章条目（`href` 不带 `#`）一律回到章首，不再去正文里找首个 `id`
+    /// 顶替：很多 EPUB 章节里会塞分页用的 page id 锚点（甚至弹注锚点），
+    /// 那些不是章节入口，跳过去会把整章条目带到章中。
     pub fn load_chapter_at(&mut self, index: usize, anchor: Option<&str>) -> bool {
-        if !self.load_chapter(index) {
+        let same = self.loaded && self.chapter == index;
+        if !same && !self.load_chapter(index) {
             return false;
         }
         let anchor = match anchor {
-            Some(a) if !a.is_empty() => a,
-            _ => return true,
+            Some(a) if !a.trim().is_empty() => a.trim(),
+            _ => {
+                if same {
+                    let top0 = self.page_tops().first().copied().unwrap_or(0.0);
+                    if self.page != 0 || (self.scroll - top0).abs() > 0.01 {
+                        self.goto_page(0);
+                    }
+                }
+                return true;
+            }
         };
-        let source = self.book.chapter_source(index).unwrap_or_default();
-        if let Some(src_off) = find_anchor(&source, anchor) {
-            let disp = text::bisect_left(&self.view.src_map, src_off as u32);
-            let last = self.view.src_map.len().saturating_sub(1);
-            self.reveal(disp.min(last));
+        if let Some(disp) = self.anchor_offset(anchor) {
+            let y = self.layout.offset_y(disp);
+            let pg = self.page_of_scroll_y(y);
+            if self.current_page() != pg {
+                self.goto_page(pg);
+            }
         }
         true
+    }
+
+    /// 当前章里某个 `id` 锚点的显示偏移（0 起字符偏移）；找不到返回 None。
+    /// 源码字符偏移按锚点缓存，显示偏移每次按当前 `src_map` 现算，缩进重排也有效。
+    pub fn anchor_offset(&mut self, anchor: &str) -> Option<usize> {
+        let anchor = anchor.trim();
+        if anchor.is_empty() {
+            return Some(0);
+        }
+        let src_off = match self.anchor_cache.get(anchor) {
+            Some(v) => *v,
+            None => {
+                let source = self.book.chapter_source(self.chapter)?;
+                let v = find_anchor(&source, anchor);
+                self.anchor_cache.insert(anchor.to_string(), v);
+                v
+            }
+        }?;
+        let disp = text::bisect_left(&self.view.src_map, src_off as u32);
+        let last = self.view.src_map.len().saturating_sub(1);
+        Some(disp.min(last))
+    }
+
+    /// 当前视口顶所在的页序号（滚动模式也用实际滚动位置，不依赖缓存页码）。
+    pub fn current_page(&self) -> usize {
+        self.page_of_scroll()
     }
 
     fn make_boxes(&self) -> Vec<InlineBox> {
@@ -728,13 +832,14 @@ impl Reader {
         self.probe_srcs(self.chapter, srcs);
     }
 
-    /// 弹注锚点命中：返回注释正文（偏移命中或矩形命中都算）。
+    /// 弹注锚点命中：按锚点矩形命中（不再用 `offset_at`：它会把行下方留白
+    /// 也映到最后一行，行尾的注标会导致下面整片都能触发）。
     /// `y` 是排版坐标（文档纵坐标），调用方需自行补上滚动量。
-    pub fn noteref_at(&self, off: usize, x: f32, y: f32) -> Option<String> {
+    pub fn noteref_at(&self, _off: usize, x: f32, y: f32) -> Option<String> {
         self.view
             .noterefs
             .iter()
-            .find(|(a, b, _)| (off >= *a && off < *b) || self.layout.hit_range(*a, *b, x, y))
+            .find(|(a, b, _)| self.layout.hit_range(*a, *b, x, y))
             .map(|(_, _, t)| t.clone())
     }
 
@@ -958,7 +1063,8 @@ impl Reader {
         for i in 0..n {
             total += self.page_counts.get(&i).copied().unwrap_or(1);
         }
-        let target = ((f.clamp(0.0, 1.0) * total as f32) as usize).min(total.saturating_sub(1));
+        let last = total.saturating_sub(1);
+        let target = ((f.clamp(0.0, 1.0) * last as f32).round() as usize).min(last);
         let mut acc = 0usize;
         let mut ch = n - 1;
         let mut local = 0usize;
@@ -994,7 +1100,8 @@ impl Reader {
         for i in 0..n {
             total += self.page_counts.get(&i).copied().unwrap_or(1);
         }
-        let target = ((f.clamp(0.0, 1.0) * total as f32) as usize).min(total.saturating_sub(1));
+        let last = total.saturating_sub(1);
+        let target = ((f.clamp(0.0, 1.0) * last as f32).round() as usize).min(last);
         // 顺着各章页数累加，找出目标页落在哪一章：浮窗要显示章节名。
         let mut acc = 0usize;
         let mut ch = n - 1;
@@ -1155,14 +1262,7 @@ impl Reader {
                 pg = self.page_count().saturating_sub(1) as i32;
             }
         }
-        let title = {
-            let t = self.title_at(ch);
-            if t.is_empty() {
-                self.book.title.clone()
-            } else {
-                t.to_string()
-            }
-        };
+        let title = self.title_at(ch).to_string();
         let mut before = 0usize;
         let mut before_ok = true;
         let mut total = 0usize;
@@ -1242,6 +1342,12 @@ impl Reader {
     }
 
     /// 只用已统计到的页数估算阅读进度：不触发全书重扫（保存进度 / 返回书架时用，避免同步排版整本）。
+    ///
+    /// 与 `book_page()` / `jump_to_percent()` / `peek_percent()` 用同一套「整章页数加权」口径：
+    /// 当前页序号（0 起）+ 前序章页数，除以「总页数 - 1」，这样首章首页 = 0、末章末页 = 1，
+    /// 进度条能滑到最右。之前用 `progress()`（章内滚动比例）× 本章页数，单页章
+    /// `max_scroll = 0` → `progress() = 0`，末页永远差一截（如 11/12 = 0.9167）且跳到 1.0
+    /// 后又被拉回，表现就是「进度条滑不到最右边」。
     pub fn book_percent_cached(&self) -> f32 {
         let mut before = 0usize;
         let mut total = 0usize;
@@ -1252,8 +1358,13 @@ impl Reader {
             }
             total += p;
         }
-        let cur = before as f32 + self.progress() * self.page_count().max(1) as f32;
-        (cur / total.max(1) as f32).clamp(0.0, 1.0)
+        let cur = before + self.page_of_scroll();
+        let last = total.saturating_sub(1);
+        if last == 0 {
+            0.0
+        } else {
+            (cur as f32 / last as f32).clamp(0.0, 1.0)
+        }
     }
 
     /// 全书页数/高度统计（分批增量完成，避免一次性排版整本书造成卡顿）。
@@ -1753,7 +1864,14 @@ mod tests {
                         Some(b) if b.kind == BoxKind::Ruby && !b.rt_text.is_empty() => b,
                         _ => continue,
                     };
-                    let gap = (line.baseline - base_ink_top(&cell.style, &b.base_text))
+                    // 底字视觉上缘：文字墨迹与底图顶（底图高 1.3em，底边贴基线）取高者。
+                    let img_h = b
+                        .base_imgs
+                        .iter()
+                        .map(|(_, _, h)| *h)
+                        .fold(0.0f32, f32::max);
+                    let base_top = base_ink_top(&cell.style, &b.base_text).max(img_h);
+                    let gap = (line.baseline - base_top)
                         - (cell.rt_baseline + rt_ink_desc(&cell.style, &b.rt_text));
                     line_gap = Some(gap);
                     checked += 1;
@@ -1812,6 +1930,7 @@ mod tests {
             None => return,
         };
         let base_px = r.styles.get("base").map(|m| m.px).unwrap_or(25.0);
+        let base_ink_ascent = r.styles.get("base").map(|m| m.ink_ascent).unwrap_or(0.0);
         let rt_px = r.styles.get("rt").map(|m| m.px).unwrap_or(21.0);
         let ink = |px: f32, s: &str| -> (f32, f32) {
             let mut a = 0.0f32;
@@ -1841,8 +1960,15 @@ mod tests {
                         _ => continue,
                     };
                     let (ba, _) = ink(base_px, &b.base_text);
+                    // 底字为空 / 全空白时排版退回采样墨迹上缘，测试按同一口径。
+                    let ba = if ba <= 0.0 { base_ink_ascent } else { ba };
+                    let img_h = b
+                        .base_imgs
+                        .iter()
+                        .map(|(_, _, h)| *h)
+                        .fold(0.0f32, f32::max);
                     let (_, rd) = ink(rt_px, &b.rt_text);
-                    let gap = (line.baseline - ba) - (cell.rt_baseline + rd);
+                    let gap = (line.baseline - ba.max(img_h)) - (cell.rt_baseline + rd);
                     lo = lo.min(gap);
                     hi = hi.max(gap);
                     sum += gap;
@@ -2539,6 +2665,48 @@ mod tests {
         assert!(inline > 0, "测试书里应存在行内小图");
     }
 
+    /// ruby 底图（gaiji）按 1em 见方等比缩放，等比不放大。
+    #[test]
+    fn ruby_base_images_use_1em_spec() {
+        let mut r = match reader_of(BOOK_REAL, 600.0, 800.0)
+            .or_else(|| reader_of(BOOK, 600.0, 800.0))
+        {
+            Some(r) => r,
+            None => return,
+        };
+        let em = r.em();
+        let side = em;
+        let mut checked = 0usize;
+        for ch in 0..r.book.chapters.len() {
+            if !r.load_chapter(ch) {
+                continue;
+            }
+            for line in &r.layout.lines {
+                for cell in &line.cells {
+                    let b = match &cell.r#box {
+                        Some(b) if b.kind == BoxKind::Ruby => b,
+                        _ => continue,
+                    };
+                    for (src, w, h) in &b.base_imgs {
+                        let (iw, ih) = r.img_dims.get(src).copied().unwrap_or((0.0, 0.0));
+                        if iw <= 0.0 || ih <= 0.0 || iw >= 300.0 || ih >= 300.0 {
+                            continue;
+                        }
+                        let scale = (side / iw).min(side / ih).min(1.0);
+                        assert!(
+                            (*w - iw * scale).abs() < 1e-2 && (*h - ih * scale).abs() < 1e-2,
+                            "ruby 底图尺寸 {w}x{h} != {}x{} (原图 {iw}x{ih}, side {side})",
+                            iw * scale,
+                            ih * scale
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        println!("ruby 底图 1em 规格核对 {checked} 张（side={side}）");
+    }
+
     /// 翻页走完整章再回到章首：页码单调、滚动位置与页首对齐。
     #[test]
     fn paging_walks_whole_chapter() {
@@ -2668,6 +2836,97 @@ mod tests {
         assert_eq!(snap_view(891.2), 891.0);
         assert_eq!(snap_view(564.1666), 564.0);
         assert_eq!(snap_view(564.00006), 564.0);
+    }
+
+    /// 目录锚点跳转：无锚点条目回到章首；带 `#id` 条目落到锚点所在页，且锚点映射到标题文字起点。
+    #[test]
+    fn toc_anchor_jump_lands_on_anchor_page() {
+        let mut r = match reader_of(BOOK, 412.0, 732.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let Some(ch) = r.book.chapter_by_href("Section0009.xhtml") else { return };
+        r.ensure_all_pages();
+        // 无锚点：章首（不再误用正文里首个 id 如 noteref_1）。
+        r.load_chapter_at(ch, None);
+        assert_eq!(r.page, 0, "无锚点目录条目应停在章首页");
+        assert_eq!(r.top_offset(), 0, "无锚点目录条目应回到正文起点");
+        // 带锚点：落在 h5#sigil_toc_id_2 所在页。
+        r.load_chapter_at(ch, Some("sigil_toc_id_2"));
+        let off = r.anchor_offset("sigil_toc_id_2").expect("锚点应能解析");
+        let ctx: String = r.view.text[off..(off + 7).min(r.view.text.len())].iter().collect();
+        assert!(ctx.starts_with("gaiji测试"), "锚点应映射到标题文字起点，实际 {ctx:?}");
+        let want_pg = r.layout.page_of_y(r.layout.offset_y(off), r.h, r.pad_y());
+        assert_eq!(r.page, want_pg, "跳转页应为锚点所在页");
+        assert!(want_pg > 0, "测试书里该锚点在章中段，不应落在第 0 页");
+    }
+
+    /// 同章锚点跳转只翻页：不重新排版（layout 复用）也不重建视图。
+    #[test]
+    fn toc_anchor_jump_same_chapter_reuses_layout() {
+        let mut r = match reader_of(BOOK, 412.0, 732.0) {
+            Some(r) => r,
+            None => return,
+        };
+        let Some(ch) = r.book.chapter_by_href("Section0009.xhtml") else { return };
+        r.load_chapter(ch);
+        let lay = r.layout.clone();
+        let epoch = r.typo_epoch();
+        let page0 = r.page;
+        r.load_chapter_at(ch, Some("sigil_toc_id_2"));
+        assert!(r.page > page0, "应跳到锚点所在页");
+        assert!(std::rc::Rc::ptr_eq(&lay, &r.layout), "同章锚点跳转不应重新排版");
+        assert_eq!(r.typo_epoch(), epoch, "同章锚点跳转不应推进排版代数");
+    }
+
+    /// 章节标题规则：目录里明确给出的空白标题（Section0008）保持空白，不被正文兜底 /
+    /// 前一章标题覆盖；目录缺条目的章节仍沿用前面最近的目录标题。
+    #[test]
+    fn toc_blank_entry_keeps_blank_chapter_title() {
+        let r = match reader_of(BOOK, 412.0, 892.0) {
+            Some(r) => r,
+            None => return,
+        };
+        if let Some(ch8) = r.book.chapter_by_href("Section0008.xhtml") {
+            assert_eq!(r.title_at(ch8), "", "空白目录条目应保留空标题，不能被前章标题覆盖");
+        }
+        if let Some(ch6) = r.book.chapter_by_href("Section0006.xhtml") {
+            assert_eq!(r.title_at(ch6), "531 多忙な年始", "无目录条目的章节应沿用前面标题");
+        }
+        if let Some(ch5) = r.book.chapter_by_href("Section0005.xhtml") {
+            assert_eq!(r.title_at(ch5), "多余样式标签兼容轻微测试", "同文件多条目录取第一条");
+        }
+    }
+
+    /// 进度条口径：首页为 0、末页为 1，且 `jump_to_percent(1.0)` 落位后仍为 1
+    /// （不能出现「滑到最右又被拉回」；单页章 `max_scroll=0` 曾导致末页只有 11/12）。
+    #[test]
+    fn book_percent_reaches_one_at_last_page() {
+        let mut r = match reader_of(BOOK, 916.0, 1982.0) {
+            Some(r) => r,
+            None => return,
+        };
+        for _ in 0..500 {
+            if !r.pages_pending() {
+                break;
+            }
+            r.ensure_all_pages();
+        }
+        let n = r.book.chapters.len();
+        assert!(n > 0);
+        // 首页
+        r.load_chapter(0);
+        r.goto_page(0);
+        assert!(r.book_percent().abs() < 0.01, "首页进度应为 0，实际 {}", r.book_percent());
+        // 末章末页
+        r.load_chapter(n - 1);
+        r.goto_page(r.page_count().saturating_sub(1));
+        let (cur, total) = r.book_page();
+        assert_eq!(cur, total, "末页页码应等于总页数");
+        assert!((r.book_percent() - 1.0).abs() < 0.01, "末页进度应为 1，实际 {}", r.book_percent());
+        // 拖到最右再落位，进度仍为 1（跳页与显示同口径）
+        r.jump_to_percent(1.0);
+        assert!((r.book_percent() - 1.0).abs() < 0.01, "jump_to_percent(1.0) 后进度应为 1");
     }
 
     /// 全书页码：本章与前序章节统计完成后，当前页落在 [1, total] 内且随翻页递增。
