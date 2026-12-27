@@ -187,6 +187,8 @@ pub struct DragTurn {
     pub fx: f32,
     pub apex: f32,
     pub vx: f32,
+    /// 最近一次更新 vx 的时刻：松手前停手越久，衰减后的初速度越接近 0。
+    pub vx_t: f64,
     /// 手指当前位置（UI 点）与卷角位置（是否下角），仿真卷页网格用。
     pub touch_x: f32,
     pub touch_y: f32,
@@ -211,6 +213,8 @@ pub struct ReleaseAnim {
     pub to: f32,
     pub commit: bool,
     pub dur: f64,
+    /// 松手瞬间的手指速度（fx 变化率，UI dp/s），用于 Hermite 补完曲线保持速度连续。
+    pub v0: f32,
 }
 
 /// 点按 / 按键触发的整页翻页动画。
@@ -642,6 +646,8 @@ pub struct App {
     pub touch_id: Option<u64>,
     pub capture: Option<PathBuf>,
     pub next_anim: Instant,
+    /// 动画帧间隔：按当前显示器刷新率计算（60Hz → 16.67ms，120Hz → 8.33ms）。
+    pub frame_dur: Duration,
     /// 指针移动触发重绘的节流时间戳（按住画圈/悬停不按事件频率狂刷整帧）。
     pub last_ptr_redraw: Instant,
 }
@@ -884,6 +890,7 @@ impl App {
             touch_id: None,
             capture: None,
             next_anim: Instant::now(),
+            frame_dur: Duration::from_micros(16_667),
             last_ptr_redraw: Instant::now(),
         }
     }
@@ -1202,6 +1209,7 @@ impl App {
             }
         }
         self.window = Some(window.clone());
+        self.refresh_frame_dur();
         self.gfx = Some(Gfx {
             presenter,
             surface,
@@ -1918,11 +1926,24 @@ impl App {
         self.redraw();
     }
 
+    /// 按当前显示器刷新率更新动画帧间隔（60/90/120Hz 自适应，限制在 60~145Hz 之间）。
+    fn refresh_frame_dur(&mut self) {
+        let Some(w) = &self.window else { return };
+        if let Some(m) = w.current_monitor() {
+            if let Some(rate) = m.refresh_rate_millihertz() {
+                if rate > 0 {
+                    let ns = 1_000_000_000_000u64 / rate as u64;
+                    let ns = ns.clamp(6_900_000, 16_667_000);
+                    self.frame_dur = Duration::from_nanos(ns);
+                }
+            }
+        }
+    }
+
     fn paint(&mut self) {
         if self.gfx.is_none() {
             return;
         }
-        const FRAME: Duration = Duration::from_micros(16_667);
         let frame_at = Instant::now();
         self.time = self.now();
         self.input.time = self.time;
@@ -1980,9 +2001,9 @@ impl App {
         // 时刻的重复帧，再空等一帧——那会在点按翻页起手处表现为一次掉帧/顿挫。
         if self.needs_frame() {
             let now = Instant::now();
-            let mut next = frame_at + FRAME;
+            let mut next = frame_at + self.frame_dur;
             if next <= now {
-                next = now + Duration::from_millis(4);
+                next = now + Duration::from_millis(2);
             }
             self.next_anim = next;
         }
@@ -2028,6 +2049,7 @@ impl ApplicationHandler for App {
         if self.gfx.is_none() {
             self.create_window(el);
         }
+        self.refresh_frame_dur();
         if crate::platform::perm::has_storage_permission()
             && crate::paths::android_public_root().is_some()
         {
@@ -2106,12 +2128,16 @@ impl ApplicationHandler for App {
                         // 编辑态按在书格上画圈：既不能拖拽也不会滚动，画面完全不变，
                         // 本次按住期间直接不请求重绘（彻底消除高回报率鼠标把 CPU 打满）。
                         let inert = self.shelf_ptr_inert && self.input.down && self.shelf_drag.is_none();
+                        // 翻页动画 / 跟手拖动期间由 needs_frame 的稳定帧节拍统一驱动：
+                        // 指针移动只更新最新位移，不再在每个 CursorMoved 里抢着 request_redraw，
+                        // 避免定时帧与指针重绘两套节拍叠在一起造成 6ms/17ms 交替的抖动掉帧。
+                        let page_anim = self.turn.is_some() || self.drag_turn.is_some();
                         // 高回报率鼠标（125~1000Hz）按住画圈时会灌入大量 CursorMoved，
                         // 每个事件都 request_redraw → 整帧重绘把 CPU 打满且松手后仍积压。
-                        // 按住拖动节流到 ~60Hz、普通悬停到 ~30Hz，状态位置照常更新。
+                        // 非翻页态按住拖动节流到 ~60Hz、普通悬停到 ~30Hz，状态位置照常更新。
                         let now = Instant::now();
                         let gap = if self.input.down { 16 } else { 33 };
-                        if !inert && now.duration_since(self.last_ptr_redraw) >= Duration::from_millis(gap) {
+                        if !inert && !page_anim && now.duration_since(self.last_ptr_redraw) >= Duration::from_millis(gap) {
                             self.last_ptr_redraw = now;
                             self.redraw();
                         }
@@ -2338,8 +2364,7 @@ impl ApplicationHandler for App {
         if self.needs_frame() {
             let now = Instant::now();
             if now >= self.next_anim {
-                const FRAME: Duration = Duration::from_micros(16_667);
-                self.next_anim = now + FRAME;
+                self.next_anim = now + self.frame_dur;
                 self.redraw();
             }
             el.set_control_flow(ControlFlow::WaitUntil(self.next_anim));

@@ -1819,6 +1819,7 @@ impl App {
                                 fx: 0.0,
                                 apex: 0.0,
                                 vx: 0.0,
+                                vx_t: nt,
                                 // 仿真统一为纵向卷轴剥页（贯穿全高的竖直圆柱带，不再分上下角卷边）：
                                 // 右→左拖下一页（右侧揭起）、左→右拖上一页（左侧揭起）；触摸点仅作调试记录
                                 touch_x: ptr.x,
@@ -1879,6 +1880,7 @@ impl App {
                         let dtf = (now - p.t0).max(0.016) as f32;
                         let inst = (fx - prev) / dtf;
                         d.vx = d.vx * 0.55 + inst * 0.45;
+                        d.vx_t = now;
                     }
                 } else if axis == 2 && matches!(p.layer, 0 | 4 | 5) {
                     if dy < 0.0 && self.settings.swipe_back && self.drag_turn.is_none() {
@@ -2012,11 +2014,22 @@ impl App {
             let dur = if peel {
                 0.22
             } else if commit {
-                0.10 + 0.12 * (1.0 - pr) as f64
+                // 滑动：多给几帧（0.18~0.30s），避免快甩时短时长只有 5~6 帧看起来像跳页。
+                0.18 + 0.12 * (1.0 - pr) as f64
             } else {
-                0.16
+                0.18
             };
-            d.release = Some(ReleaseAnim { t0: now, from: d.fx, to, commit, dur });
+            // 松手初速度（停手后指数衰减），Hermite 补完曲线起点速度与手指连续。
+            let age = (now - d.vx_t).max(0.0) as f32;
+            let vx = d.vx * (-age / 0.06).exp();
+            let span = to - d.fx;
+            let v0 = if vx * span > 0.0 {
+                let vmax = 3.0 * span.abs() / dur as f32;
+                vx.signum() * vx.abs().min(vmax)
+            } else {
+                0.0
+            };
+            d.release = Some(ReleaseAnim { t0: now, from: d.fx, to, commit, dur, v0 });
             if self.settings.anim == 2 {
                 if commit {
                     self.apply_turn(d.dir);
@@ -2169,9 +2182,8 @@ impl App {
             // 跟手拖动的松手补完仍用 ease-out（延续手指甩出的末速度）。
             let e = ease_smooth(p);
             if anim == 0 {
-                // 滑动：两页一起横移
+                // 滑动：两页一起横移；两张整页正好铺满屏幕，不再额外整屏填底色（省一屏内存写）
                 let shift = (e * w_px as f32).round() as i32;
-                ui.fill_rect(Rect::new(0.0, 0.0, ui.w, ui.h), bg);
                 if dir > 0 {
                     if let Some(n) = t.neighbor.as_deref() {
                         blit_pic(ui.surface, n, w_px - shift, 0, 0, w_px, 0, h_px);
@@ -2244,7 +2256,7 @@ impl App {
                 let band_px = peel_band_px(d.fx.abs(), sc);
                 paint_peel(ui, &cur, d.neighbor.as_deref(), d.dir, fold_px, band_px, sc, th);
             } else {
-                ui.fill_rect(Rect::new(0.0, 0.0, ui.w, ui.h), bg);
+                // 滑动：两张整页铺满屏幕，无需先整屏填底色
                 if d.dir > 0 {
                     if let Some(n) = d.neighbor.as_deref() {
                         blit_pic(ui.surface, n, w_px - peeled, 0, 0, w_px, 0, h_px);

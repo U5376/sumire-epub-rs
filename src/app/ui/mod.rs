@@ -445,7 +445,15 @@ impl App {
         if let Some(d) = &mut self.drag_turn {
             if let Some(rel) = d.release {
                 let p = ((now - rel.t0) / rel.dur).clamp(0.0, 1.0) as f32;
-                d.fx = rel.from + (rel.to - rel.from) * ease_out(p);
+                // 三次 Hermite：起点速度 = 松手瞬间手指速度，终点速度 = 0；
+                // 慢拖停手释放不会突然加速起跳，快甩则顺着惯性减速，首帧无跳变。
+                let u = p;
+                let u2 = u * u;
+                let u3 = u2 * u;
+                let h00 = 2.0 * u3 - 3.0 * u2 + 1.0;
+                let h10 = u3 - 2.0 * u2 + u;
+                let h01 = -2.0 * u3 + 3.0 * u2;
+                d.fx = h00 * rel.from + h10 * (rel.v0 * rel.dur as f32) + h01 * rel.to;
                 if p >= 1.0 {
                     done_commit = rel.commit;
                     d.release = None;
@@ -687,11 +695,9 @@ impl App {
                 }
             }
         }
-        if self
-            .drag_turn
-            .as_ref()
-            .is_some_and(|d| d.release.is_some() || d.neighbor.is_none())
-        {
+        // 跟手翻页：拖动中 / 松手补完 / 邻页等待都由统一帧节拍驱动，
+        // 保证慢速拖动也稳定在显示器刷新率，不再依赖指针事件节拍。
+        if self.drag_turn.is_some() {
             return true;
         }
         if let Some((_, t)) = &self.toast {
