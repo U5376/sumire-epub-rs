@@ -86,9 +86,12 @@ impl Book {
             }
         }
 
+        // 封面优先级：OPF 显式指定 → 文件名 cover*；都没有则无封面（显示书名 / 文件名）。
         let cover = meta
             .cover_item()
-            .map(|i| normalize_path(&dir, &i.href));
+            .map(|i| normalize_path(&dir, &i.href))
+            .filter(|p| archive.read_prefix(p, 16).is_some())
+            .or_else(|| fallback_cover(&archive));
 
         let id = book_id(path);
         // OPF 里没有书名时沿用文件名（去掉扩展名），比「未命名」更容易辨认。
@@ -261,12 +264,19 @@ fn fill_titles_from_content(
             .as_deref()
             .and_then(heading_title)
             .unwrap_or_default();
-        let found = if found.eq_ignore_ascii_case(book_title.trim()) {
+        // 自动生成 EPUB 常把 xhtml 文件名（含或不含扩展名）写进 <title>，如 c9 / c9.xhtml；
+        // 这不是章节标题，直接留空，也不拿上一章标题顶替（表纸页缺失时同样留空）。
+        let file_name = basename(&ch.name);
+        let file_stem = file_name.rsplit_once('.').map(|(s, _)| s).unwrap_or(&file_name);
+        let from_file = found.eq_ignore_ascii_case(file_stem) || found.eq_ignore_ascii_case(&file_name);
+        let found = if found.eq_ignore_ascii_case(book_title.trim()) || from_file {
             String::new()
         } else {
             found
         };
-        ch.title = if found.is_empty() {
+        ch.title = if from_file {
+            String::new()
+        } else if found.is_empty() {
             prev.clone()
         } else {
             found
@@ -369,6 +379,63 @@ fn chapter_index_of(chapters: &[Chapter], href: &str) -> Option<usize> {
 
 fn basename(path: &str) -> String {
     path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase()
+}
+
+/// 图片扩展名（封面候选只看这些，排除 xhtml/css/js 等）。
+fn is_image_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.rsplit('.').next(),
+        Some("jpg" | "jpeg" | "png" | "gif" | "webp" | "bmp" | "svg")
+    )
+}
+
+/// 自然排序的段：数字段按数值、文本段按小写字典序。
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum NatSeg {
+    Text(String),
+    Num(u64),
+}
+
+/// 自然排序（数字段按数值、字母不分大小写）：`img2.jpg` < `img10.jpg`。
+fn natural_key(s: &str) -> Vec<NatSeg> {
+    let mut out = Vec::new();
+    let b = s.as_bytes();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i].is_ascii_digit() {
+            let start = i;
+            while i < b.len() && b[i].is_ascii_digit() {
+                i += 1;
+            }
+            let num = s[start..i].parse::<u64>().unwrap_or(u64::MAX);
+            out.push(NatSeg::Num(num));
+        } else {
+            let start = i;
+            while i < b.len() && !b[i].is_ascii_digit() {
+                i += 1;
+            }
+            out.push(NatSeg::Text(s[start..i].to_ascii_lowercase()));
+        }
+    }
+    out
+}
+
+/// OPF 未指定封面时的唯一回退：文件名（basename）以 `cover` 开头的图片，自然排序取第一个。
+/// 没有 cover* 命名就返回 None，让书架显示书名 / 文件名，不再拿自然序第一张图片乱顶封面。
+fn fallback_cover(archive: &Archive) -> Option<String> {
+    let mut imgs: Vec<&String> = archive
+        .names()
+        .iter()
+        .filter(|n| {
+            !n.ends_with('/') && is_image_name(n) && basename(n).starts_with("cover")
+        })
+        .collect();
+    if imgs.is_empty() {
+        return None;
+    }
+    imgs.sort_by(|a, b| natural_key(a).cmp(&natural_key(b)));
+    archive.find(imgs[0])
 }
 
 fn find_rootfile(xml: &str) -> Option<String> {

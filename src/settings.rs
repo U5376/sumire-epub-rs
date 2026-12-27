@@ -1,6 +1,6 @@
 //! 设置与进度持久化（纯文本键值，避免引入 serde）。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -522,8 +522,147 @@ pub fn data_dir() -> PathBuf {
     MIGRATE.call_once(|| {
         migrate_legacy(&d);
         ensure_layout(&d);
+        migrate_legacy_data_files(&d);
     });
     dir
+}
+
+// ---------------- 统一数据文件（settings.txt 之外的用户数据） ----------------
+/// 除用户设置 `settings.txt` 外，书架 / 进度 / 书签 / 划线笔记 / 页码缓存统一存进这一份文件，
+/// 带版本头与分节；旧版本零散 txt 首次启动时自动合并并清理，备份 / 恢复只需要搬 `settings.txt` + `data.txt`。
+const DATA_FILE: &str = "data.txt";
+const LEGACY_DATA_FILES: [(&str, &str); 7] = [
+    ("library", "library.txt"),
+    ("refs", "refs.txt"),
+    ("folders", "folders.txt"),
+    ("progress", "progress.txt"),
+    ("pages", "pages.txt"),
+    ("bookmarks", "bookmarks.txt"),
+    ("highlights", "highlights.txt"),
+];
+const SECTION_MARK: char = '\u{1e}';
+
+fn parse_data_sections(txt: &str) -> BTreeMap<String, String> {
+    let mut map: BTreeMap<String, String> = BTreeMap::new();
+    let mut cur: Option<String> = None;
+    for line in txt.lines() {
+        if let Some(name) = line.strip_prefix(SECTION_MARK) {
+            let name = name.trim().to_string();
+            map.entry(name.clone()).or_default();
+            cur = Some(name);
+        } else if let Some(c) = &cur {
+            if let Some(v) = map.get_mut(c) {
+                v.push_str(line);
+                v.push('\n');
+            }
+        }
+    }
+    map
+}
+
+fn serialize_data_sections(secs: &BTreeMap<String, String>) -> String {
+    let mut out = String::from("sumire-data 1\n");
+    for (name, body) in secs {
+        out.push(SECTION_MARK);
+        out.push_str(name);
+        out.push('\n');
+        for line in body.lines() {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn read_sections_from(dir: &Path) -> BTreeMap<String, String> {
+    fs::read_to_string(dir.join(DATA_FILE))
+        .map(|t| parse_data_sections(&t))
+        .unwrap_or_default()
+}
+
+fn write_sections_to(dir: &Path, secs: &BTreeMap<String, String>) {
+    let _ = fs::create_dir_all(dir);
+    let txt = serialize_data_sections(secs);
+    let dst = dir.join(DATA_FILE);
+    let tmp = dir.join("data.txt.tmp");
+    if fs::write(&tmp, &txt).is_ok() {
+        if fs::rename(&tmp, &dst).is_err() {
+            let _ = fs::write(&dst, &txt);
+            let _ = fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = fs::write(&dst, txt);
+    }
+}
+
+/// 首次启用 data.txt：把旧版零散 txt 合并进去并删除旧文件（旧数据不丢）。
+fn migrate_legacy_data_files(dir: &Path) {
+    let dst = dir.join(DATA_FILE);
+    if dst.exists() {
+        for (_, file) in LEGACY_DATA_FILES {
+            let p = dir.join(file);
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+        return;
+    }
+    let mut secs: BTreeMap<String, String> = BTreeMap::new();
+    let mut any = false;
+    for (sec, file) in LEGACY_DATA_FILES {
+        if let Ok(txt) = fs::read_to_string(dir.join(file)) {
+            if !txt.trim().is_empty() {
+                secs.insert(sec.to_string(), txt);
+                any = true;
+            }
+        }
+    }
+    if any {
+        write_sections_to(dir, &secs);
+        for (_, file) in LEGACY_DATA_FILES {
+            let p = dir.join(file);
+            if p.is_file() {
+                let _ = fs::remove_file(p);
+            }
+        }
+    }
+}
+
+/// 读取 data.txt 的一个分区（不存在时回退旧同名 txt，兼容未迁移环境）。
+pub fn store_read(name: &str) -> String {
+    let dir = data_dir();
+    let secs = read_sections_from(&dir);
+    if let Some(v) = secs.get(name) {
+        return v.clone();
+    }
+    let legacy = LEGACY_DATA_FILES
+        .iter()
+        .find(|(sec, _)| *sec == name)
+        .map(|(_, f)| *f)
+        .unwrap_or("");
+    if !legacy.is_empty() {
+        if let Ok(t) = fs::read_to_string(dir.join(legacy)) {
+            return t;
+        }
+    }
+    String::new()
+}
+
+/// 写入 data.txt 的一个分区（原子替换整份 data.txt，保留其它分区）。
+pub fn store_write(name: &str, content: &str) {
+    let dir = data_dir();
+    let mut secs = read_sections_from(&dir);
+    if content.is_empty() {
+        secs.remove(name);
+    } else {
+        secs.insert(name.to_string(), content.to_string());
+    }
+    write_sections_to(&dir, &secs);
+}
+
+/// 清空 data.txt 的一个分区（测试重置用）。
+pub fn store_clear(name: &str) {
+    store_write(name, "");
 }
 
 /// 用户可见目录：能自己往里放字体、也能把备份拷出来 / 拷回去的地方。
@@ -654,14 +793,8 @@ pub fn first_fonts_display() -> PathBuf {
 }
 
 /// 备份需要复制的文件 / 目录（不含 books：导入不再拷贝，书本体不在数据目录里）。
-const BACKUP_FILES: [&str; 6] = [
-    "settings.txt",
-    "progress.txt",
-    "bookmarks.txt",
-    "highlights.txt",
-    "library.txt",
-    "refs.txt",
-];
+/// 用户数据只有两份：settings.txt（设置） + data.txt（书架/进度/书签/笔记/页码，分节存放）。
+const BACKUP_FILES: [&str; 2] = ["settings.txt", "data.txt"];
 const BACKUP_DIRS: [&str; 2] = ["covers", "fonts"];
 
 /// 做一份备份，返回备份目录。
@@ -738,11 +871,23 @@ pub fn restore_from(dir: &Path) -> Result<(), String> {
         return Err("备份目录不存在".to_string());
     }
     let dst = data_dir();
-    for name in BACKUP_FILES {
-        let from = dir.join(name);
-        if from.is_file() {
-            fs::copy(&from, dst.join(name)).map_err(|e| format!("还原 {name} 失败：{e}"))?;
+    if dir.join(DATA_FILE).is_file() {
+        for name in BACKUP_FILES {
+            let from = dir.join(name);
+            if from.is_file() {
+                fs::copy(&from, dst.join(name)).map_err(|e| format!("还原 {name} 失败：{e}"))?;
+            }
         }
+    } else {
+        // 兼容旧版备份（settings + 零散 txt）：还原旧文件后合并成 data.txt。
+        for file in ["settings.txt", "library.txt", "refs.txt", "folders.txt", "progress.txt", "pages.txt", "bookmarks.txt", "highlights.txt"] {
+            let from = dir.join(file);
+            if from.is_file() {
+                fs::copy(&from, dst.join(file)).map_err(|e| format!("还原 {file} 失败：{e}"))?;
+            }
+        }
+        let _ = fs::remove_file(dst.join(DATA_FILE));
+        migrate_legacy_data_files(&dst);
     }
     for name in BACKUP_DIRS {
         let from = dir.join(name);
@@ -938,19 +1083,7 @@ fn settings_path() -> PathBuf {
     data_dir().join("settings.txt")
 }
 
-fn progress_path() -> PathBuf {
-    data_dir().join("progress.txt")
-}
-
-fn bookmarks_path() -> PathBuf {
-    data_dir().join("bookmarks.txt")
-}
-
 // ---------------- 全书页码缓存（重开 / 重启不必重新逐章排版统计） ----------------
-
-fn pages_path() -> PathBuf {
-    data_dir().join("pages.txt")
-}
 
 /// 每本书一份：排版签名 + 各章页数。
 /// 签名（视口 / 行距 / 段距 / 边距 / 缩进 / 字体）一致才复用，改过排版自动失效重算。
@@ -962,7 +1095,8 @@ pub struct PageCache {
 impl PageCache {
     pub fn load() -> PageCache {
         let mut map: HashMap<String, (String, Vec<usize>)> = HashMap::new();
-        if let Ok(txt) = fs::read_to_string(pages_path()) {
+        let txt = store_read("pages");
+        {
             for line in txt.lines() {
                 let mut it = line.splitn(3, '|');
                 let id = match it.next() {
@@ -1018,7 +1152,7 @@ impl PageCache {
             out.push_str(&cs.join(","));
             out.push('\n');
         }
-        let _ = fs::write(pages_path(), out);
+        store_write("pages", &out);
     }
 }
 
@@ -1038,7 +1172,8 @@ pub struct Bookmarks {
 impl Bookmarks {
     pub fn load() -> Bookmarks {
         let mut map: HashMap<String, Vec<Bookmark>> = HashMap::new();
-        if let Ok(txt) = fs::read_to_string(bookmarks_path()) {
+        let txt = store_read("bookmarks");
+        {
             for line in txt.lines() {
                 let mut it = line.splitn(5, '|');
                 let id = match it.next() {
@@ -1135,7 +1270,7 @@ impl Bookmarks {
                 ));
             }
         }
-        let _ = fs::write(bookmarks_path(), txt);
+        store_write("bookmarks", &txt);
     }
 
     /// 删除某本书的全部书签（清除阅读数据 / 自动化测试隔离用）。
@@ -1144,10 +1279,6 @@ impl Bookmarks {
             self.save();
         }
     }
-}
-
-fn highlights_path() -> PathBuf {
-    data_dir().join("highlights.txt")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1160,8 +1291,10 @@ pub struct Highlight {
     pub color: [u8; 3],
     /// 该条划线的样式：0 直线 / 1 波浪 / 2 点线。
     pub style: u8,
-    /// 添加日期 `yyyy-MM-dd`（笔记条目第一行右侧时间）。
+    /// 添加日期 `yyyy-MM-dd HH:mm`（笔记条目第一行右侧时间）。
     pub date: String,
+    /// 选中原文摘录（本地保存，章节未预载时也能直接显示；ruby 用 \x01长度:注音\x02 标记）。
+    pub quote: String,
 }
 
 /// 划线笔记按行持久化，一行一条；附注里的换行 / 反斜杠先转义成字面量再写，
@@ -1209,9 +1342,10 @@ pub struct Highlights {
 impl Highlights {
     pub fn load() -> Highlights {
         let mut map: HashMap<String, Vec<Highlight>> = HashMap::new();
-        if let Ok(txt) = fs::read_to_string(highlights_path()) {
+        let txt = store_read("highlights");
+        {
             for line in txt.lines() {
-                let mut it = line.splitn(8, '|');
+                let mut it = line.splitn(9, '|');
                 let id = match it.next() {
                     Some(a) if !a.is_empty() => a,
                     _ => continue,
@@ -1219,20 +1353,21 @@ impl Highlights {
                 let ch = it.next().and_then(|v| v.parse::<usize>().ok());
                 let s = it.next().and_then(|v| v.parse::<usize>().ok());
                 let e = it.next().and_then(|v| v.parse::<usize>().ok());
-                // 第五段起为「颜色|样式|附注|日期」；旧格式第五段直接是附注，颜色样式用默认值。
+                // 第五段起为「颜色|样式|附注|日期|原文摘录」；旧格式第五段直接是附注，颜色样式用默认值。
                 let fifth = it.next().unwrap_or("");
                 let color: Vec<u8> = fifth
                     .split(',')
                     .filter_map(|x| x.trim().parse::<u8>().ok())
                     .collect();
-                let (color, style, note, date) = if color.len() == 3 {
+                let (color, style, note, date, quote) = if color.len() == 3 {
                     let style = it.next().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0);
                     let note = decode_note(it.next().unwrap_or(""));
                     let date = it.next().unwrap_or("").trim().to_string();
-                    ([color[0], color[1], color[2]], style.min(2), note, date)
+                    let quote = it.next().unwrap_or("").to_string();
+                    ([color[0], color[1], color[2]], style.min(2), note, date, quote)
                 } else {
                     // 旧格式附注就是第五段：那时的换行早被替换成空格，这里按原样读。
-                    ([0x2B, 0x6C, 0xB0], 0u8, fifth.to_string(), String::new())
+                    ([0x2B, 0x6C, 0xB0], 0u8, fifth.to_string(), String::new(), String::new())
                 };
                 if let (Some(chapter), Some(start), Some(end)) = (ch, s, e) {
                     if end > start {
@@ -1244,6 +1379,7 @@ impl Highlights {
                             color,
                             style,
                             date,
+                            quote,
                         });
                     }
                 }
@@ -1277,6 +1413,7 @@ impl Highlights {
         note: String,
         color: [u8; 3],
         style: u8,
+        quote: String,
     ) -> bool {
         let ok = self.insert(
             id,
@@ -1288,6 +1425,7 @@ impl Highlights {
                 color,
                 style,
                 date: crate::platform::status::date_text(),
+                quote,
             },
         );
         if ok {
@@ -1307,6 +1445,7 @@ impl Highlights {
             color,
             style,
             date,
+            quote,
         } = h;
         if end <= start {
             return false;
@@ -1314,6 +1453,7 @@ impl Highlights {
         // 附注允许换行（TextEdit 是多行框），只把分隔符换成空格，换行原样保留，
         // 持久化时由 encode_note 转义。CRLF 先归一成 LF，免得存进一个多余的行尾空格。
         let note = note.replace("\r\n", "\n").replace(['|', '\r'], " ");
+        let quote = quote.replace('|', " ");
         let exact = self.map.get(id).is_some_and(|v| {
             v.iter()
                 .any(|h| h.chapter == chapter && h.start == start && h.end == end)
@@ -1336,6 +1476,9 @@ impl Highlights {
             h.note = note;
             h.color = color;
             h.style = style;
+            if !quote.is_empty() {
+                h.quote = quote;
+            }
             if h.date.is_empty() {
                 h.date = date;
             }
@@ -1349,6 +1492,7 @@ impl Highlights {
             color,
             style,
             date,
+            quote,
         });
         if v.len() > 500 {
             v.remove(0);
@@ -1366,12 +1510,34 @@ impl Highlights {
         }
     }
 
+    /// 为旧版本未保存原文摘录的笔记补写 quote（一次最多写盘一次）。
+    pub fn backfill_quotes(&mut self, id: &str, updates: &[(usize, usize, usize, String)]) -> bool {
+        let mut changed = false;
+        if let Some(v) = self.map.get_mut(id) {
+            for (ch, start, end, quote) in updates {
+                if quote.is_empty() {
+                    continue;
+                }
+                if let Some(h) = v.iter_mut().find(|h| h.chapter == *ch && h.start == *start && h.end == *end) {
+                    if h.quote.trim().is_empty() {
+                        h.quote = quote.clone();
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
     fn save(&self) {
         let mut txt = String::new();
         for (id, list) in &self.map {
             for h in list {
                 txt.push_str(&format!(
-                    "{id}|{}|{}|{}|{},{},{}|{}|{}|{}\n",
+                    "{id}|{}|{}|{}|{},{},{}|{}|{}|{}|{}\n",
                     h.chapter,
                     h.start,
                     h.end,
@@ -1380,11 +1546,12 @@ impl Highlights {
                     h.color[2],
                     h.style,
                     encode_note(&h.note),
-                    h.date
+                    h.date,
+                    h.quote
                 ));
             }
         }
-        let _ = fs::write(highlights_path(), txt);
+        store_write("highlights", &txt);
     }
 
     /// 删除某本书的全部划线笔记（清除阅读数据 / 自动化测试隔离用）。
@@ -1801,7 +1968,8 @@ pub struct Progress {
 impl Progress {
     pub fn load() -> Progress {
         let mut map = HashMap::new();
-        if let Ok(txt) = fs::read_to_string(progress_path()) {
+        let txt = store_read("progress");
+        {
             for line in txt.lines() {
                 let mut it = line.split('|');
                 let id = match it.next() {
@@ -1846,7 +2014,7 @@ impl Progress {
         for (id, (ch, off, pct)) in &self.map {
             txt.push_str(&format!("{id}|{ch}|{off}|{pct:.4}\n"));
         }
-        let _ = fs::write(progress_path(), txt);
+        store_write("progress", &txt);
     }
 }
 
@@ -1917,6 +2085,7 @@ mod tests {
             color: [0x2B, 0x6C, 0xB0],
             style: 0,
             date: String::new(),
+            quote: String::new(),
         };
         assert!(hl.insert("book", h(0, 10, 20, "甲")));
         assert!(!hl.insert("book", h(0, 15, 25, "乙")), "部分重叠要拒绝");

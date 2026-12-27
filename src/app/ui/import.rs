@@ -404,7 +404,6 @@ impl App {
             // 回到主书架就是普通书架，不残留蓝色操作栏 / 勾选徽标。
             self.shelf_edit = false;
             self.shelf_sel.clear();
-            self.shelf_folder_sel = None;
             self.folder_edit = false;
             self.shelf_press = None;
             self.shelf_drag = None;

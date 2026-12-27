@@ -73,9 +73,11 @@ pub struct ShelfDrag {
     /// 手指相对书格左上角的抓取偏移（UI 点）。
     pub off_x: f32,
     pub off_y: f32,
-    /// 浮层尺寸（UI 点，与书格相同，不做放大动画）。
+    /// 浮层尺寸（UI 点，与书格相同）。
     pub w: f32,
     pub h: f32,
+    /// 长按拿起浮起动画进度 0→1（约 0.16s），用于缩放/阴影与原格空位反馈。
+    pub lift: f32,
     /// 浮层当前左上角（UI 点）。
     pub x: f32,
     pub y: f32,
@@ -104,6 +106,15 @@ pub struct TocPress {
     /// 目录节点 key（只在有子项的节点上记录）。
     pub key: String,
     pub t0: f64,
+}
+
+/// 侧边栏列表滚动条的滑块拖动状态。
+pub struct DrawerSbDrag {
+    /// 起手时按压点相对滑块顶部的偏移（保证拖动不跳变）。
+    pub grab_dy: f32,
+    /// 起手时的列表区域（拖动期间内容高度 / 视口不变，直接缓存）。
+    pub body: ui_layer::Rect,
+    pub content_h: f32,
 }
 
 /// 目录跳转待后台线程解析 / 排版的目标章（未预载章节走异步跳转，不阻塞侧边栏收起）。
@@ -271,6 +282,28 @@ impl ReaderStamp {
     }
 }
 
+/// 侧边栏书签 / 笔记行长按弹出的删除菜单目标。
+#[derive(Clone, Debug)]
+pub enum DrawerDelMenu {
+    Mark {
+        key: String,
+        ch: usize,
+        off: usize,
+        x: f32,
+        y: f32,
+        t0: f64,
+    },
+    Note {
+        key: String,
+        ch: usize,
+        start: usize,
+        end: usize,
+        x: f32,
+        y: f32,
+        t0: f64,
+    },
+}
+
 pub struct App {
     /// 返回书架后保留最近一次打开的阅读器：同一本书、排版与视口都没变时再次打开
     /// 直接复用已解析的 Book / 当前章版面 / 页数统计进度，不再同步重新打开 EPUB、重排首章。
@@ -354,6 +387,14 @@ pub struct App {
     pub drawer_scroll_to_current: bool,
     pub toc_tab: u8,
     pub toc_scroll: f32,
+    /// 侧边栏列表滚动条：最后一次活动（滚动 / 悬停 / 拖动）的时刻，0.5 秒后 0.2 秒渐隐。
+    pub drawer_sb_t: f64,
+    /// 滑块拖动状态：起手时按压点相对滑块顶部的偏移。
+    pub drawer_sb_drag: Option<DrawerSbDrag>,
+    /// 上一帧的列表滚动量：检测内容滚动以点亮滚动条。
+    pub drawer_sb_last: f32,
+    /// 上一帧滚动条命中带（供侧边栏左右收起手势排除滑块起手）。
+    pub drawer_sb_band: Option<ui_layer::Rect>,
     pub show_search: bool,
     pub search_q: String,
     pub search_edit: ui_layer::Edit,
@@ -470,6 +511,8 @@ pub struct App {
 
     // ---- 通用 ----
     pub toast: Option<(String, f64)>,
+    /// 当前提示的显示时长（普通 1.9s；拖入加入 / 已存在延长 0.5s → 2.4s）。
+    pub toast_dur: f64,
     pub error: Option<String>,
     pub clipboard: Option<String>,
     pub typo_dirty: bool,
@@ -488,9 +531,10 @@ pub struct App {
     /// 防止关闭文件夹、详情或阅读页的同一/连击手势落到书籍上。
     pub shelf_tap_guard: f64,
     pub shelf_sel: BTreeSet<PathBuf>,
-    /// 主书架编辑态选中的文件夹（与 `shelf_sel` 互斥：选中文件夹时清空书选择）。
-    pub shelf_folder_sel: Option<String>,
     pub shelf_press: Option<ShelfPress>,
+    /// 编辑态在书格上按下后已开始移动（不再是长按）：本次按住期间不跟手重绘、
+    /// 也不做滚动（编辑态禁滚动），画圈移动时不触发无意义整帧重绘。
+    pub shelf_ptr_inert: bool,
     /// 长按后拿起拖拽中的书格 / 文件夹（None = 没在拖）。
     pub shelf_drag: Option<ShelfDrag>,
     /// 长按进入编辑态 / 拖拽落位的那次按压：抬指不算点击。
@@ -529,10 +573,17 @@ pub struct App {
     /// 默认落点是调整顺序；在目标上停住一小会儿才切换成「移入文件夹 / 合并为文件夹」。
     pub shelf_drag_dwell: f32,
     pub shelf_drag_dwell_key: Option<(usize, bool)>,
-    /// 文件夹页正常状态的整帧快照（改名输入时贴它，封面不消失且打字不重画封面）
-    pub folder_frame: Option<(String, u32, u32, Arc<Pic>)>,
+    /// 文件夹页改名复用的命中标记 `(name, sw, sh, scroll_q)`；改名只重画顶部输入条，
+    /// 内容区保持上一帧像素不动，无需保存整屏快照。
+    pub folder_frame: Option<(String, u32, u32)>,
+    /// 主书架编辑态「无徽标」底图快照：快速重复选中/取消时只贴底图 + 重画徽标，
+    /// 不整排重画封面。元组：`(done_seq, sw, sh, scroll_q, cols, n_items, hover_i64, pic, badges)`，
+    /// `badges` 为每个可见书格的徽标圆心 `(cx, cy, path)`。
+    pub shelf_edit_bg: Option<(u64, u32, u32, i32, usize, usize, i64, Arc<Pic>, Vec<(f32, f32, PathBuf)>)>,
     /// 拖拽挤出位置动画：每个顶层/文件夹内条目当前与目标槽位（相对内容原点 x,y）。
     pub drag_slots: Vec<(f32, f32, f32, f32)>,
+    /// 槽位挤出动画是否还在收敛（用于 needs_frame：静止按住拖拽时不再 60fps 空转）。
+    pub drag_slots_anim: bool,
     pub my_scroll: f32,
     pub covers: crate::app::ui::cover::CoverCache,
     /// 已消费到的封面缓存写入序号：后台解出新封面后驱动补帧。
@@ -543,6 +594,8 @@ pub struct App {
     pub resize_t0: Option<Instant>,
     pub view: View,
     pub view_scroll: f32,
+    /// 进入删除确认前的视图（主书架或文件夹页），删除/取消后回到它。
+    pub del_return_view: Option<View>,
     pub del_file: bool,
     pub sort_scroll: f32,
     pub import: Option<ImportUi>,
@@ -554,6 +607,12 @@ pub struct App {
     pub detail_idx: usize,
     pub detail_swipe_on: bool,
     pub detail_swipe_dx: f32,
+    /// 多本详情左右滑切换的平滑过渡动画（松手后从当前位移缓动到目标页，结束时再切 detail_idx）。
+    pub detail_anim: bool,
+    pub detail_anim_t0: f64,
+    pub detail_anim_from: f32,
+    pub detail_anim_to: f32,
+    pub detail_anim_target: Option<usize>,
     /// 浮窗打开时刻：避免打开那一帧的点击立刻穿透到遮罩把浮窗关掉。
     pub detail_t0: f64,
     /// 书籍详情背景整帧快照（打开浮窗时拍一次，之后每帧贴图，不再重画书架，也避免底层书格误收点击）。
@@ -568,12 +627,23 @@ pub struct App {
     pub quit: bool,
     pub perm_asked: bool,
     pub ime_on: bool,
+    /// 是否已在启动空闲期预热过系统 IME 组件（见 about_to_wait）。
+    pub ime_prewarmed: bool,
     pub ime_want: Option<ui_layer::Pos>,
+    pub ime_at: Option<(f64, f64)>,
+    /// 长按输入框弹出的「复制 / 全选」浮窗：`(选中的文本, x, y, 打开时刻)`。
+    pub text_sel_menu: Option<(String, f32, f32, f64)>,
+    /// 侧边栏书签 / 笔记行长按弹出的删除菜单。
+    pub drawer_del_menu: Option<DrawerDelMenu>,
+    /// 侧边栏当前按压是否已经触发过长按菜单（抬指不再算点击）。
+    pub drawer_lp_done: bool,
     pub drag_hover: bool,
     pub mods: ModifiersState,
     pub touch_id: Option<u64>,
     pub capture: Option<PathBuf>,
     pub next_anim: Instant,
+    /// 指针移动触发重绘的节流时间戳（按住画圈/悬停不按事件频率狂刷整帧）。
+    pub last_ptr_redraw: Instant,
 }
 
 impl App {
@@ -653,6 +723,10 @@ impl App {
             drawer_scroll_to_current: false,
             toc_tab: 2,
             toc_scroll: 0.0,
+            drawer_sb_t: -100.0,
+            drawer_sb_drag: None,
+            drawer_sb_last: 0.0,
+            drawer_sb_band: None,
             show_search: false,
             search_q: String::new(),
             search_edit: ui_layer::Edit::default(),
@@ -728,6 +802,7 @@ impl App {
             quit_at: None,
             marks_loc: HashMap::new(),
             toast: None,
+            toast_dur: 1.9,
             error: None,
             clipboard: None,
             typo_dirty: false,
@@ -740,8 +815,8 @@ impl App {
             shelf_edit_at: 0.0,
             shelf_tap_guard: 0.0,
             shelf_sel: BTreeSet::new(),
-            shelf_folder_sel: None,
             shelf_press: None,
+            shelf_ptr_inert: false,
             shelf_drag: None,
             shelf_lp_done: false,
             toc_press: None,
@@ -764,7 +839,9 @@ impl App {
             shelf_drag_dwell: 0.0,
             shelf_drag_dwell_key: None,
             folder_frame: None,
+            shelf_edit_bg: None,
             drag_slots: Vec::new(),
+            drag_slots_anim: false,
             my_scroll: 0.0,
             covers: crate::app::ui::cover::CoverCache::new(),
             covers_seen: 0,
@@ -772,6 +849,7 @@ impl App {
             resize_t0: None,
             view: View::Shelf,
             view_scroll: 0.0,
+            del_return_view: None,
             del_file: false,
             sort_scroll: 0.0,
             import: None,
@@ -782,6 +860,11 @@ impl App {
             detail_idx: 0,
             detail_swipe_on: false,
             detail_swipe_dx: 0.0,
+            detail_anim: false,
+            detail_anim_t0: 0.0,
+            detail_anim_from: 0.0,
+            detail_anim_to: 0.0,
+            detail_anim_target: None,
             detail_t0: 0.0,
             detail_bg: None,
             detail_meta: HashMap::new(),
@@ -790,12 +873,18 @@ impl App {
             quit: false,
             perm_asked: false,
             ime_on: false,
+            ime_prewarmed: false,
             ime_want: None,
+            ime_at: None,
+            text_sel_menu: None,
+            drawer_del_menu: None,
+            drawer_lp_done: false,
             drag_hover: false,
             mods: ModifiersState::empty(),
             touch_id: None,
             capture: None,
             next_anim: Instant::now(),
+            last_ptr_redraw: Instant::now(),
         }
     }
 
@@ -858,12 +947,22 @@ impl App {
         }
         if focused {
             if let Some(p) = at {
-                let s = self.density * self.settings.ui_scale.clamp(0.5, 3.0);
-                w.set_ime_cursor_area(
-                    LogicalPosition::new((p.x * s) as f64, (p.y * s) as f64),
-                    LogicalSize::new(4.0, 24.0 * s as f64),
-                );
+                // Pos 是 UI 点(dp)；winit 的 set_ime_cursor_area 接收 LogicalPosition，
+                // 内部会再乘一次 scale_factor(= density)。这里只能乘 ui_scale，不能乘 density，
+                // 否则高 DPI 屏上候选窗坐标被放大 density 倍、跑偏甚至出屏。
+                let s = self.settings.ui_scale.clamp(0.5, 3.0);
+                let pos = ((p.x * s) as f64, (p.y * s) as f64);
+                // 每帧重设 IME 候选窗位置会让中文输入法组合期卡顿；位置没变就不重复通知系统。
+                if self.ime_at != Some(pos) {
+                    self.ime_at = Some(pos);
+                    w.set_ime_cursor_area(
+                        LogicalPosition::new(pos.0, pos.1),
+                        LogicalSize::new(4.0, 24.0 * s as f64),
+                    );
+                }
             }
+        } else {
+            self.ime_at = None;
         }
     }
 
@@ -1115,6 +1214,7 @@ impl App {
         self.gfx = None;
         self.window = None;
         self.ime_on = false;
+        self.ime_at = None;
     }
 
     pub fn apply_top(&self) {
@@ -1300,7 +1400,7 @@ impl App {
         let path = if path.starts_with(books_dir()) || known {
             path.to_path_buf()
         } else {
-            match self.lib.add(path) {
+            match self.lib.add(path, None) {
                 Some(p) => p,
                 None => {
                     self.error = Some("不是 EPUB 文件".to_string());
@@ -1506,7 +1606,6 @@ impl App {
         self.view = View::Shelf;
         self.shelf_edit = false;
         self.shelf_sel.clear();
-        self.shelf_folder_sel = None;
         self.folder_scroll = 0.0;
         self.folder_over = 0.0;
         self.folder_over_from = 0.0;
@@ -1699,6 +1798,13 @@ impl App {
     }
 
     pub fn toast(&mut self, msg: impl Into<String>) {
+        self.toast_dur = 1.9;
+        self.toast = Some((msg.into(), self.time));
+    }
+
+    /// 拖入加入 / 已存在提示：比普通提示多显示 0.5 秒（2.4s）。
+    pub fn toast_long(&mut self, msg: impl Into<String>) {
+        self.toast_dur = 2.4;
         self.toast = Some((msg.into(), self.time));
     }
 
@@ -1997,7 +2103,23 @@ impl ApplicationHandler for App {
                 {
                     if self.touch_id.is_none() {
                         self.on_pointer_move(position.x as f32, position.y as f32);
-                        self.redraw();
+                        // 编辑态按在书格上画圈：既不能拖拽也不会滚动，画面完全不变，
+                        // 本次按住期间直接不请求重绘（彻底消除高回报率鼠标把 CPU 打满）。
+                        let inert = self.shelf_ptr_inert && self.input.down && self.shelf_drag.is_none();
+                        // 高回报率鼠标（125~1000Hz）按住画圈时会灌入大量 CursorMoved，
+                        // 每个事件都 request_redraw → 整帧重绘把 CPU 打满且松手后仍积压。
+                        // 按住拖动节流到 ~60Hz、普通悬停到 ~30Hz，状态位置照常更新。
+                        let now = Instant::now();
+                        let gap = if self.input.down { 16 } else { 33 };
+                        if !inert && now.duration_since(self.last_ptr_redraw) >= Duration::from_millis(gap) {
+                            self.last_ptr_redraw = now;
+                            self.redraw();
+                        }
+                        let gap = if self.input.down { 8 } else { 33 };
+                        if now.duration_since(self.last_ptr_redraw) >= Duration::from_millis(gap) {
+                            self.last_ptr_redraw = now;
+                            self.redraw();
+                        }
                     }
                 }
                 let _ = position;
@@ -2107,13 +2229,25 @@ impl ApplicationHandler for App {
                 self.redraw();
             }
             WindowEvent::KeyboardInput { event, .. } => {
-                self.handle_key(event);
+                // IME 组合期（拼音/候选）的按键交给输入法：Enter/Escape/Backspace 等命名键
+                // 若透传给 Edit，会在选词时误提交 / 误取消 / 误删已上屏文字。
+                if self.input.preedit.is_empty() || self.mods.control_key() {
+                    self.handle_key(event);
+                }
+            }
+            WindowEvent::Ime(Ime::Preedit(s, _)) => {
+                self.input.preedit = s;
+                self.redraw();
             }
             WindowEvent::Ime(Ime::Commit(s)) => {
+                self.input.preedit.clear();
                 if !s.is_empty() {
                     self.input.push_text(&s);
                     self.redraw();
                 }
+            }
+            WindowEvent::Ime(Ime::Disabled) => {
+                self.input.preedit.clear();
             }
             WindowEvent::HoveredFile(_) => {
                 self.drag_hover = true;
@@ -2136,14 +2270,31 @@ impl ApplicationHandler for App {
                     self.redraw();
                     return;
                 }
-                // 拖入 EPUB：只加入书架，不直接打开阅读。
-                match self.lib.add(&path) {
+                // 拖入 EPUB：在展开的文件夹页内就导入该文件夹并排最前，
+                // 否则插到书架最前；已存在的书不重复导入，提示「已存在」。
+                let canon = std::fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
+                let exists = self.lib.entries.iter().any(|e| e.path == path || e.path == canon);
+                let folder = self.dropped_folder_at();
+                if exists {
+                    let name = canon
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| "书籍".to_string());
+                    self.toast_long(format!("已存在：{name}"));
+                    self.redraw();
+                    return;
+                }
+                match self.lib.add(&path, folder.as_deref()) {
                     Some(p) => {
                         let name = p
                             .file_name()
                             .map(|n| n.to_string_lossy().to_string())
                             .unwrap_or_else(|| "书籍".to_string());
-                        self.toast(format!("已加入书架：{name}"));
+                        if let Some(f) = folder {
+                            self.toast_long(format!("已加入文件夹「{f}」：{name}"));
+                        } else {
+                            self.toast_long(format!("已加入书架：{name}"));
+                        }
                     }
                     None => {
                         self.error = Some("不是 EPUB 文件".to_string());
@@ -2174,6 +2325,16 @@ impl ApplicationHandler for App {
                 _ => t,
             });
         };
+        // 首次进入改名/搜索输入框时 set_ime_allowed(true) 会同步加载系统输入法组件，
+        // 实测阻塞 ~120ms，落在用户点名字的那一帧会明显「卡一下」。
+        // 在启动后事件循环空闲期预热一次（开→关，不改 ime_on），把这 120ms 挪到无交互时。
+        if !self.ime_prewarmed {
+            self.ime_prewarmed = true;
+            if let Some(w) = &self.window {
+                w.set_ime_allowed(true);
+                w.set_ime_allowed(false);
+            }
+        }
         if self.needs_frame() {
             let now = Instant::now();
             if now >= self.next_anim {
@@ -2218,7 +2379,7 @@ impl ApplicationHandler for App {
         // 提示浮字（toast）：静止保持阶段不重绘，只在淡出开始时唤醒一次。
         if let Some((_, t)) = &self.toast {
             let now = self.now();
-            let rem = (t + 1.55) - now;
+            let rem = (t + self.toast_dur - 0.35) - now;
             if rem <= 0.002 {
                 self.redraw();
                 el.set_control_flow(ControlFlow::Wait);

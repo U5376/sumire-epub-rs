@@ -61,7 +61,7 @@ pub fn clock_text() -> String {
     }
 }
 
-/// 本地日期 `yyyy-MM-dd`（书签 / 笔记条目右下角显示用）。
+/// 本地日期时间 `yyyy-MM-dd HH:mm`（书签 / 笔记条目显示用，精确到分钟）。
 pub fn date_text() -> String {
     #[cfg(windows)]
     {
@@ -78,7 +78,7 @@ pub fn date_text() -> String {
         unsafe {
             GetLocalTime(&mut t);
         }
-        format!("{:04}-{:02}-{:02}", t.year, t.month, t.day)
+        format!("{:04}-{:02}-{:02} {:02}:{:02}", t.year, t.month, t.day, t.hour, t.minute)
     }
     #[cfg(not(windows))]
     {

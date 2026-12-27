@@ -770,7 +770,7 @@ pub fn transform(
         }
 
         if BLOCK_TAGS.contains(&name.as_str()) && (closing || selfclose) {
-            out.push(BR_MARK);
+            out.push(BR_BLOCK_MARK);
             out_map.push(at);
             if closing {
                 style_close(&mut style_stack, &name, at, out, out_map);
@@ -851,24 +851,32 @@ pub fn normalize_breaks(text: &[char], mapping: &[u32]) -> (Vec<char>, Vec<u32>)
     }
     let mut pending = Pending::None;
     let mut pend_src = 0u32;
-    let mut pend_para = false;
+    let mut pend_paras = 0usize;
     let mut pend_brs = 0usize;
+    // 是否已输出过正文文本：还没有时处于「章首」，
+    // 段落标记产生的间隔不计换行，只保留 <br> 的换行（章首空段留白不能被吞）。
+    let mut saw_text = false;
 
     fn emit_break(
         out: &mut Vec<char>,
         out_map: &mut Vec<u32>,
         src: u32,
-        pend_para: bool,
+        leading: bool,
+        pend_paras: usize,
         pend_brs: usize,
     ) {
         while matches!(out.last(), Some(' ') | Some('\t')) {
             out.pop();
             out_map.pop();
         }
-        let want = if pend_para {
-            if pend_brs > 0 { 1 + pend_brs } else { 2 }
-        } else if pend_brs > 1 {
-            pend_brs + 1
+        // 换行数按 HTML 语义：
+        // - 章首（前面还没有正文）：只有 <br> 产生换行，段落间隔不算；
+        // - 段界（闭+开 至少成对出现）：1 个段落间隔（2 个换行），每个 <br> 再 +1；
+        // - 其余（段内 / 单个段落标记）：每个 <br> 1 个换行，至少 1。
+        let want = if leading {
+            pend_brs
+        } else if pend_paras >= 2 {
+            (1 + pend_brs).max(2)
         } else {
             pend_brs.max(1)
         };
@@ -891,14 +899,29 @@ pub fn normalize_breaks(text: &[char], mapping: &[u32]) -> (Vec<char>, Vec<u32>)
 
     while pos < n {
         let ch = text[pos];
+        if ch == BR_BLOCK_MARK {
+            // 块级闭合断行：章首（还没有正文文本）时是 head/body 等结构噪声，直接消费掉；
+            // 正文中等价一个 <br>。
+            if saw_text {
+                if pending != Pending::Break {
+                    pending = Pending::Break;
+                    pend_paras = 0;
+                    pend_brs = 0;
+                }
+                pend_brs += 1;
+                pend_src = mapping[pos];
+            }
+            pos += 1;
+            continue;
+        }
         if ch == PARA_MARK || ch == BR_MARK {
             if pending != Pending::Break {
                 pending = Pending::Break;
-                pend_para = false;
+                pend_paras = 0;
                 pend_brs = 0;
             }
             if ch == PARA_MARK {
-                pend_para = true;
+                pend_paras += 1;
             } else {
                 pend_brs += 1;
             }
@@ -931,12 +954,13 @@ pub fn normalize_breaks(text: &[char], mapping: &[u32]) -> (Vec<char>, Vec<u32>)
                 out_map.push(pend_src);
             }
             Pending::Break => {
-                emit_break(&mut out, &mut out_map, pend_src, pend_para, pend_brs);
+                emit_break(&mut out, &mut out_map, pend_src, !saw_text, pend_paras, pend_brs);
             }
         }
         pending = Pending::None;
         out.extend_from_slice(&text[pos..end]);
         out_map.extend_from_slice(&mapping[pos..end]);
+        saw_text = true;
         pos = end;
     }
     match pending {
@@ -945,12 +969,16 @@ pub fn normalize_breaks(text: &[char], mapping: &[u32]) -> (Vec<char>, Vec<u32>)
             out.push(' ');
             out_map.push(pend_src);
         }
-        Pending::Break => emit_break(&mut out, &mut out_map, pend_src, pend_para, pend_brs),
+        Pending::Break => {
+            emit_break(&mut out, &mut out_map, pend_src, !saw_text, pend_paras, pend_brs);
+        }
     }
 
+    // 前导只裁空白：换行归一化后章首不再有段落间隔换行，剩下的是
+    // <br> / 空段落产生的正文留白，必须保留（之前全裁导致多组 br 归零）。
     let mut s = 0usize;
     let mut e = out.len();
-    while s < e && matches!(out[s], ' ' | '\t' | '\n' | SOFT_BREAK) {
+    while s < e && matches!(out[s], ' ' | '\t') {
         s += 1;
     }
     while e > s && matches!(out[e - 1], ' ' | '\t' | '\n' | SOFT_BREAK) {

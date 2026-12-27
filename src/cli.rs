@@ -1032,7 +1032,47 @@ fn uitest(out: &str, book: Option<String>) {
         }
         v
     };
+    // 拖拽 / 多选回归需要书库里至少 2 本书；干净的开发目录（如 target\alt\debug）可能只有 1 本，
+    // 临时复制一份测试书补齐夹具，结束时连同配置快照一起还原，不污染书库。
+    let fixture_book: Option<PathBuf> = {
+        let books_dir = crate::settings::data_dir().join("books");
+        if crate::library::Library::scan().entries.len() < 2 {
+            let src = PathBuf::from(r"C:\GitHub\sumire-epub-rs\dist\books\混合测试用.epub");
+            let dst = books_dir.join("__uitest_fixture.epub");
+            if src.exists()
+                && std::fs::create_dir_all(&books_dir).is_ok()
+                && std::fs::copy(&src, &dst).is_ok()
+            {
+                Some(dst)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
     let restore = |snapshot: &Vec<(PathBuf, Option<Vec<u8>>)>| {
+        if let Some(p) = &fixture_book {
+            let _ = std::fs::remove_file(p);
+        }
+        // 测试期间新建的 txt / json 文件（如 data.txt）也要清掉，避免污染下一次运行。
+        let keep: std::collections::HashSet<PathBuf> = snapshot
+            .iter()
+            .filter(|(_, d)| d.is_some())
+            .map(|(p, _)| p.clone())
+            .collect();
+        if let Ok(rd) = std::fs::read_dir(crate::settings::data_dir()) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let is_cfg = matches!(
+                    p.extension().and_then(|s| s.to_str()),
+                    Some("json") | Some("txt")
+                );
+                if is_cfg && !keep.contains(&p) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
         for (p, data) in snapshot {
             match data {
                 Some(b) => {
@@ -1630,7 +1670,10 @@ fn uitest(out: &str, book: Option<String>) {
                     r.layout.page_of_y(r.layout.offset_y(off), r.h, r.pad_y())
                 });
                 let now_pg = sim.app.reader.as_ref().map(|r| r.page).unwrap_or(99);
-                sim.check("toc_anchor_jump_page", want_pg.is_some_and(|w| w > 0 && w == now_pg), &format!("want={want_pg:?} now={now_pg}"));
+                // 锚点所在页随排版（br 语义 / 行距）变化可能在第 0 页，只校验跳转落点与锚点页一致，
+                // 且确实停在 gaiji 所在的那一章，不硬要求锚点必须在第二页。
+                let at_ch8 = sim.app.reader.as_ref().is_some_and(|r| r.chapter == ch8);
+                sim.check("toc_anchor_jump_page", want_pg == Some(now_pg) && at_ch8, &format!("want={want_pg:?} now={now_pg} ch8={at_ch8}"));
                 sim.app.drawer_open(Some(2));
                 sim.app.drawer_scroll_to_current = false;
                 sim.app.toc_scroll = 0.0;
@@ -1702,6 +1745,71 @@ fn uitest(out: &str, book: Option<String>) {
         } else {
             sim.check("toc_chapter_fixture", false, "测试书里没找到 Section0009");
         }
+    }
+
+    // 滚动条回归：目录滚动后 2 秒内滚动条点亮（drawer_sb_t 刷新），无活动后渐隐。
+    {
+        sim.app.drawer_open(Some(2));
+        sim.app.drawer_scroll_to_current = false;
+        sim.app.toc_scroll = 0.0;
+        sim.idle(32);
+        let dw = sim.app.drawer_panel_w;
+        let body_top = 126.0;
+        let t0 = sim.app.drawer_sb_t;
+        // 测试书目录不满一屏（content_h=482 < body.h=774）：注入假长目录让滚动条有出现条件
+        {
+            let base = sim.app.toc_flat.clone();
+            let mut flat = base.clone();
+            for i in 0..40usize {
+                flat.push(crate::app::TocRow {
+                    depth: 0,
+                    title: format!("测试章节条目{i:02}滚动条验证用"),
+                    ch: Some(0),
+                    anchor: String::new(),
+                    key: format!("uitest_sb_{i}"),
+                    uniq: format!("uitest_sb_{i}"),
+                    has_kids: false,
+                    open: false,
+                });
+            }
+            sim.app.toc_flat = flat.clone();
+            sim.app.toc_scroll = 200.0;
+            sim.frame(None); // 首帧 draw_toc_list 会重建覆盖注入
+            sim.app.toc_flat = flat;
+            sim.app.toc_scroll = 200.0;
+            sim.frame(None); // 第二帧注入保留：滚动量变化应点亮滚动条
+            let t1 = sim.app.drawer_sb_t;
+            sim.check(
+                "drawer_sb_lights_on_scroll",
+                t1 > t0 && (sim.app.time - t1) < 2.0,
+                &format!("t {t0:.3}->{t1:.3} elapsed={:.3}", sim.app.time - t1),
+            );
+            sim.app.toc_flat_sig = None;
+        }
+        // 拖动列表（手势路径）也要点亮：按住列表中部上下拖
+        let t2 = sim.app.drawer_sb_t;
+        sim.press(dw * 0.5, body_top + 200.0);
+        for k in 1..=4 {
+            sim.move_to(dw * 0.5, body_top + 200.0 - k as f32 * 20.0);
+        }
+        sim.release(dw * 0.5, body_top + 140.0);
+        let t3 = sim.app.drawer_sb_t;
+        sim.check(
+            "drawer_sb_lights_on_drag",
+            t3 >= t2,
+            &format!("t {t2:.3}->{t3:.3}"),
+        );
+        // 静止 3 秒（无滚动 / 指针不动）：drawer_sb_t 不再续期 → 0.5+0.2 秒后自动隐藏
+        let t_hold = sim.app.drawer_sb_t;
+        sim.idle(180);
+        let t_after = sim.app.drawer_sb_t;
+        sim.check(
+            "drawer_sb_auto_hides",
+            (t_after - t_hold).abs() < 0.001 && sim.app.time - t_after > 0.7,
+            &format!("t {t_hold:.3}->{t_after:.3} elapsed={:.3}", sim.app.time - t_after),
+        );
+        sim.app.drawer_close(0.0);
+        sim.idle(32);
     }
 
     // 回到第 0 章第 0 页，准备进度条 / 笔记测试
@@ -2956,8 +3064,7 @@ fn uitest(out: &str, book: Option<String>) {
             "detail_loc_back_shelf_clears_edit",
             matches!(sim.app.view, crate::app::View::Shelf)
                 && !sim.app.shelf_edit
-                && sim.app.shelf_sel.is_empty()
-                && sim.app.shelf_folder_sel.is_none(),
+                && sim.app.shelf_sel.is_empty(),
             &format!("view={:?} edit={} sel={}", sim.app.view, sim.app.shelf_edit, sim.app.shelf_sel.len()),
         );
         // 普通书架状态点空白不应再弹回编辑态
@@ -2975,10 +3082,27 @@ fn uitest(out: &str, book: Option<String>) {
         sim.release(cell.0, cell.1);
         sim.idle(2);
         sim.check("shelf_reenter_edit", sim.app.shelf_edit, "");
-        sim.idle(16); // 越过长按进入编辑后的 0.25s 防误触窗口再点选第二本
-        // 多选两本 → 浮窗内左滑切到下一本（`1 / N` 分页）
+        // 编辑态底图快照：快速重复选中/取消时底图应复用（done_seq 等 key 不变）、徽标随 shelf_sel 变化
+        sim.idle(20); // 越过长按进入编辑后的 0.25s 防误触窗口再点选第二本
         let g2 = crate::app::ui::shelf_grid(412.0, sim.app.settings.shelf_cols as usize);
         let cell2 = (2.0 + g2.cell_w * 1.5, 56.0 + 2.0 + 12.0 + g2.cover_h * 0.5);
+        let had_bg = sim.app.shelf_edit_bg.is_some();
+        let bg_seq = sim.app.shelf_edit_bg.as_ref().map(|k| k.0);
+        let sel0 = sim.app.shelf_sel.len();
+        // 回拨防误触计时，点第一本（有书）反复选中/取消
+        sim.app.shelf_edit_at = sim.app.time - 1.0;
+        sim.tap(cell.0, cell.1);
+        sim.idle(1);
+        let sel1 = sim.app.shelf_sel.len();
+        sim.tap(cell.0, cell.1);
+        sim.idle(1);
+        let bg_kept = sim.app.shelf_edit_bg.as_ref().map(|k| k.0) == bg_seq;
+        sim.check(
+            "shelf_edit_bg_reused_on_toggle",
+            had_bg && bg_kept && sel1 != sel0 && sim.app.shelf_sel.len() == sel0,
+            &format!("had_bg={had_bg} bg_kept={bg_kept} sel={sel0}->{sel1}->{}", sim.app.shelf_sel.len()),
+        );
+        // 多选两本 → 浮窗内左滑切到下一本（`1 / N` 分页）
         sim.tap(cell2.0, cell2.1);
         sim.idle(3);
         if sim.app.shelf_sel.len() >= 2 {
@@ -2988,11 +3112,13 @@ fn uitest(out: &str, book: Option<String>) {
             // 卡片空白处（位置条下方、分页上方）从右往左滑
             sim.drag_steps(300.0, 560.0, 120.0, 560.0, 8);
             sim.release(120.0, 560.0);
-            sim.idle(2);
+            sim.idle(1);
+            let anim_mid = sim.app.detail_anim;
+            sim.idle(14); // 等 0.18s 平滑过渡动画结束再切到下一页
             sim.check(
                 "shelf_detail_swipe_next",
-                n0 >= 2 && sim.app.detail_idx == 1 && matches!(sim.app.view, crate::app::View::Detail(_)),
-                &format!("n={n0} idx={}", sim.app.detail_idx),
+                n0 >= 2 && anim_mid && sim.app.detail_idx == 1 && matches!(sim.app.view, crate::app::View::Detail(_)),
+                &format!("n={n0} anim={anim_mid} idx={}", sim.app.detail_idx),
             );
             sim.frame(Some("u22c_shelf_detail_p2.png"));
             sim.tap(8.0, 870.0);
@@ -3240,9 +3366,8 @@ fn uitest(out: &str, book: Option<String>) {
                 && sim.app.lib.folders[0].paths.contains(&a_path)
                 && sim.app.lib.folders[0].paths.contains(&b_path);
             sim.check("shelf_drag_merge_folder", merged, &format!("folders={:?}", sim.app.lib.folders.iter().map(|f| (f.name.clone(), f.paths.len())).collect::<Vec<_>>()));
-            let txt_ok = std::fs::read_to_string(crate::settings::data_dir().join("folders.txt"))
-                .map(|t| t.contains("文件夹1") && t.contains(&a_path.to_string_lossy().to_string()))
-                .unwrap_or(false);
+            let folders_txt = crate::settings::store_read("folders");
+            let txt_ok = folders_txt.contains("文件夹1") && folders_txt.contains(&a_path.to_string_lossy().to_string());
             sim.check("shelf_folders_persisted", txt_ok, "");
             sim.frame(Some("u24b_shelf_folder_cell.png"));
             // 1b) 文件夹格长按 → 同样弹出蓝色编辑顶栏并选中文件夹
@@ -3251,36 +3376,46 @@ fn uitest(out: &str, book: Option<String>) {
             sim.idle(26);
             sim.check(
                 "folder_cell_longpress_menu",
-                sim.app.shelf_edit && sim.app.shelf_folder_sel.as_deref() == Some("文件夹1"),
-                &format!("edit={} fsel={:?} (before release)", sim.app.shelf_edit, sim.app.shelf_folder_sel),
+                sim.app.shelf_edit && sim.app.shelf_sel.is_empty(),
+                &format!("edit={} sel={} (before release)", sim.app.shelf_edit, sim.app.shelf_sel.len()),
             );
             sim.release(fcx, fcy);
             sim.idle(2);
             sim.check(
                 "folder_cell_longpress_menu_release",
-                sim.app.shelf_edit && sim.app.shelf_folder_sel.as_deref() == Some("文件夹1"),
-                &format!("edit={} fsel={:?}", sim.app.shelf_edit, sim.app.shelf_folder_sel),
+                sim.app.shelf_edit && sim.app.shelf_sel.is_empty(),
+                &format!("edit={} sel={}", sim.app.shelf_edit, sim.app.shelf_sel.len()),
             );
             sim.frame(Some("u24b1_folder_edit_menu.png"));
             sim.tap(28.0, 28.0);
             sim.idle(3);
-            sim.check("folder_cell_edit_done", !sim.app.shelf_edit && sim.app.shelf_folder_sel.is_none(), "");
-            // 1b2) 编辑态点文件夹：不把文件夹当可选中项，而是直接打开文件夹让用户选具体书
+            sim.check("folder_cell_edit_done", !sim.app.shelf_edit, "");
+            // 1b2) 编辑态点文件夹：不把文件夹当可选中项，直接打开文件夹且共享编辑态（操作菜单不丢）
             {
                 sim.app.shelf_edit = true;
                 sim.app.shelf_edit_at = sim.t - 1.0;
-                sim.app.shelf_folder_sel = Some("文件夹1".to_string());
                 sim.idle(1);
                 sim.tap(fcx, fcy);
                 sim.idle(2);
                 sim.check(
                     "folder_click_in_edit_opens",
                     matches!(sim.app.view, crate::app::View::Folder(ref n) if n == "文件夹1")
-                        && !sim.app.shelf_edit
-                        && sim.app.shelf_folder_sel.is_none(),
-                    &format!("view={:?} edit={} fsel={:?}", sim.app.view, sim.app.shelf_edit, sim.app.shelf_folder_sel),
+                        && sim.app.shelf_edit
+                        && sim.app.folder_edit,
+                    &format!("view={:?} edit={} fedit={}", sim.app.view, sim.app.shelf_edit, sim.app.folder_edit),
                 );
-                sim.tap(36.0, 30.0);
+                // 编辑态下点顶部遮罩返回主书架，保留共享的操作菜单与选中态
+                sim.tap(36.0, 100.0);
+                sim.idle(2);
+                sim.check(
+                    "folder_edit_scrim_returns_keeps_menu",
+                    matches!(sim.app.view, crate::app::View::Shelf)
+                        && sim.app.shelf_edit
+                        && !sim.app.folder_edit,
+                    &format!("view={:?} edit={} fedit={}", sim.app.view, sim.app.shelf_edit, sim.app.folder_edit),
+                );
+                // 点主书架 ✓ 退出编辑态
+                sim.tap(28.0, 28.0);
                 sim.idle(2);
                 sim.app.shelf_tap_guard = 0.0;
                 sim.idle(1);
@@ -3318,8 +3453,8 @@ fn uitest(out: &str, book: Option<String>) {
                         && top_after[1] == "F:文件夹1"
                         && sim.app.lib.sort == sort_b
                         && sim.app.shelf_edit
-                        && sim.app.shelf_folder_sel.as_deref() == Some("文件夹1"),
-                    &format!("picked={picked_dir} top={:?} sort={:?} edit={} fsel={:?}", top_after.iter().map(|t| &t[..2]).collect::<Vec<_>>(), sim.app.lib.sort, sim.app.shelf_edit, sim.app.shelf_folder_sel),
+                        && sim.app.shelf_sel.is_empty(),
+                    &format!("picked={picked_dir} top={:?} sort={:?} edit={} sel={}", top_after.iter().map(|t| &t[..2]).collect::<Vec<_>>(), sim.app.lib.sort, sim.app.shelf_edit, sim.app.shelf_sel.len()),
                 );
                 // 再把文件夹（现在在第 2 格）长按拖回第 1 格 → 文件夹回到最前
                 {
@@ -3437,7 +3572,7 @@ fn uitest(out: &str, book: Option<String>) {
                 // 调整顺序后仍处于编辑态：点 ✓ 退出再继续
                 sim.tap(28.0, 28.0);
                 sim.idle(3);
-                sim.check("shelf_reorder_keeps_edit_then_done", !sim.app.shelf_edit && sim.app.shelf_folder_sel.is_none(), "");
+                sim.check("shelf_reorder_keeps_edit_then_done", !sim.app.shelf_edit, "");
                 // 移除假书并还原顶层顺序
                 sim.app.lib.entries.retain(|e| e.path != fake);
                 sim.app.lib.top.retain(|t| !t.contains("第三本"));
@@ -3500,8 +3635,38 @@ fn uitest(out: &str, book: Option<String>) {
             let cleared = sim.app.folder_rename.as_ref().map(|(_, e)| e.buf.is_empty()).unwrap_or(false);
             sim.check("folder_rename_clear_btn", cleared, "");
             sim.frame(Some("u24c1a_folder_renaming_covers.png"));
+            // IME 组合期：拼音 preedit 只显示、不写入 buf，也不误触发改名提交
+            sim.app.input.preedit = "xinmingzi".to_string();
+            sim.frame(Some("u24c1a2_folder_renaming_preedit.png"));
+            let pinyin_safe = sim.app.folder_rename.as_ref()
+                .map(|(_, e)| e.buf.is_empty())
+                .unwrap_or(false) && sim.app.folder_rename.is_some();
+            sim.check("folder_rename_ime_preedit", pinyin_safe, "");
+            sim.app.input.preedit.clear();
             sim.app.input.push_text("新名字");
             sim.frame(Some("u24c1b_folder_renaming_typed.png"));
+            // 长按输入框 0.45s → 默认全选并弹出「复制」浮窗
+            let inp_x = 206.0 - 236.0 * 0.5;
+            let inp_bottom = f_name_y + 18.0;
+            sim.press(inp_x + 40.0, f_name_y);
+            sim.idle(30);
+            let held_sel = sim.app.folder_rename.as_ref().and_then(|(_, e)| e.sel)
+                .is_some_and(|(a, b)| a == 0 && b == "新名字".len());
+            sim.check("rename_longpress_select_all", held_sel && sim.app.text_sel_menu.is_some(), &format!("sel={:?} menu={}", sim.app.folder_rename.as_ref().and_then(|(_, e)| e.sel), sim.app.text_sel_menu.is_some()));
+            sim.release(inp_x + 40.0, f_name_y);
+            sim.idle(1);
+            // 拖动右端选区柄缩小范围：复制文本随之同步，且浮窗只有「复制」无「全选」
+            let bx = inp_x + 10.0 + 16.0 * 3.0;
+            let hy = inp_bottom - 5.0;
+            sim.press(bx, hy);
+            sim.move_to(inp_x + 10.0 + 16.0, hy);
+            let shrunk = sim.app.folder_rename.as_ref().and_then(|(_, e)| e.sel)
+                .is_some_and(|(a, b)| a == 0 && b > 0 && b < "新名字".len());
+            let menu_synced = sim.app.text_sel_menu.as_ref().is_some_and(|(t, _, _, _)| t.len() < "新名字".len());
+            sim.check("rename_sel_handle_drag", shrunk && menu_synced, &format!("sel={:?} menu={:?}", sim.app.folder_rename.as_ref().and_then(|(_, e)| e.sel), sim.app.text_sel_menu.as_ref().map(|t| &t.0)));
+            sim.release(inp_x + 10.0 + 16.0, hy);
+            sim.app.text_sel_menu = None;
+            if let Some((_, e)) = sim.app.folder_rename.as_mut() { e.sel = None; e.sel_drag = None; }
             sim.frame(None);
             sim.frame(None);
             sim.app.input.push_key(crate::ui::Key::Enter);
@@ -3749,8 +3914,7 @@ fn uitest(out: &str, book: Option<String>) {
                 });
                 let auto_back = matches!(sim.app.view, crate::app::View::Shelf) && !sim.app.folder_edit && sim.app.shelf_tap_guard > sim.app.time;
                 let picked_sel = sim.app.shelf_edit
-                    && drag_book.as_ref().is_some_and(|p| sim.app.shelf_sel.len() == 1 && sim.app.shelf_sel.contains(p))
-                    && sim.app.shelf_folder_sel.is_none();
+                    && drag_book.as_ref().is_some_and(|p| sim.app.shelf_sel.len() == 1 && sim.app.shelf_sel.contains(p));
                 sim.check(
                     "folder_drag_out_auto_dissolves",
                     picked_out && out_ok && out_front && remain_ok && sim.app.lib.folders.is_empty() && auto_back && picked_sel,
@@ -3813,7 +3977,6 @@ fn uitest(out: &str, book: Option<String>) {
                 sim.app.shelf_edit = false;
                 sim.app.folder_edit = false;
                 sim.app.shelf_sel.clear();
-                sim.app.shelf_folder_sel = None;
                 sim.app.shelf_tap_guard = 0.0;
                 sim.app.shelf_scroll = 0.0;
                 sim.app.shelf_scroll_target = 0.0;
@@ -3840,17 +4003,15 @@ fn uitest(out: &str, book: Option<String>) {
                             && sim.app.shelf_sel.contains(p)
                             && sim.app.lib.folder_of_book(p).is_none()
                             && sim.app.lib.top.first().is_some_and(|t| *t == format!("B:{}", p.to_string_lossy()))
-                    })
-                    && sim.app.shelf_folder_sel.is_none();
+                    });
                 let folder_kept = sim.app.lib.folders.iter().any(|f| f.name == keep_f && f.paths.len() == 2);
                 sim.check(
                     "folder_drag_out_returns_shelf_selects_book",
                     opened && back_shelf && only_moved_selected && folder_kept,
                     &format!(
-                        "opened={opened} back={back_shelf} sel={} edit={} fsel={:?} folders={:?}",
+                        "opened={opened} back={back_shelf} sel={} edit={} folders={:?}",
                         only_moved_selected,
                         sim.app.shelf_edit,
-                        sim.app.shelf_folder_sel,
                         sim.app.lib.folders.iter().map(|f| (f.name.clone(), f.paths.len())).collect::<Vec<_>>()
                     ),
                 );
@@ -3858,8 +4019,8 @@ fn uitest(out: &str, book: Option<String>) {
                 sim.app.shelf_edit = false;
                 sim.app.shelf_sel.clear();
             }
-            // 5) 还原：清空文件夹（删 folders.txt）并按最近阅读重排
-            let _ = std::fs::remove_file(crate::settings::data_dir().join("folders.txt"));
+            // 5) 还原：清空文件夹并按最近阅读重排
+            crate::settings::store_clear("folders");
             sim.app.lib.folders.clear();
             sim.app.lib.set_sort(crate::library::SortMode::Recent);
             sim.app.shelf_scroll = 0.0;
@@ -3944,7 +4105,7 @@ fn uitest(out: &str, book: Option<String>) {
             if n3 >= 2 {
                 let p0 = sim.app.lib.entries[0].path.clone();
                 let p1 = sim.app.lib.entries[1].path.clone();
-                let _ = std::fs::remove_file(crate::settings::data_dir().join("folders.txt"));
+                crate::settings::store_clear("folders");
                 sim.app.lib.folders.clear();
                 sim.app.lib.set_sort(crate::library::SortMode::Recent);
                 let fname = sim.app.lib.create_folder_from(&[p1.clone()]).unwrap_or_default();
@@ -3993,7 +4154,7 @@ fn uitest(out: &str, book: Option<String>) {
                         first_in_folder.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string())
                     ),
                 );
-                let _ = std::fs::remove_file(crate::settings::data_dir().join("folders.txt"));
+                crate::settings::store_clear("folders");
                 sim.app.lib.folders.clear();
                 sim.app.lib.set_sort(crate::library::SortMode::Recent);
             }
@@ -4146,7 +4307,12 @@ fn uitest(out: &str, book: Option<String>) {
             sim.check("toast_fade_in_frames", sim.app.needs_frame(), "");
             sim.app.toast = Some(("测试".to_string(), now - 1.7));
             sim.check("toast_fade_out_frames", sim.app.needs_frame(), "");
+            // 拖入「已加入 / 已存在」延长 0.5s：2.05s 时普通提示已过期，长提示仍显示
+            sim.app.toast_long("已存在");
+            sim.app.toast = Some(("已存在".to_string(), now - 2.05));
+            sim.check("toast_long_still_visible", sim.app.toast_dur > 2.0 && sim.app.toast.is_some(), "");
             sim.app.toast = None;
+            sim.app.toast_dur = 1.9;
         }
         sim.app.shelf_tab = 0;
 

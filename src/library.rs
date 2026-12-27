@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::epub::Book;
-use crate::settings::{books_dir, data_dir};
+use crate::settings::books_dir;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SortMode {
@@ -111,22 +111,11 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-fn library_path() -> PathBuf {
-    data_dir().join("library.txt")
-}
-
 /// 外部引用清单：导入不拷贝 EPUB，只在这里登记原文件的绝对路径。
 /// 每行 `分组名<TAB>绝对路径`，分组名为空表示不归类。
-fn refs_path() -> PathBuf {
-    data_dir().join("refs.txt")
-}
-
 fn read_refs() -> Vec<(Option<String>, PathBuf)> {
     let mut out = Vec::new();
-    let txt = match fs::read_to_string(refs_path()) {
-        Ok(t) => t,
-        Err(_) => return out,
-    };
+    let txt = crate::settings::store_read("refs");
     for line in txt.lines() {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
@@ -159,23 +148,14 @@ fn write_refs(v: &[(Option<String>, PathBuf)]) -> bool {
         txt.push_str(&p.to_string_lossy());
         txt.push('\n');
     }
-    if let Some(d) = refs_path().parent() {
-        let _ = fs::create_dir_all(d);
-    }
-    fs::write(refs_path(), txt).is_ok()
+    crate::settings::store_write("refs", &txt);
+    true
 }
 
 /// 文件夹清单：每行 `文件夹名<TAB>路径1<TAB>路径2...`。
-fn folders_path() -> PathBuf {
-    data_dir().join("folders.txt")
-}
-
 fn read_folders() -> Vec<Folder> {
     let mut out: Vec<Folder> = Vec::new();
-    let txt = match fs::read_to_string(folders_path()) {
-        Ok(t) => t,
-        Err(_) => return out,
-    };
+    let txt = crate::settings::store_read("folders");
     for line in txt.lines() {
         let line = line.trim_end_matches('\r');
         if line.is_empty() {
@@ -220,10 +200,8 @@ fn write_folders(v: &[Folder]) -> bool {
         }
         txt.push('\n');
     }
-    if let Some(d) = folders_path().parent() {
-        let _ = fs::create_dir_all(d);
-    }
-    fs::write(folders_path(), txt).is_ok()
+    crate::settings::store_write("folders", &txt);
+    true
 }
 
 /// 元数据 / 封面的键。
@@ -548,7 +526,8 @@ impl Library {
         let mut sort = SortMode::Recent;
         let mut custom = false;
         let mut top: Vec<String> = Vec::new();
-        if let Ok(txt) = fs::read_to_string(library_path()) {
+        let txt = crate::settings::store_read("library");
+        {
             for line in txt.lines() {
                 if let Some(rest) = line.strip_prefix("sort=") {
                     sort = SortMode::parse(rest.trim());
@@ -1007,17 +986,42 @@ impl Library {
         Some(f.paths.len())
     }
 
-    pub fn add(&mut self, src: &Path) -> Option<PathBuf> {
+    /// 导入一本书。`folder` 为目标文件夹名：Some 时直接放进该文件夹，None 时插到顶层最前。
+    /// 关键是保留当前内存里的顶层顺序，只在原有基础上插新书：不能整库 `scan()` 后
+    /// 用 `rebuild_recent_top()` 的结果覆盖 `top`，否则原有书架顺序会被重排。
+    pub fn add(&mut self, src: &Path, folder: Option<&str>) -> Option<PathBuf> {
         let dst = import_file(src, None)?;
-        let fresh = Library::scan();
-        self.entries = fresh.entries;
-        self.folders = fresh.folders;
-        self.meta = fresh.meta;
-        self.custom = fresh.custom;
-        self.top = fresh.top;
-        self.sort_entries();
-        self.reconcile_top();
-        self.save_meta();
+        let old_top = self.top.clone();
+        let mut fresh = Library::scan();
+        // 保留原有顶层顺序；scan 只用来补齐 entries / folders / meta。
+        fresh.top = old_top;
+        let now = now_secs();
+        if let Some(m) = fresh.meta.get_mut(&file_key(&dst)) {
+            m.last = now;
+        }
+        if let Some(e) = fresh.entries.iter_mut().find(|e| e.path == dst) {
+            e.last = now;
+        }
+        // 目标文件夹归属由 folders.txt 的 paths 决定；新书插到文件夹内最前。
+        let mut in_folder = false;
+        if let Some(fname) = folder {
+            if let Some(f) = fresh.folders.iter_mut().find(|f| f.name == fname) {
+                f.paths.retain(|p| p != &dst);
+                f.paths.insert(0, dst.clone());
+                // 固定该文件夹的显示顺序，保证新导入的书确实排在最前（不被按标题/添加时间重排）。
+                f.custom = true;
+                in_folder = true;
+                write_folders(&fresh.folders);
+            }
+        }
+        fresh.reconcile_top();
+        if !in_folder {
+            let tok = Self::btok(&dst);
+            fresh.top.retain(|t| t != &tok);
+            fresh.top.insert(0, tok);
+        }
+        fresh.save_meta();
+        *self = fresh;
         Some(dst)
     }
 
@@ -1407,7 +1411,7 @@ impl Library {
                 key, m.added, m.last, m.order
             ));
         }
-        let _ = fs::write(library_path(), txt);
+        crate::settings::store_write("library", &txt);
     }
 }
 
@@ -1440,5 +1444,91 @@ fn collect_epubs(dir: &Path, root: &Path, depth: usize, out: &mut Vec<(PathBuf, 
             .map(|rel| rel.to_string_lossy().replace('\\', "/"))
             .filter(|s| !s.is_empty());
         out.push((p, folder));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::data_dir;
+    use std::sync::Mutex;
+
+    // 测试读写 data_dir() 下三个清单文件；测试 exe 在 target/debug/deps，
+    // 与真实书架（target/debug）隔离，但同进程多个测试仍需串行并恢复现场。
+    static LOCK: Mutex<()> = Mutex::new(());
+
+    struct Restore {
+        data: Option<Vec<u8>>,
+    }
+    impl Restore {
+        fn new() -> Self {
+            let p = crate::settings::data_dir().join("data.txt");
+            let data = fs::read(&p).ok();
+            crate::settings::store_clear("library");
+            crate::settings::store_clear("refs");
+            crate::settings::store_clear("folders");
+            Restore { data }
+        }
+    }
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let p = crate::settings::data_dir().join("data.txt");
+            match &self.data {
+                Some(d) => { let _ = fs::write(&p, d); }
+                None => { let _ = fs::remove_file(&p); }
+            }
+        }
+    }
+
+    fn fixture() -> Option<PathBuf> {
+        let p = PathBuf::from(r"C:\GitHub\sumire-epub-rs\dist\books\混合测试用.epub");
+        p.is_file().then_some(p)
+    }
+
+    /// 拖入导入：新书插到最前，且保留原有 top 顺序（不被 scan 的 rebuild_recent_top 重排）。
+    #[test]
+    fn add_puts_new_book_first_keeping_order() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restore::new();
+        let Some(src) = fixture() else { return };
+        let mut lib = Library::default();
+        let first = lib.add(&src, None).unwrap();
+        let first_tok = Library::btok(&first);
+        let src2 = data_dir().join("uitest_add_second.epub");
+        fs::copy(&src, &src2).unwrap();
+        let second = lib.add(&src2, None).unwrap();
+        let second_tok = Library::btok(&second);
+        let _ = fs::remove_file(&src2);
+
+        assert_eq!(lib.top.first(), Some(&second_tok), "新书应在最前，top={:?}", lib.top);
+        let i1 = lib.top.iter().position(|t| t == &first_tok).unwrap();
+        let i2 = lib.top.iter().position(|t| t == &second_tok).unwrap();
+        assert!(i2 < i1, "新书应排在原有书之前，top={:?}", lib.top);
+    }
+
+    /// 拖入命中文件夹：新书进该文件夹、不占顶层槽位。
+    #[test]
+    fn add_into_folder_not_top() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _restore = Restore::new();
+        let Some(src) = fixture() else { return };
+        let mut lib = Library::default();
+        let a = lib.add(&src, None).unwrap();
+        // 文件夹至少 2 本，否则 scan 会自动解散单本文件夹
+        let b_src = data_dir().join("uitest_folder_b.epub");
+        fs::copy(&src, &b_src).unwrap();
+        let b = lib.add(&b_src, None).unwrap();
+        write_folders(&[Folder { name: "测试文件夹".into(), paths: vec![a.clone(), b.clone()], custom: false }]);
+        let mut lib = Library::scan();
+        let src2 = data_dir().join("uitest_add_folder.epub");
+        fs::copy(&src, &src2).unwrap();
+        let second = lib.add(&src2, Some("测试文件夹")).unwrap();
+        let second_tok = Library::btok(&second);
+
+        let f = lib.folders.iter().find(|f| f.name == "测试文件夹");
+        assert!(f.is_some_and(|f| f.paths.first() == Some(&second)), "新书应进入目标文件夹并排最前，folders={:?}", lib.folders);
+        assert!(!lib.top.contains(&second_tok), "进文件夹的书不应占顶层槽位，top={:?}", lib.top);
+        let _ = fs::remove_file(&b_src);
+        let _ = fs::remove_file(&src2);
     }
 }

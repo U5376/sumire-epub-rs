@@ -216,6 +216,20 @@ impl App {
                 c.1 = ty;
             }
         }
+        self.drag_slots_anim = self
+            .drag_slots
+            .iter()
+            .any(|c| (c.0 - c.2).abs() >= 0.25 || (c.1 - c.3).abs() >= 0.25);
+    }
+
+    /// PC 拖文件进窗口时，当前处于展开的文件夹页则返回该文件夹名，
+    /// 拖入的 EPUB 直接导入到这个文件夹内并排最前。
+    pub(crate) fn dropped_folder_at(&self) -> Option<String> {
+        if let crate::app::View::Folder(name) = &self.view {
+            Some(name.clone())
+        } else {
+            None
+        }
     }
 
     pub fn draw_shelf(&mut self, ui: &mut Ui, st: &Style) {
@@ -340,11 +354,13 @@ impl App {
             let mut drag_intent = DropIntent::None;
             if let Some(mut d) = self.shelf_drag.take() {
                 let ptr = inh.ptr;
+                // 长按拿起浮起动画（0→1，约 0.16s），给用户明确的「已进入拖拽态」视觉反馈。
+                d.lift = (d.lift + dt / 0.16).min(1.0);
                 let nx = ptr.x - d.off_x;
                 let ny = ptr.y - d.off_y;
-                // 手指在真实屏幕上会有轻微抖动：相对拿起瞬间的累计位移超过 12dp 才算开始拖动；
-                // 这里必须比较累计起点，不能和上一帧比较（慢速多步拖拽每帧位移都很小，否则永远不触发）。
-                if (nx - d.start_x).abs() + (ny - d.start_y).abs() > 12.0 {
+                // 手指在真实屏幕上会有轻微抖动：相对拿起瞬间的累计位移超过 16dp 才算开始拖动；
+                // 且必须等浮起动画过半（拿起可见），避免刚长按到就微动触发合并/换位。
+                if (nx - d.start_x).abs() + (ny - d.start_y).abs() > 16.0 && d.lift >= 0.5 {
                     d.moved = true;
                 }
                 d.x = nx;
@@ -378,22 +394,33 @@ impl App {
                 } else {
                     let on_source = Rect::new(d.x, d.y, d.w, d.h).contains(crate::ui::pos(ptr.x, ptr.y));
                     if !d.moved || (matches!(drag_intent, DropIntent::None) && on_source) {
-                        // 原地长按松手（或只是轻微抖动后仍落在原格）：进入编辑态并选中这一项；
-                        // 书 → 选中书，文件夹 → 选中文件夹（同样弹出顶部操作栏）。
+                        // 原地长按松手（或只是轻微抖动后仍落在原格）：进入编辑态并选中这一项。
+                        // 文件夹不可被选中：只在主书架编辑态下保留现有书选择，不选中文件夹。
                         self.shelf_edit = true;
                         self.shelf_edit_at = now;
-                        self.shelf_sel.clear();
-                        self.shelf_folder_sel = None;
-                        if let Some(fname) = &d.folder {
-                            self.shelf_folder_sel = Some(fname.clone());
-                        } else if !d.path.as_os_str().is_empty() {
-                            self.shelf_sel.insert(d.path.clone());
+                        if d.folder.is_none() {
+                            self.shelf_sel.clear();
+                            if !d.path.as_os_str().is_empty() {
+                                self.shelf_sel.insert(d.path.clone());
+                            }
                         }
+                        self.shelf_lp_done = true;
+                        self.redraw();
                     } else {
-                        self.shelf_drop(&d, drag_intent.clone());
+                        let changed = self.shelf_drop(&d, drag_intent.clone());
+                        // 落位可能改了顶层顺序 / 文件夹结构，立刻作废编辑态底图快照，
+                        // 避免松手当帧命中旧顺序底图导致「视觉没跟上实际状态」。
+                        self.shelf_edit_bg = None;
+                        self.shelf_lp_done = true;
+                        self.redraw();
+                        if changed {
+                            // 本帧的 items / n / sy 是落位前算的；直接重画一整页不带着旧顺序，
+                            // 否则当帧把旧画面拍进新 edit_key 快照，之后会一直看到旧顺序。
+                            ui.pop_clip();
+                            self.draw_shelf(ui, st);
+                            return;
+                        }
                     }
-                    self.shelf_lp_done = true;
-                    self.redraw();
                 }
             }
             if self.shelf_drag.is_none() {
@@ -421,6 +448,42 @@ impl App {
             } else if !self.drag_slots.is_empty() {
                 self.drag_slots.clear();
             }
+            // 编辑态底图快照：封面/文字/进度条等不变，仅选中徽标随 shelf_sel 变化。
+            // 命中时贴回整块 body 底图（一次 1:1 memcpy），跳过逐格封面重绘，只重画徽标。
+            let (sw, sh) = (ui.surface.width(), ui.surface.height());
+            // 快照失效键必须反映整块 body 的真实内容：
+            // * 顶层顺序/增删/文件夹解散合并改名 → lib.top 签名；
+            // * 封面后台解码到货 → covers.done_seq()；
+            // * 主题、尺寸、滚动、列数、条目数。
+            // 故意不含 hover_idx 与 shelf_sel：悬停移动、勾选/取消只重画徽标，不重建底图。
+            let mut shelf_sig: u64 = 0xcbf29ce4_8422_2325;
+            for tok in &self.lib.top {
+                for b in tok.bytes() {
+                    shelf_sig = (shelf_sig ^ b as u64).wrapping_mul(0x100_0000_01b3);
+                }
+                shelf_sig = (shelf_sig ^ 0xff).wrapping_mul(0x100_0000_01b3);
+            }
+            shelf_sig ^= self.covers.done_seq().wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            shelf_sig ^= (self.settings.night_mode as u64).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            let edit_key = (shelf_sig, sw, sh, self.shelf_scroll.round() as i32, g.cols, n, -1i64);
+            // 主题/背景变化时清掉底图，避免沿用旧配色
+            if self.shelf_edit_bg.as_ref().is_some_and(|k| k.1 != sw || k.2 != sh) {
+                self.shelf_edit_bg = None;
+            }
+            let hit_edit_bg = self.shelf_edit
+                && !dragging_active
+                && self.folder_snap_req.is_none()
+                && self.shelf_over.abs() < 0.5
+                && self.shelf_edit_bg.as_ref().is_some_and(|k| {
+                    (k.0, k.1, k.2, k.3, k.4, k.5, k.6) == edit_key
+                });
+            if hit_edit_bg {
+                if let Some((_, _, _, _, _, _, _, pic, _)) = &self.shelf_edit_bg {
+                    ui.draw_pic(pic, body, 0.0, 1.0);
+                }
+            }
+            let mut badges: Vec<(f32, f32, PathBuf)> = Vec::new();
+            let mut folder_badges: Vec<(f32, f32, String)> = Vec::new();
             for row in 0..rows {
                 for col in 0..g.cols {
                     let i = row * g.cols + col;
@@ -450,6 +513,9 @@ impl App {
                     }
                     let hi = hover_idx == Some(i);
                     let merge_hi = hi && matches!(drag_intent, DropIntent::Merge { .. } | DropIntent::IntoFolder { .. });
+                    // 编辑态复用底图时不把悬停描边画进底图（否则快照带上某一格高亮会残留），
+                    // 悬停反馈改由命中后的叠加层绘制。
+                    let cell_hi = if self.shelf_edit && !dragging_active { false } else { hi };
                     match items[i] {
                         ShelfItem::Book(ei) => {
                             let e = self.lib.entries[ei].clone();
@@ -457,8 +523,8 @@ impl App {
                                 .shelf_drag
                                 .as_ref()
                                 .is_some_and(|d| d.folder.is_none() && d.path == e.path);
-                            if !is_src {
-                                self.draw_shelf_cell(ui, &e, dcell, &g, hi, merge_hi);
+                            if !is_src && !hit_edit_bg {
+                                self.draw_shelf_cell(ui, &e, dcell, &g, cell_hi, merge_hi, Some(&mut badges));
                             }
                             if click_ok {
                                 clicked = Some(items[i]);
@@ -479,9 +545,17 @@ impl App {
                                 .shelf_drag
                                 .as_ref()
                                 .is_some_and(|d| d.folder.as_deref() == Some(f.name.as_str()));
-                            if !is_src {
-                                let fsel = self.shelf_folder_sel.as_deref() == Some(f.name.as_str());
-                                self.draw_folder_cell(ui, &f.name, dcell, &g, hi, fsel);
+                            if !is_src && !hit_edit_bg {
+                                self.draw_folder_cell(ui, &f.name, dcell, &g, hi, false);
+                            }
+                            if self.shelf_edit {
+                                // 记录文件夹格位置：底图快照命中时无法从快照里重搜文件夹内选中数，
+                                // 需由叠加层按当前 shelf_sel 重画「已选 N 本」徽标。
+                                folder_badges.push((
+                                    dcell.x + COVER_SIDE + g.cover_w - 14.0,
+                                    dcell.y + COVER_TOP + 14.0,
+                                    f.name.clone(),
+                                ));
                             }
                             if click_ok {
                                 clicked = Some(items[i]);
@@ -500,16 +574,70 @@ impl App {
                 }
             }
             ui.pop_clip();
+            // 编辑态底图快照：底图不含徽标，命中时只贴底图 + 按 shelf_sel 重画徽标，
+            // 快速重复选中/取消时跳过整排封面 / 文字 / 进度条重绘。
+            if self.shelf_edit && !dragging_active && self.folder_snap_req.is_none() && self.shelf_over.abs() < 0.5 {
+                if hit_edit_bg {
+                    if let Some((_, _, _, _, _, _, _, _, snap_badges)) = &self.shelf_edit_bg {
+                        let snap_badges = snap_badges.clone();
+                        for (cx, cy, p) in &snap_badges {
+                            Self::draw_sel_badge(ui, *cx, *cy, self.shelf_sel.contains(p));
+                        }
+                    }
+                    for (cx, cy, name) in &folder_badges {
+                        let picked = self
+                            .lib
+                            .folder_entries_sorted(name)
+                            .iter()
+                            .filter(|e| self.shelf_sel.contains(&e.path))
+                            .count();
+                        if picked > 0 {
+                            ui.fill_circle(*cx, *cy, 11.0, ACCENT);
+                            ui.text_center(&picked.to_string(), *cx, *cy, 12.0, Color::white(), true);
+                        }
+                    }
+                } else {
+                    // 截取 body 区物理像素作为「无徽标」底图（此刻徽标尚未绘制）。
+                    let s = ui.surface.height() as f32 / h.max(1.0);
+                    let y0 = ((body.y * s).round() as usize).min(sh as usize);
+                    let y1 = ((body.bottom() * s).round() as usize).min(sh as usize);
+                    let stride = sw as usize * 4;
+                    let px = ui.surface.pixels();
+                    let mut data = Vec::with_capacity(y1.saturating_sub(y0) * stride);
+                    for y in y0..y1 {
+                        let o = y * stride;
+                        if o + stride <= px.len() {
+                            data.extend_from_slice(&px[o..o + stride]);
+                        }
+                    }
+                    let pic_h = (data.len() / stride.max(1)) as u32;
+                    if pic_h > 0 {
+                        let pic = Arc::new(crate::ui::Pic { w: sw, h: pic_h, data });
+                        self.shelf_edit_bg = Some((
+                            edit_key.0, edit_key.1, edit_key.2, edit_key.3, edit_key.4,
+                            edit_key.5, edit_key.6, pic, badges.clone(),
+                        ));
+                    }
+                    for (cx, cy, p) in &badges {
+                        Self::draw_sel_badge(ui, *cx, *cy, self.shelf_sel.contains(p));
+                    }
+                }
+            } else {
+                if !self.shelf_edit {
+                    self.shelf_edit_bg = None;
+                }
+                for (cx, cy, p) in &badges {
+                    Self::draw_sel_badge(ui, *cx, *cy, self.shelf_sel.contains(p));
+                }
+            }
             // 拖拽浮层（原尺寸跟手、不缩放）：先阴影再按书格 / 文件夹样式绘制
             if let Some(d) = self.shelf_drag.clone() {
                 let cell = Rect::new(d.x, d.y, d.w, d.h);
                 ui.fill_round_rect(Rect::new(cell.x + 2.0, cell.y + 4.0, cell.w, cell.h), 2.0, Color::rgba(0, 0, 0, 36));
                 if let Some(fname) = &d.folder {
-                    // 长按拿起文件夹时浮层沿用选中样式：菜单与选中态在按满 300ms 当帧就可见，不用等松手
-                    let fsel = self.shelf_folder_sel.as_deref() == Some(fname.as_str());
-                    self.draw_folder_cell(ui, fname, cell, &g, false, fsel);
+                    self.draw_folder_cell(ui, fname, cell, &g, false, false);
                 } else if let Some(e) = self.lib.entry_of(&d.path).cloned() {
-                    self.draw_shelf_cell(ui, &e, cell, &g, false, false);
+                    self.draw_shelf_cell(ui, &e, cell, &g, false, false, None);
                 }
                 // 落点提示：合并 / 放入文件夹 / 调整顺序
                 let hint = match &drag_intent {
@@ -537,8 +665,7 @@ impl App {
                         if let Some(p) = self.lib.entries.get(ei).map(|e| e.path.clone()) {
                             if self.shelf_edit {
                                 if now - self.shelf_edit_at > 0.25 {
-                                    self.shelf_folder_sel = None;
-                                    if self.shelf_sel.contains(&p) {
+                                                                        if self.shelf_sel.contains(&p) {
                                         self.shelf_sel.remove(&p);
                                         // 选择/操作栏状态只由顶栏 ✓ 解除：取消到 0 本也保持操作栏，
                                         // 避免连点取消选中时误退出、再想操作得重新长按。
@@ -555,6 +682,9 @@ impl App {
                         if let Some(f) = self.lib.folders.get(fi).cloned() {
                             // 点击文件夹永远直接打开、让用户选具体书籍；不把文件夹本身做成可选中项。
                             // （长按 300ms 仍会弹出编辑操作栏并选中文件夹，用于删除/解散/改名等操作。）
+                            // 编辑态在主书架与文件夹页之间共享：主书架有操作菜单时进文件夹也保持菜单，
+                            // 返回主书架继续选择，不必重新长按激活。
+                            let was_edit = self.shelf_edit;
                             self.view = View::Folder(f.name.clone());
                             // 当前这一帧的主书架已经画完（顶栏/底栏在函数尾部，截屏放在 draw_shelf 结尾），
                             // 下一帧文件夹页直接复用这张顶栏快照，不再为了底图把整个书架重画一遍。
@@ -562,14 +692,12 @@ impl App {
                             self.folder_scroll = 0.0;
                             self.folder_over = 0.0;
                             self.folder_over_anim = false;
-                            self.folder_edit = false;
+                            self.folder_edit = was_edit;
+                            self.folder_edit_at = now;
+                            self.folder_frame = None;
                             self.folder_rename = None;
                             self.folder_rename_focus = false;
-                            self.shelf_edit = false;
-                            self.shelf_sel.clear();
-                            self.shelf_folder_sel = None;
-                            self.folder_edit_at = now;
-                            self.drag_slots.clear();
+                                                        self.drag_slots.clear();
                             self.redraw();
                         }
                     }
@@ -587,7 +715,6 @@ impl App {
             if ui.icon_button(wid("shelf_done", 0), done, Icon::Check, Color::white(), 24.0) {
                 self.shelf_edit = false;
                 self.shelf_sel.clear();
-                self.shelf_folder_sel = None;
                 self.redraw();
             }
             let mut right = w - 4.0;
@@ -595,22 +722,9 @@ impl App {
                 let br = Rect::new(right - 48.0, 4.0, 48.0, 48.0);
                 if ui.icon_button(wid("shelf_edit_act", i as i64), br, *ic, Color::white(), 24.0) {
                     match i {
-                        0 => {
-                            if let Some(fname) = self.shelf_folder_sel.clone() {
-                                // 选中的是文件夹：解散分组（书放回书架，不删文件）
-                                if let Some(cnt) = self.lib.dissolve_folder(&fname) {
-                                    self.toast(format!("已解散文件夹「{fname}」，{cnt} 本书已放回书架"));
-                                }
-                                self.shelf_folder_sel = None;
-                                self.shelf_edit = false;
-                            } else {
-                                self.begin_delete();
-                            }
-                        }
+                        0 => self.begin_delete(),
                         1 => {
-                            if self.shelf_folder_sel.is_some() {
-                                self.toast("文件夹不能移动到其它位置");
-                            } else if self.shelf_sel.is_empty() {
+                            if self.shelf_sel.is_empty() {
                                 self.toast("请先选择要移动的书");
                             } else {
                                 self.move_back_folder = None;
@@ -620,10 +734,7 @@ impl App {
                             }
                         }
                         _ => {
-                            if let Some(fname) = self.shelf_folder_sel.clone() {
-                                let cnt = self.lib.folders.iter().find(|f| f.name == fname).map(|f| f.paths.len()).unwrap_or(0);
-                                self.toast(format!("文件夹「{fname}」共 {cnt} 本书"));
-                            } else if !self.shelf_sel.is_empty() {
+                            if !self.shelf_sel.is_empty() {
                                 // 按书库顺序收集选中书籍：单本直接弹一页，多本可在浮窗里左右滑切换。
                                 let list: Vec<PathBuf> = self
                                     .lib
@@ -662,32 +773,22 @@ impl App {
         ui.fill_rect(Rect::new(0.0, nav.y, w, 1.0), Color::rgb(0xDD, 0xDD, 0xDD));
         if self.shelf_edit {
             let n_sel = self.shelf_sel.len();
-            let fsel = self.shelf_folder_sel.clone();
             let all = n_sel == self.lib.entries.len() && !self.lib.entries.is_empty();
             let sel_r = Rect::new(8.0, nav.y, 96.0, NAV_H);
             let col = Color::rgb(0x65, 0xA7, 0xFF);
             if ui.text_button(wid("shelf_selall", 0), sel_r, if all { "取消全选" } else { "全选" }, col, Color::rgba(0, 0, 0, 12), 16.0, false) {
-                self.shelf_folder_sel = None;
                 if all {
                     self.shelf_sel.clear();
                 } else {
                     self.shelf_sel = self.lib.entries.iter().map(|e| e.path.clone()).collect();
                 }
             }
-            let center_txt = if fsel.is_some() { "已选 1 个文件夹".to_string() } else { format!("已选 {n_sel} 本") };
+            let center_txt = format!("已选 {n_sel} 本");
             ui.text_center(&center_txt, w * 0.5, nav.cy(), 15.0, Color::rgb(0x33, 0x33, 0x33), false);
             let del_r = Rect::new(w - 8.0 - 96.0, nav.y, 96.0, NAV_H);
-            let can_del = n_sel > 0 || fsel.is_some();
+            let can_del = n_sel > 0;
             if ui.text_button(wid("edit_del", 0), del_r, "删除", if can_del { Color::rgb(0xE8, 0x55, 0x4D) } else { NAV_OFF }, Color::rgba(0, 0, 0, 12), 16.0, false) && can_del {
-                if let Some(fname) = fsel {
-                    if let Some(cnt) = self.lib.dissolve_folder(&fname) {
-                        self.toast(format!("已解散文件夹「{fname}」，{cnt} 本书已放回书架"));
-                    }
-                    self.shelf_folder_sel = None;
-                    self.shelf_edit = false;
-                } else {
-                    self.begin_delete();
-                }
+                self.begin_delete();
             }
         } else {
             let half = w * 0.5;
@@ -725,7 +826,16 @@ impl App {
     /// 一格书：封面（等比 contain 完整显示、不裁剪，沿实际封面画一条浅色细边）+ 编辑徽标。
     /// `hi`：拖拽悬停目标高亮；`merge_hi`：悬停在书封中央（松手会合并成文件夹），描边更实。
     /// 不再有任何按下 / 长按缩放动画（封面恒为 1.0）。
-    fn draw_shelf_cell(&mut self, ui: &mut Ui, e: &Entry, cell: Rect, g: &ShelfGrid, hi: bool, merge_hi: bool) {
+    fn draw_shelf_cell(
+        &mut self,
+        ui: &mut Ui,
+        e: &Entry,
+        cell: Rect,
+        g: &ShelfGrid,
+        hi: bool,
+        merge_hi: bool,
+        badge_out: Option<&mut Vec<(f32, f32, PathBuf)>>,
+    ) {
         let cov = Rect::new(cell.x + COVER_SIDE, cell.y + COVER_TOP, g.cover_w, g.cover_h);
         // 文件夹页只认整尺寸精确缓存：不先拿文件夹格小缩略图放大顶替，避免换图时看起来尺寸/清晰度跳一下。
         let in_folder_page = matches!(self.view, View::Folder(_));
@@ -782,16 +892,24 @@ impl App {
             }
         }
         // 编辑态右上 20dp 圆形选择徽标（贴实际封面右上角；主书架编辑态与文件夹页编辑态共用）
+        // 传了 badge_out 时只登记圆心、由调用方统一绘制（底图快照复用时不重画整排封面）。
         if self.shelf_edit || self.folder_edit {
-            let on = self.shelf_sel.contains(&e.path);
             let (cx, cy) = (shown.right() - 4.0 - 10.0, shown.y + 4.0 + 10.0);
-            if on {
-                ui.fill_circle(cx, cy, 10.0, ACCENT);
-                ui.icon(Icon::Check, cx, cy, 13.0, Color::white(), 2.2);
+            if let Some(out) = badge_out {
+                out.push((cx, cy, e.path.clone()));
             } else {
-                ui.fill_circle(cx, cy, 10.0, Color::rgba(0, 0, 0, 90));
-                ui.stroke_circle(cx, cy, 6.5, 1.5, Color::white());
+                Self::draw_sel_badge(ui, cx, cy, self.shelf_sel.contains(&e.path));
             }
+        }
+    }
+
+    fn draw_sel_badge(ui: &mut Ui, cx: f32, cy: f32, on: bool) {
+        if on {
+            ui.fill_circle(cx, cy, 10.0, ACCENT);
+            ui.icon(Icon::Check, cx, cy, 13.0, Color::white(), 2.2);
+        } else {
+            ui.fill_circle(cx, cy, 10.0, Color::rgba(0, 0, 0, 90));
+            ui.stroke_circle(cx, cy, 6.5, 1.5, Color::white());
         }
     }
 
@@ -883,17 +1001,21 @@ impl App {
         if hi {
             ui.stroke_round_rect(Rect::new(x, y, w, h).inset(-2.0), 3.0, 2.0, Color::rgba(0x65, 0xA7, 0xFF, 235));
         }
-        // 编辑态右上 20dp 圆形选择徽标（主书架编辑态）
+        // 编辑态右上：文件夹本身不可「点选」，显示被选中的书数量（0 本不显示）
         if self.shelf_edit {
-            let (cx, cy) = (x + w - 14.0, y + 14.0);
-            if sel {
-                ui.fill_circle(cx, cy, 10.0, ACCENT);
-                ui.icon(Icon::Check, cx, cy, 13.0, Color::white(), 2.2);
-            } else {
-                ui.fill_circle(cx, cy, 10.0, Color::rgba(0, 0, 0, 90));
-                ui.stroke_circle(cx, cy, 6.5, 1.5, Color::white());
+            let picked = self
+                .lib
+                .folder_entries_sorted(name)
+                .iter()
+                .filter(|e| self.shelf_sel.contains(&e.path))
+                .count();
+            if picked > 0 {
+                let (cx, cy) = (x + w - 14.0, y + 14.0);
+                ui.fill_circle(cx, cy, 11.0, ACCENT);
+                ui.text_center(&picked.to_string(), cx, cy, 12.0, Color::white(), true);
             }
         }
+        let _ = sel;
     }
 
     /// 当前书架顶层条目：文件夹在前（按 folders 顺序），未收纳进文件夹的书在后（按 entries 顺序）。
@@ -1000,8 +1122,7 @@ impl App {
                     self.toast(format!("已移入「{name}」"));
                     self.shelf_edit = false;
                     self.shelf_sel.clear();
-                    self.shelf_folder_sel = None;
-                    return true;
+                                        return true;
                 }
             }
             DropIntent::Merge { target, .. } => {
@@ -1009,8 +1130,7 @@ impl App {
                     self.toast(format!("已合并为「{name}」"));
                     self.shelf_edit = false;
                     self.shelf_sel.clear();
-                    self.shelf_folder_sel = None;
-                    return true;
+                                        return true;
                 }
             }
             DropIntent::ReorderBookToFolder { hi } => {
@@ -1076,6 +1196,7 @@ impl App {
 
     fn begin_delete(&mut self) {
         if let Some(p) = self.shelf_sel.iter().next().cloned() {
+            self.del_return_view = Some(self.view.clone());
             self.del_file = false;
             self.view = View::Delete(p);
             self.redraw();
@@ -1347,6 +1468,7 @@ impl App {
                 self.folder_rename_focus = false;
                 self.folder_bg = None;
                 self.folder_frame = None;
+                self.shelf_edit_bg = None;
                 self.draw_shelf(ui, st);
                 return;
             }
@@ -1364,16 +1486,17 @@ impl App {
         let sw = ui.surface.width();
         let sh = ui.surface.height();
         let renaming = self.folder_rename.is_some();
-        let frame_key = format!("{name}|{sw}|{sh}|{}|{}|{}", self.folder_scroll.round() as i32, self.folder_edit as u8, self.folder_over.round() as i32);
+        // 改名输入期间快照 key 必须与拍快照(key2)一致，忽略 folder_over 抖动，
+        // 否则过伸回弹未归零时每帧 MISS → 逐字重画整页封面导致打字卡顿。
+        let frame_key = format!("{name}|{sw}|{sh}|{}|{}|{}", self.folder_scroll.round() as i32, self.folder_edit as u8, if renaming { 0 } else { self.folder_over.round() as i32 });
         let mut frame_hit = false;
         if renaming {
-            if let Some((k, cw, ch, pic)) = &self.folder_frame {
-                if *k == frame_key && *cw == sw && *ch == sh {
-                    let pic = pic.clone();
-                    ui.draw_pic(&pic, Rect::new(0.0, 0.0, w, h), 0.0, 1.0);
-                    frame_hit = true;
-                }
-            }
+            // 改名时内容区（top_h..h）从不重画、也不会被脏区覆盖，无需每帧把整屏快照
+            // memcpy 一遍（高 DPI 下整屏约 4~8MB/帧，是打字卡顿的主因）。
+            // 只需命中判定走复用分支：顶部 0..top_h 由下方 folder_bg 贴回并重画输入框。
+            frame_hit = self.folder_frame.as_ref().is_some_and(|(k, cw, ch)| {
+                *k == frame_key && *cw == sw && *ch == sh
+            });
         }
         if !frame_hit {
             let cache_hit = matches!(&self.folder_bg, Some((nm, cw, ch, _)) if nm == name && *cw == sw && *ch == sh);
@@ -1412,6 +1535,22 @@ impl App {
         }
         ui.fill_rect(Rect::new(0.0, 0.0, w, top_h), Color::rgba(0, 0, 0, 179));
         if self.folder_edit {
+            // 编辑态下点顶部暗色遮罩（不含顶栏按钮区）→ 返回主书架并保留共享的操作菜单与选中项，
+            // 方便继续选择 / 删除等操作，不必重新长按激活。
+            let scrim = ui.hit(wid("folder_edit_scrim", 0), Rect::new(0.0, TOP_H, w, (top_h - TOP_H).max(1.0)));
+            if scrim.clicked {
+                self.shelf_tap_guard = self.time + 0.20;
+                self.view = View::Shelf;
+                // 编辑态共享：把文件夹页的编辑态同步回主书架，shelf_sel 不清，继续操作
+                self.shelf_edit = self.folder_edit;
+                self.folder_edit = false;
+                self.folder_frame = None;
+                self.folder_scroll = 0.0;
+                self.folder_over = 0.0;
+                self.folder_over_anim = false;
+                self.redraw();
+                return;
+            }
             let shown = ui.fit_text(name, w - 120.0, 16.0, false);
             ui.text_center(&shown, w * 0.5, name_cy, 16.0, Color::white(), true);
         }
@@ -1427,14 +1566,31 @@ impl App {
                 sin.card = Color::rgba(255, 255, 255, 240);
                 sin.faint = Color::rgb(168, 168, 174);
                 sin.accent = ACCENT;
-                let clicked = ui.text_input(wid("folder_rename_in", 0), inp, &mut ed, "文件夹名称", self.folder_rename_focus, &sin, 16.0);
+                let was_focus = self.folder_rename_focus;
+                // 聚焦时先应用本帧按键/文本再绘制输入框：否则本帧画的是上一帧的 buf，
+                // 新字符要等到下一次事件/重绘才出现（搜索栏有 search_dirty 定时补帧所以
+                // 不显，改名输入框没有就表现为明显的输入延迟/要等一会儿才显示）。
+                if was_focus {
+                    ed.handle(&ui.input.keys, &ui.input.text, false);
+                    if ed.buf.chars().count() > 10 {
+                        let s: String = ed.buf.chars().take(10).collect();
+                        ed.set(&s);
+                    }
+                }
+                let (clicked, long_pressed) = ui.text_input_ex(wid("folder_rename_in", 0), inp, &mut ed, "文件夹名称", was_focus, &sin, 16.0);
+                if long_pressed {
+                    ed.select_all();
+                    let (px, py) = (inp.x, inp.bottom() + 4.0);
+                    self.open_text_sel(ed.selected_text(), px, py);
+                    self.redraw();
+                }
                 let ok_r = Rect::new(inp.right() + 6.0, inp.y, 34.0, 36.0);
                 let ok = ui.icon_button(wid("folder_rename_ok", 0), ok_r, Icon::Check, Color::white(), 20.0);
                 let del_r = Rect::new(inp.right() - 30.0, inp.y + 4.0, 28.0, 28.0);
                 let del = ui.hit(wid("folder_name_del", 0), del_r);
                 ui.fill_circle(del_r.cx(), del_r.cy(), 9.0, if del.down { Color::rgb(150, 152, 158) } else { Color::rgb(186, 188, 194) });
                 ui.icon(Icon::Close, del_r.cx(), del_r.cy(), 12.0, Color::white(), 1.8);
-                let mut focus = self.folder_rename_focus;
+                let mut focus = was_focus;
                 if clicked {
                     focus = true;
                 }
@@ -1449,12 +1605,20 @@ impl App {
                     focus = true;
                 }
                 if focus && !del.clicked {
-                    self.ime_want = Some(Pos { x: inp.x + 16.0, y: inp.bottom() });
-                    ed.handle(&ui.input.keys, &ui.input.text, false);
-                    if ed.buf.chars().count() > 10 {
-                        let s: String = ed.buf.chars().take(10).collect();
-                        ed.set(&s);
+                    if !was_focus {
+                        // 本帧点击输入框才获得焦点：补处理一次并请求下一帧刷新内容/边框
+                        ed.handle(&ui.input.keys, &ui.input.text, false);
+                        if ed.buf.chars().count() > 10 {
+                            let s: String = ed.buf.chars().take(10).collect();
+                            ed.set(&s);
+                        }
+                        self.redraw();
                     }
+                    // 候选窗固定在输入框左端：每打一个字都重设 IME 候选窗位置会调用 Win32
+                    // set_ime_cursor_area，真实输入法下每键一次足以造成明显卡顿；固定位置靠去重避免。
+                    self.ime_want = Some(Pos { x: inp.x + 16.0, y: inp.bottom() });
+                    // 拖动柄改变选区后，浮窗复制的是当前选区而非初始全选文本
+                    self.sync_text_sel(ed.selected_text());
                 }
                 // 点输入框以外任意处：先提交改名（不直接退出文件夹）
                 if ui.input.press_started
@@ -1502,12 +1666,11 @@ impl App {
                 }
                 ui.text_center(&shown_name, w * 0.5, cy, 16.0, Color::white(), true);
                 if nr.clicked {
-                    // 仅在真正进入改名时拍一张当前帧快照：之后逐字输入直接贴这张图，
-                    // 平时正常浏览 / 滚动文件夹不再每帧拷贝整屏像素（7MB/帧）。
+                    // 记下命中标记即可：改名期间内容区保持上一帧像素、只重画顶部输入条，
+                    // 不拍整屏快照（避免进入改名时一次 7MB 拷贝 + 每帧整屏 memcpy）。
                     let (sw2, sh2) = ui.surface.size();
                     let key2 = format!("{name}|{sw2}|{sh2}|{}|0|0", self.folder_scroll.round() as i32);
-                    let pic = Arc::new(crate::ui::Pic { w: sw2, h: sh2, data: ui.surface.pixels().to_vec() });
-                    self.folder_frame = Some((key2, sw2, sh2, pic));
+                    self.folder_frame = Some((key2, sw2, sh2));
                     let mut e = crate::ui::Edit::default();
                     e.set(name);
                     self.folder_rename = Some((name.to_string(), e));
@@ -1518,9 +1681,13 @@ impl App {
                     // 点文件夹外（顶部区域）→ 返回书架，留防误触时间避免连点落到书籍上
                     self.shelf_tap_guard = self.time + 0.20;
                     self.view = View::Shelf;
+                    // 编辑态共享：文件夹页是否在编辑态，返回后同步到主书架
+                    self.shelf_edit = self.folder_edit;
+                    self.folder_edit = false;
                     self.folder_scroll = 0.0;
                     self.folder_over = 0.0;
                     self.folder_over_anim = false;
+                    self.folder_frame = None;
                     self.folder_rename = None;
                     self.folder_rename_focus = false;
                     self.redraw();
@@ -1632,10 +1799,13 @@ impl App {
         let mut drag_out = false;
         if let Some(mut d) = self.shelf_drag.take() {
             let ptr = inh.ptr;
+            // 与主书架同一套门槛：拿起后先等防误触计时（约 80ms）再允许判定为拖动，
+            // 避免文件夹内刚长按拿起时轻微移动就触发排序/移出。
+            d.lift = (d.lift + dt / 0.16).min(1.0);
             let nx = ptr.x - d.off_x;
             let ny = ptr.y - d.off_y;
-            // 同主书架：相对拿起瞬间的累计位移超过 12dp 才算真正拖动，慢速多步拖拽也能触发排序。
-            if (nx - d.start_x).abs() + (ny - d.start_y).abs() > 12.0 {
+            // 同主书架：相对拿起瞬间的累计位移超过 16dp 才算真正拖动，慢速多步拖拽也能触发排序。
+            if (nx - d.start_x).abs() + (ny - d.start_y).abs() > 16.0 && d.lift >= 0.5 {
                 d.moved = true;
             }
             d.x = nx;
@@ -1684,8 +1854,7 @@ impl App {
                     self.folder_edit = true;
                     self.folder_edit_at = now;
                     self.shelf_sel.clear();
-                    self.shelf_folder_sel = None;
-                    self.shelf_sel.insert(d.path.clone());
+                                        self.shelf_sel.insert(d.path.clone());
                 } else if drag_out {
                     // 拖到顶部暗色区（文件夹外）松手：把书移出文件夹、放回主书架最前，
                     // 并**直接返回主书架且选中这本被移出的书**（不选中文件夹）。
@@ -1699,6 +1868,7 @@ impl App {
                         }
                         self.folder_frame = None;
                         self.folder_bg = None;
+                        self.shelf_edit_bg = None;
                         self.folder_rename = None;
                         self.folder_rename_focus = false;
                         self.folder_scroll = 0.0;
@@ -1714,9 +1884,12 @@ impl App {
                         self.shelf_edit_at = now;
                         self.shelf_sel.clear();
                         self.shelf_sel.insert(d.path.clone());
-                        self.shelf_folder_sel = None;
-                        self.view = View::Shelf;
+                                                self.view = View::Shelf;
                         self.redraw();
+                        // 此刻仍在 draw_folder_page 的 ui.push_clip(content) 内：
+                        // 必须先弹出裁切，否则 draw_shelf 的顶栏/上半书格被 content 裁掉，
+                        // 只剩 ui.fill(SHELF_BG) 的白色铺满上半屏，看起来像遮罩没关掉。
+                        ui.pop_clip();
                         self.draw_shelf(ui, st);
                         return;
                     }
@@ -1776,7 +1949,7 @@ impl App {
                 }
                 let is_src = self.shelf_drag.as_ref().is_some_and(|d| d.path == entries[i].path);
                 if !is_src {
-                    self.draw_shelf_cell(ui, &entries[i], dcell, &g, drag_to == Some(i), false);
+                    self.draw_shelf_cell(ui, &entries[i], dcell, &g, drag_to == Some(i), false, None);
                 }
                 if click_ok {
                     clicked = Some(entries[i].path.clone());
@@ -1819,7 +1992,7 @@ impl App {
             let cell = Rect::new(d.x, d.y, d.w, d.h);
             ui.fill_round_rect(Rect::new(cell.x + 2.0, cell.y + 4.0, cell.w, cell.h), 2.0, Color::rgba(0, 0, 0, 36));
             if let Some(e) = self.lib.entry_of(&d.path).cloned() {
-                self.draw_shelf_cell(ui, &e, cell, &g, false, false);
+                self.draw_shelf_cell(ui, &e, cell, &g, false, false, None);
             }
             if d.moved && (drag_out || drag_to.is_some()) {
                 let hint = if drag_out { "松手移出文件夹" } else { "松手调整顺序" };
@@ -1836,7 +2009,9 @@ impl App {
             ui.fill_rect(Rect::new(0.0, 0.0, w, TOP_H), SHELF_BLUE);
             let done = Rect::new(4.0, 4.0, 48.0, 48.0);
             if ui.icon_button(wid("folder_done", 0), done, Icon::Check, Color::white(), 24.0) {
+                // 编辑态共享：在文件夹页点 ✓ 收起操作栏时，主书架的编辑态一并收起
                 self.folder_edit = false;
+                self.shelf_edit = false;
                 self.shelf_sel.clear();
                 self.folder_frame = None;
                 edit_done_now = true;
@@ -1879,15 +2054,18 @@ impl App {
             let nav = Rect::new(0.0, h - NAV_H, w, NAV_H);
             ui.fill_rect(nav, Color::white());
             ui.fill_rect(Rect::new(0.0, nav.y, w, 1.0), Color::rgb(0xDD, 0xDD, 0xDD));
+            // 已选 N 本 / 删除 / 移动与主书架共享 shelf_sel；只有「全选」针对当前文件夹
             let n_sel = self.shelf_sel.len();
-            let all = n_sel == n && n > 0;
+            let all = entries.iter().all(|e| self.shelf_sel.contains(&e.path)) && n > 0;
             let sel_r = Rect::new(8.0, nav.y, 96.0, NAV_H);
             let col = Color::rgb(0x65, 0xA7, 0xFF);
             if ui.text_button(wid("folder_selall", 0), sel_r, if all { "取消全选" } else { "全选" }, col, Color::rgba(0, 0, 0, 12), 16.0, false) {
                 if all {
-                    self.shelf_sel.clear();
+                    for e in entries.iter() {
+                        self.shelf_sel.remove(&e.path);
+                    }
                 } else {
-                    self.shelf_sel = entries.iter().map(|e| e.path.clone()).collect();
+                    self.shelf_sel.extend(entries.iter().map(|e| e.path.clone()));
                 }
             }
             ui.text_center(&format!("已选 {n_sel} 本"), w * 0.5, nav.cy(), 15.0, Color::rgb(0x33, 0x33, 0x33), false);
@@ -1940,6 +2118,8 @@ impl App {
         self.detail_idx = 0;
         self.detail_swipe_on = false;
         self.detail_swipe_dx = 0.0;
+        self.detail_anim = false;
+        self.detail_anim_target = None;
         self.detail_t0 = self.time;
         self.detail_bg = None;
         self.view = View::Detail(first);
@@ -2054,8 +2234,7 @@ impl App {
             self.shelf_edit = false;
             self.folder_edit = false;
             self.shelf_sel.clear();
-            self.shelf_folder_sel = None;
-            self.folder_frame = None;
+                        self.folder_frame = None;
             self.folder_bg = None;
             self.move_back_folder = None;
             self.view = View::Shelf;
@@ -2079,6 +2258,8 @@ impl App {
         if scrim.clicked && self.time - self.detail_t0 > 0.05 {
             self.detail_swipe_on = false;
             self.detail_swipe_dx = 0.0;
+            self.detail_anim = false;
+            self.detail_anim_target = None;
             self.detail_bg = None;
             self.shelf_tap_guard = self.time + 0.38;
             self.view = View::Shelf;
@@ -2113,8 +2294,78 @@ impl App {
         if self.detail_idx >= self.detail_list.len() {
             self.detail_idx = self.detail_list.len() - 1;
         }
-        let cur_path = self.detail_list[self.detail_idx].clone();
         let n = self.detail_list.len();
+        if self.lib.entry_of(&self.detail_list[self.detail_idx]).is_none() {
+            self.detail_bg = None;
+            self.shelf_tap_guard = self.time + 0.38;
+            self.view = View::Shelf;
+            self.redraw();
+            self.draw_shelf(ui, _st);
+            return;
+        }
+
+        // 卡片内横滑切页（多本时）：累计位移跟手，松手过 40dp 切相邻页，并做平滑过渡动画。
+        let swipe = ui.hit(wid("detail_swipe", 0), card);
+        if !self.detail_anim {
+            if n > 1 {
+                if swipe.down && !self.detail_swipe_on {
+                    self.detail_swipe_on = true;
+                    self.detail_swipe_dx = 0.0;
+                }
+                if self.detail_swipe_on {
+                    if swipe.dragging {
+                        self.detail_swipe_dx += swipe.drag_dx;
+                    }
+                    // 已到首/尾：对应方向不给拖动位移，避免露出空白
+                    if (self.detail_swipe_dx < 0.0 && self.detail_idx + 1 >= n)
+                        || (self.detail_swipe_dx > 0.0 && self.detail_idx == 0)
+                    {
+                        self.detail_swipe_dx = 0.0;
+                    }
+                    let lim = card_w * 0.5;
+                    self.detail_swipe_dx = self.detail_swipe_dx.clamp(-lim, lim);
+                    if !ui.input.down {
+                        let dx = self.detail_swipe_dx;
+                        self.detail_swipe_on = false;
+                        let target = if dx <= -40.0 && self.detail_idx + 1 < n {
+                            Some(self.detail_idx + 1)
+                        } else if dx >= 40.0 && self.detail_idx > 0 {
+                            Some(self.detail_idx - 1)
+                        } else {
+                            None
+                        };
+                        self.detail_anim = true;
+                        self.detail_anim_from = dx;
+                        self.detail_anim_target = target;
+                        self.detail_anim_to = match target {
+                            Some(ti) if ti > self.detail_idx => -card_w,
+                            Some(_) => card_w,
+                            None => 0.0,
+                        };
+                        self.detail_anim_t0 = self.time;
+                    }
+                }
+            } else {
+                self.detail_swipe_on = false;
+                self.detail_swipe_dx = 0.0;
+            }
+        }
+        // 过渡动画：0.18s ease-out；到位后再切换 detail_idx 并把偏移归零，画面位置连续无跳变。
+        if self.detail_anim {
+            let p = ((self.time - self.detail_anim_t0) / 0.18).clamp(0.0, 1.0) as f32;
+            let eo = 1.0 - (1.0 - p).powi(3);
+            self.detail_swipe_dx = self.detail_anim_from + (self.detail_anim_to - self.detail_anim_from) * eo;
+            if p >= 1.0 {
+                self.detail_anim = false;
+                if let Some(ti) = self.detail_anim_target.take() {
+                    if ti < self.detail_list.len() {
+                        self.detail_idx = ti;
+                    }
+                }
+                self.detail_swipe_dx = 0.0;
+            }
+        }
+        let cur_path = self.detail_list[self.detail_idx].clone();
         let entry = match self.lib.entry_of(&cur_path).cloned() {
             Some(e) => e,
             None => {
@@ -2126,89 +2377,85 @@ impl App {
                 return;
             }
         };
-
-        // 卡片内横滑切页（多本时）：与设置面板同样的「累计位移、松手过 40dp 切页」
-        let swipe = ui.hit(wid("detail_swipe", 0), card);
-        if n > 1 {
-            if swipe.down && !self.detail_swipe_on {
-                self.detail_swipe_on = true;
-                self.detail_swipe_dx = 0.0;
-            }
-            if self.detail_swipe_on {
-                if swipe.dragging {
-                    self.detail_swipe_dx += swipe.drag_dx;
-                }
-                if !ui.input.down {
-                    let dx = self.detail_swipe_dx;
-                    self.detail_swipe_on = false;
-                    self.detail_swipe_dx = 0.0;
-                    if dx <= -40.0 && self.detail_idx + 1 < self.detail_list.len() {
-                        self.detail_idx += 1;
-                    } else if dx >= 40.0 && self.detail_idx > 0 {
-                        self.detail_idx -= 1;
-                    }
-                }
-            }
+        let ox = if self.detail_swipe_on || self.detail_anim {
+            self.detail_swipe_dx
         } else {
-            self.detail_swipe_on = false;
-            self.detail_swipe_dx = 0.0;
-        }
-        let entry = if self.detail_list[self.detail_idx] == cur_path {
-            entry
-        } else {
-            match self.lib.entry_of(&self.detail_list[self.detail_idx]).cloned() {
-                Some(e) => e,
-                None => return,
-            }
+            0.0
         };
-        let ox = if self.detail_swipe_on { self.detail_swipe_dx.clamp(-w * 0.4, w * 0.4) } else { 0.0 };
 
+        const TEXT_GRAY: Color = Color::rgb(0x66, 0x66, 0x66);
+
+        ui.push_clip(Rect::new(card.x, card.y, card.w, card.h));
+        // 拖动/切换时把相邻页也画出来，让横滑切页像卡片轮播一样平滑过渡（不是瞬间换数据）。
+        if ox < -0.5 && self.detail_idx + 1 < n {
+            let np = self.detail_list[self.detail_idx + 1].clone();
+            if let Some(ne) = self.lib.entry_of(&np).cloned() {
+                self.draw_detail_entry(ui, &np, &ne, card, ox + card_w, false);
+            }
+        } else if ox > 0.5 && self.detail_idx > 0 {
+            let pp = self.detail_list[self.detail_idx - 1].clone();
+            if let Some(pe) = self.lib.entry_of(&pp).cloned() {
+                self.draw_detail_entry(ui, &pp, &pe, card, ox - card_w, false);
+            }
+        }
+        let jumped = self.draw_detail_entry(ui, &cur_path, &entry, card, ox, true);
+        ui.pop_clip();
+        if jumped {
+            return;
+        }
+
+        // ---- 底部分页：`1 / N`，14sp #666666，距卡片底约 18dp ----
+        ui.text_center(&format!("{} / {}", self.detail_idx + 1, n), card.cx(), card.bottom() - 26.0, 14.0, TEXT_GRAY, false);
+    }
+
+    /// 画详情卡片里某一本书的内容（`ox` 为横滑偏移），返回是否点击了位置条跳去导入页。
+    fn draw_detail_entry(&mut self, ui: &mut Ui, path: &PathBuf, entry: &Entry, card: Rect, ox: f32, interactive: bool) -> bool {
         const TEXT_MAIN: Color = Color::rgb(0x33, 0x33, 0x33);
         const TEXT_GRAY: Color = Color::rgb(0x66, 0x66, 0x66);
         const TEXT_TAG: Color = Color::rgb(0xAA, 0xAA, 0xAA);
         const LOC_BG: Color = Color::rgb(0xE5, 0xE4, 0xE0);
-
+        let card_w = card.w;
         let left = card.x + 20.0;
         let top = card.y + 20.0;
         let right_in = card.right() - 20.0;
 
-        ui.push_clip(Rect::new(card.x, card.y, card.w, card.h));
-
         // ---- 左列：封面 92×125（fitXY）+ 自定义封面（高 25、marginTop 6、12sp #666666）----
         let cov = Rect::new(left + ox, top, 92.0, 125.0);
         ui.fill_rect(cov, COVER_PH);
-        if let Some(pic) = self.cover_pic(&entry, cov.w, cov.h) {
+        if let Some(pic) = self.cover_pic(entry, cov.w, cov.h) {
             ui.draw_pic(&pic, cov, 0.0, 1.0);
         }
         let custom = Rect::new(cov.x, cov.bottom() + 6.0, 92.0, 25.0);
-        let c_resp = ui.hit(wid("detail_cover", 0), custom);
-        ui.text_center("自定义封面", custom.cx(), custom.cy(), 12.0, TEXT_GRAY, false);
-        if c_resp.clicked {
-            self.cover_target = Some(entry.path.clone());
-            self.toast("请把封面图片拖进窗口");
+        if interactive {
+            let c_resp = ui.hit(wid("detail_cover", 0), custom);
+            if c_resp.clicked {
+                self.cover_target = Some(entry.path.clone());
+                self.toast("请把封面图片拖进窗口");
+            }
         }
+        ui.text_center("自定义封面", custom.cx(), custom.cy(), 12.0, TEXT_GRAY, false);
 
         // ---- 右列：书名 18sp #333333 单行省略；三行 14sp 信息 ----
         let rx = cov.right() + 15.0;
         let right_edge = right_in + ox;
-        let name = ui.fit_text(&book_title(&entry), (right_edge - rx).max(40.0), 18.0, false);
+        let name = ui.fit_text(&book_title(entry), (right_edge - rx).max(40.0), 18.0, false);
         ui.text_left(&name, rx, top + 15.0, 18.0, TEXT_MAIN, false);
 
         // 信息块：行高 25、行间 5（作者 / 大小 / 格式），占满右列（去掉旧「查看简介>」后不再留竖线）
         let info_top = top + 30.0 + 10.0;
         let info_w = (right_edge - rx).max(50.0);
         // 作者 / 书名 / 文件大小缓存起来（fs::metadata 只在第一次打开这本书详情时取一次），再次弹出不再等磁盘
-        let meta = match self.detail_meta.get(&cur_path).cloned() {
+        let meta = match self.detail_meta.get(path).cloned() {
             Some(m) => m,
             None => {
-                let title = book_title(&entry);
+                let title = book_title(entry);
                 let creator = if entry.creator.trim().is_empty() { "未知作者".to_string() } else { entry.creator.trim().to_string() };
                 let fsize = std::fs::metadata(&entry.path).map(|m| m.len()).unwrap_or(0);
                 let m = (title, creator, fsize);
                 if self.detail_meta.len() >= 256 {
                     self.detail_meta.clear();
                 }
-                self.detail_meta.insert(cur_path.clone(), m.clone());
+                self.detail_meta.insert(path.clone(), m.clone());
                 m
             }
         };
@@ -2228,33 +2475,34 @@ impl App {
         // ---- 位置条：#E5E4E0 圆角 5dp、高 35dp、marginTop 10、14sp #AAAAAA、中间省略 ----
         let loc = Rect::new(left + ox, top + 156.0 + 10.0, card_w - 40.0, 35.0);
         ui.fill_round_rect(loc, 5.0, LOC_BG);
-        // 位置条可点：跳到导入列表里对应书籍位置，并用蓝框标出（参考阅读器样式）
-        let loc_resp = ui.hit(wid("detail_loc", 0), loc);
-        if loc_resp.down {
-            ui.fill_round_rect(loc, 5.0, Color::rgb(0xDA, 0xD9, 0xD4));
+        let mut jumped = false;
+        if interactive {
+            // 位置条可点：跳到导入列表里对应书籍位置，并用蓝框标出（参考阅读器样式）
+            let loc_resp = ui.hit(wid("detail_loc", 0), loc);
+            if loc_resp.down {
+                ui.fill_round_rect(loc, 5.0, Color::rgb(0xDA, 0xD9, 0xD4));
+            }
+            if loc_resp.clicked {
+                if self.import.is_none() {
+                    self.import = Some(crate::importer::ImportUi::new());
+                }
+                if let Some(imp) = self.import.as_mut() {
+                    imp.locate(&entry.path);
+                }
+                self.view = View::Import;
+                self.view_scroll = 0.0;
+                self.detail_swipe_on = false;
+                self.detail_swipe_dx = 0.0;
+                self.detail_anim = false;
+                self.detail_anim_target = None;
+                self.redraw();
+                jumped = true;
+            }
         }
         let full = format!("位置：{}", entry.path.to_string_lossy());
         let shown = middle_ellipsis(ui, &full, loc.w - 20.0, 14.0);
         ui.text_left(&shown, loc.x + 10.0, loc.cy(), 14.0, TEXT_TAG, false);
-        if loc_resp.clicked {
-            if self.import.is_none() {
-                self.import = Some(crate::importer::ImportUi::new());
-            }
-            if let Some(imp) = self.import.as_mut() {
-                imp.locate(&entry.path);
-            }
-            self.view = View::Import;
-            self.view_scroll = 0.0;
-            self.detail_swipe_on = false;
-            self.detail_swipe_dx = 0.0;
-            self.redraw();
-            return;
-        }
-
-        ui.pop_clip();
-
-        // ---- 底部分页：`1 / N`，14sp #666666，距卡片底约 18dp ----
-        ui.text_center(&format!("{} / {}", self.detail_idx + 1, n), card.cx(), card.bottom() - 26.0, 14.0, TEXT_GRAY, false);
+        jumped
     }
 
     // ---------------- 移除确认（整屏） ----------------
@@ -2308,10 +2556,12 @@ impl App {
         let r1 = Rect::new(16.0, y, bw, 46.0);
         let r2 = Rect::new(w - 16.0 - bw, y, bw, 46.0);
         if ui.button(wid("del_cancel", 0), r1, "取消", Color::white(), st.text, 15.0, 10.0) {
-            self.view = View::Shelf;
-            if !self.shelf_edit {
-                self.shelf_sel.clear();
-            }
+            // 回到进入删除前的视图（主书架 / 文件夹页），并解除选择模式。
+            self.view = self.del_return_view.take().unwrap_or(View::Shelf);
+            self.shelf_edit = false;
+            self.folder_edit = false;
+            self.shelf_sel.clear();
+                        self.folder_frame = None;
             self.redraw();
         }
         if ui.button(wid("del_ok", 0), r2, "移除", st.danger, Color::white(), 15.0, 10.0) {
@@ -2329,11 +2579,21 @@ impl App {
             } else {
                 self.toast(format!("已移除 {n} 本"));
             }
+            // 删除后留在原文件夹页（若文件夹因剩 1 本自动解散，draw_folder_page 会回主书架）；
+            // 并解除选择模式，避免残留选中标识。
+            self.view = self.del_return_view.take().unwrap_or(View::Shelf);
             self.shelf_edit = false;
+            self.folder_edit = false;
             self.shelf_sel.clear();
-            self.shelf_scroll = 0.0;
-            self.shelf_scroll_target = 0.0;
-            self.view = View::Shelf;
+                        self.folder_frame = None;
+            if self.view == View::Shelf {
+                self.shelf_scroll = 0.0;
+                self.shelf_scroll_target = 0.0;
+            } else {
+                self.folder_scroll = 0.0;
+                self.folder_over = 0.0;
+                self.folder_over_anim = false;
+            }
             self.redraw();
         }
     }

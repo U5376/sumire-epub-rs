@@ -437,14 +437,21 @@ impl App {
                 };
                 let f = self.note_focus_for_slot(i);
                 let inp = Rect::new(rr.x + 12.0, rr.y + 12.0, rr.w - 136.0, 38.0);
-                let clicked = ui.text_input(wid("slot_name", i as i64), inp, &mut ed, "方案名称（留空自动命名）", f, st, 14.0);
+                let (clicked, long_pressed) = ui.text_input_ex(wid("slot_name", i as i64), inp, &mut ed, "方案名称（留空自动命名）", f, st, 14.0);
                 let mut focus_next = f;
                 if clicked {
                     focus_next = true;
                 }
+                if long_pressed {
+                    ed.select_all();
+                    let (px, py) = (inp.x, inp.bottom() + 4.0);
+                    let sel = ed.selected_text();
+                    self.open_text_sel(sel, px, py);
+                }
                 if focus_next {
                     self.ime_want = Some(Pos { x: inp.x + 12.0, y: inp.y + 38.0 });
                     ed.handle(&ui.input.keys, &ui.input.text, false);
+                    self.sync_text_sel(ed.selected_text());
                     if ui.input.keys.iter().any(|k| matches!(k, crate::ui::Key::Escape)) {
                         focus_next = false;
                     }

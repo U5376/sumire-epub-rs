@@ -16,7 +16,7 @@ mod shelf;
 #[cfg(not(target_os = "android"))]
 pub(crate) use shelf::shelf_grid;
 
-use crate::app::{App, View};
+use crate::app::{App, DrawerDelMenu, DrawerSbDrag, View};
 use crate::epub::Book;
 use crate::render::glyph;
 use crate::settings::{Bookmark, Highlight};
@@ -129,6 +129,55 @@ pub fn pg_label(pg: usize, n: usize) -> String {
     format!("第 {} / {} 页", pg + 1, n.max(1))
 }
 
+/// 从阅读视图截取一段原文，展开 ruby 占位符并附带注音标记，供书签 / 笔记本地保存与显示。
+/// 标记格式：`\x01底字数:注音\x02` 紧跟在注音底字之后。
+pub(crate) fn quote_markup(view: &crate::text::ReaderView, a: usize, b: usize) -> String {
+    let mut out = String::new();
+    let end = b.min(view.text.len());
+    let start = a.min(end);
+    for i in start..end {
+        let mut is_ruby = false;
+        for u in &view.rubies {
+            if u.start == i {
+                is_ruby = true;
+                let base: String = u.base.chars().filter(|c| *c != crate::text::IMG_MARK && *c != crate::text::IMG_PH).collect();
+                let blen = base.chars().count();
+                if blen == 0 {
+                    continue;
+                }
+                for ch in base.chars() {
+                    if ch != '\u{1}' && ch != '\u{2}' && ch != '\n' && ch != '\r' {
+                        out.push(ch);
+                    }
+                }
+                let rt: String = u.rt.chars().filter(|c| *c != '\u{1}' && *c != '\u{2}' && *c != '\n' && *c != '\r' && *c != '|').collect();
+                if !rt.is_empty() && base.chars().count() > 0 {
+                    // 底字在 out 里的字符数（过滤控制符后可能少，但通常相等）
+                    out.push('\u{1}');
+                    out.push_str(&blen.to_string());
+                    out.push(':');
+                    out.push_str(&rt);
+                    out.push('\u{2}');
+                }
+                break;
+            }
+        }
+        if is_ruby {
+            continue;
+        }
+        let ch = view.text[i];
+        if ch == crate::text::IMG_PH || ch == crate::text::RULE_PH {
+            continue;
+        }
+        if ch == '\n' || ch == '\r' {
+            out.push(' ');
+        } else if ch != '\u{1}' && ch != '\u{2}' {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// 页脚全书页码：`x/y`，页数尚未统计出来时显示 `…`（旧版 page_label）。
 pub fn page_label(cur: Option<usize>, total: Option<usize>) -> String {
     match (cur, total) {
@@ -200,6 +249,9 @@ impl App {
         self.toc_press = None;
         self.toc_lp_done = false;
         self.drawer_scroll_to_current = true;
+        // 打开目录先亮 0.5 秒滚动条，让用户知道滑块存在；之后无活动再渐隐。
+        self.drawer_sb_t = self.time;
+        self.drawer_sb_last = self.toc_scroll;
         // 打开目录时收起面板 / 工具栏残留
         self.show_panel = false;
         self.bars_shown = false;
@@ -222,6 +274,8 @@ impl App {
         self.drawer_drag = None;
         self.toc_press = None;
         self.toc_lp_done = false;
+        self.drawer_del_menu = None;
+        self.drawer_lp_done = false;
     }
 
     /// 选中目录 tab（带 250ms 橡皮筋指示条动画）。
@@ -235,6 +289,8 @@ impl App {
             self.toc_scroll = 0.0;
             self.toc_press = None;
             self.toc_lp_done = false;
+            self.drawer_del_menu = None;
+            self.drawer_lp_done = false;
         }
     }
 }
@@ -284,6 +340,7 @@ impl App {
                 if self.sidebar_to <= 0.001 {
                     self.sidebar_t = 0.0;
                     self.drawer_drag = None;
+                    self.drawer_sb_drag = None;
                     // 收起动画彻底结束后再复位列表滚动量：动画过程中归零会让内容先跳回顶部。
                     self.toc_scroll = 0.0;
                 }
@@ -311,7 +368,7 @@ impl App {
         }
         // 提示条过期
         if let Some((_, t)) = &self.toast {
-            if now - *t > 1.9 {
+            if now - *t > self.toast_dur {
                 self.toast = None;
             }
         }
@@ -442,6 +499,25 @@ impl App {
         // 书架长按 300ms 拿起书格进入拖拽：移动后松手＝落位（换位 / 合并文件夹 / 放入文件夹），
         // 原地松手仍按旧行为进入编辑态。
         if !self.reading {
+            if !self.input.down {
+                self.shelf_ptr_inert = false;
+            }
+            // 按下后已明显移动（不再是长按）或已经抬手：清掉本次按压，避免松手后残留的
+            // shelf_press 在鼠标轻移触发重绘时误触发长按拖拽。
+            if self.shelf_press.is_some() {
+                if !self.input.down || self.input.active_moved {
+                    let edit_mode = (matches!(self.view, View::Shelf) && self.shelf_edit)
+                        || (matches!(self.view, View::Folder(_)) && self.folder_edit);
+                    if self.input.down && edit_mode {
+                        // 编辑态按下书格后画圈：没有拖拽/滚动，画面不变，本次按住期间
+                        // 不必再理会 CursorMoved 触发的重绘（否则高回报率鼠标把 CPU 打满）。
+                        self.shelf_ptr_inert = true;
+                    }
+                    self.shelf_press = None;
+                }
+            } else if !self.input.down {
+                self.shelf_ptr_inert = false;
+            }
             if let Some(pr) = self.shelf_press.clone() {
                 // 编辑态里也允许再次长按拖拽（菜单和拖动解耦，互不阻塞）
                 let on_shelf = matches!(self.view, View::Shelf) && self.shelf_tab == 0;
@@ -451,17 +527,16 @@ impl App {
                     self.shelf_lp_done = true;
                     self.shelf_press = None;
                     self.drag_slots.clear();
+                    self.shelf_edit_bg = None;
                     // 松手 / 拖动解耦：一到 300ms 立刻弹出操作菜单（编辑顶栏 + 选中当前项），
                     // 不等抬指；手指继续移动仍可拖拽排序 / 合并，松手落位后菜单自动收起。
+                    // 文件夹不可选中：长按文件夹只进入编辑态，不把文件夹记为选中项。
                     if on_shelf {
                         if !self.shelf_edit {
                             self.shelf_edit = true;
                             self.shelf_edit_at = now;
                             self.shelf_sel.clear();
-                            self.shelf_folder_sel = None;
-                            if let Some(fname) = &pr.folder {
-                                self.shelf_folder_sel = Some(fname.clone());
-                            } else if !pr.path.as_os_str().is_empty() {
+                            if pr.folder.is_none() && !pr.path.as_os_str().is_empty() {
                                 self.shelf_sel.insert(pr.path.clone());
                             }
                         }
@@ -469,7 +544,6 @@ impl App {
                         self.folder_edit = true;
                         self.folder_edit_at = now;
                         self.shelf_sel.clear();
-                        self.shelf_folder_sel = None;
                         if !pr.path.as_os_str().is_empty() {
                             self.shelf_sel.insert(pr.path.clone());
                         }
@@ -484,6 +558,7 @@ impl App {
                         off_y: (pr.pos.y - cell.y).clamp(0.0, cell.h.max(1.0)),
                         w: cell.w,
                         h: cell.h,
+                        lift: 0.0,
                         x: cell.x,
                         y: cell.y,
                         start_x: cell.x,
@@ -573,6 +648,10 @@ impl App {
         if (self.sidebar_t - if self.sidebar { 1.0 } else { 0.0 }).abs() > 0.002 || self.sidebar_anim || self.tab_ind_t0 >= 0.0 {
             return true;
         }
+        // 侧边栏滚动条：0.5 秒无活动后 0.2 秒渐隐期间需要连续帧
+        if self.sidebar && self.now() - self.drawer_sb_t < 0.8 {
+            return true;
+        }
         if self.turn.is_some() || self.exit_anim.is_some() || self.stretch_back.is_some() {
             return true;
         }
@@ -616,10 +695,11 @@ impl App {
             return true;
         }
         if let Some((_, t)) = &self.toast {
-            // 只在淡入（0~0.15s）和淡出（1.55~1.9s）阶段连续补帧；
-            // 中间 1.4s 完全不透明保持静止，不再 60fps 重绘整屏（由 about_to_wait 定时唤醒开始淡出）。
+            // 只在淡入（0~0.15s）和淡出末尾 0.35s 阶段连续补帧；
+            // 中间完全不透明保持静止，不再 60fps 重绘整屏（由 about_to_wait 定时唤醒开始淡出）。
             let e = self.time - *t;
-            if e < 0.15 || (e > 1.55 && e < 2.0) {
+            let fade_start = self.toast_dur - 0.35;
+            if e < 0.15 || (e > fade_start && e < self.toast_dur + 0.1) {
                 return true;
             }
         }
@@ -635,17 +715,39 @@ impl App {
                 return true;
             }
         }
+        // 按住输入框期间补帧：长按 0.45s 触发「全选 + 复制浮窗」需要持续帧推进计时。
+        if self.input.down && (self.time - self.input.press_time) < 0.55 {
+            let editing = self.folder_rename_focus || self.search_focus
+                || self.note_focus || self.slot_focus.is_some_and(|(_, f)| f);
+            if editing {
+                return true;
+            }
+        }
         if let Some(pr) = &self.shelf_press {
             if self.time - pr.t0 < 0.45 {
                 return true;
             }
+        }
+        // 侧边栏书签 / 笔记行按住期间补帧：长按 0.45s 弹出删除菜单需要帧推进计时。
+        if self.sidebar && self.input.down && (self.time - self.input.press_time) < 0.55 {
+            return true;
         }
         if let Some(pr) = &self.toc_press {
             if self.time - pr.t0 < 0.45 {
                 return true;
             }
         }
-        if self.shelf_drag.is_some() {
+        // 拖拽中不再无条件 60fps 空转：只在拿起动画、槽位挤出动画、或停在目标上计满 1 秒
+        // 切换意图这几件事需要连续帧；静止按住 / 画圈的指针移动由 CursorMoved 节流驱动重绘。
+        if let Some(d) = &self.shelf_drag {
+            if d.lift < 1.0
+                || self.drag_slots_anim
+                || (self.shelf_drag_dwell_key.is_some() && self.shelf_drag_dwell < 1.0)
+            {
+                return true;
+            }
+        }
+        if self.detail_anim {
             return true;
         }
         if let Some(imp) = &self.import {
@@ -745,7 +847,6 @@ impl App {
                 // 详情 → 导入页返回书架：清掉残留的勾选与操作顶栏状态。
                 self.shelf_edit = false;
                 self.shelf_sel.clear();
-                self.shelf_folder_sel = None;
                 self.folder_edit = false;
                 self.shelf_press = None;
                 self.shelf_drag = None;
@@ -778,6 +879,8 @@ impl App {
                 self.shelf_tap_guard = self.time + 0.38;
                 self.detail_swipe_on = false;
                 self.detail_swipe_dx = 0.0;
+                self.detail_anim = false;
+                self.detail_anim_target = None;
                 self.detail_bg = None;
             }
             View::MoveTo => {
@@ -867,6 +970,8 @@ impl App {
                 View::Folder(name) => self.draw_folder_page(ui, &st, &name),
             }
         }
+        self.draw_drawer_del_menu(ui, &st);
+        self.draw_text_sel_menu(ui, &st);
         self.draw_toast(ui, &st);
         // 桌面端无标题栏：画一条可见的细边框（四边/四角可拖动缩放；顶栏中间空白可拖窗，不加任何顶部移动条）
         #[cfg(not(target_os = "android"))]
@@ -877,6 +982,90 @@ impl App {
                 1.0,
                 Color::rgba(110, 110, 112, 150),
             );
+        }
+    }
+
+    /// 长按输入框默认全选并弹出「复制 / 全选」浮窗。`(x, y)` 为浮窗左上角（UI 点）。
+    pub fn open_text_sel(&mut self, text: Option<String>, x: f32, y: f32) {
+        if let Some(t) = text {
+            if !t.is_empty() {
+                self.text_sel_menu = Some((t, x, y, self.time));
+            }
+        }
+    }
+
+    /// 拖动选区柄后同步浮窗要复制的文本为当前选区；选区被清空时一并收起浮窗。
+    pub fn sync_text_sel(&mut self, selected: Option<String>) {
+        match selected {
+            Some(s) => {
+                if let Some((text, _, _, _)) = &mut self.text_sel_menu {
+                    *text = s;
+                }
+            }
+            None => self.text_sel_menu = None,
+        }
+    }
+
+    /// 绘制侧边栏书签 / 笔记行长按弹出的「删除」菜单，点外部收起。
+    fn draw_drawer_del_menu(&mut self, ui: &mut Ui, st: &Style) {
+        let _ = st;
+        let Some(menu) = self.drawer_del_menu.clone() else { return };
+        let (x, y, t0) = match &menu {
+            DrawerDelMenu::Mark { x, y, t0, .. } | DrawerDelMenu::Note { x, y, t0, .. } => (*x, *y, *t0),
+        };
+        let w = 92.0;
+        let h = 40.0;
+        let mx = x.clamp(8.0, (ui.w - w - 8.0).max(8.0));
+        let my = y.clamp(8.0, (ui.h - h - 8.0).max(8.0));
+        let r = Rect::new(mx, my, w, h);
+        let outside = ui.hit(wid("drawer_del_out", 0), Rect::new(0.0, 0.0, ui.w, ui.h));
+        ui.fill_round_rect(Rect::new(r.x + 2.0, r.y + 3.0, w, h), 8.0, Color::rgba(0, 0, 0, 48));
+        ui.fill_round_rect(r, 8.0, Color::white());
+        let del = ui.text_button(
+            wid("drawer_del_btn", 0),
+            r,
+            "删除",
+            Color::rgb(0xE8, 0x55, 0x4D),
+            Color::rgba(0, 0, 0, 10),
+            14.0,
+            false,
+        );
+        if del {
+            match menu {
+                DrawerDelMenu::Mark { key, ch, off, .. } => {
+                    self.marks.remove(&key, ch, off);
+                    self.toast("已删除书签");
+                }
+                DrawerDelMenu::Note { key, ch, start, end, .. } => {
+                    self.notes.remove(&key, ch, start, end);
+                    self.invalidate_canvas();
+                    self.toast("已删除笔记");
+                }
+            }
+            self.drawer_del_menu = None;
+            self.redraw();
+        } else if outside.clicked && self.time - t0 > 0.15 {
+            self.drawer_del_menu = None;
+        }
+    }
+
+    /// 绘制长按文字选区浮窗（仅「复制」），点外部收起。
+    fn draw_text_sel_menu(&mut self, ui: &mut Ui, st: &Style) {
+        let Some((text, x, y, t0)) = self.text_sel_menu.clone() else { return };
+        let w = 84.0;
+        let mx = x.clamp(8.0, (ui.w - w - 8.0).max(8.0));
+        let my = y.clamp(8.0, (ui.h - 40.0).max(8.0));
+        let menu = Rect::new(mx, my, w, 38.0);
+        let outside = ui.hit(wid("text_sel_out", 0), Rect::new(0.0, 0.0, ui.w, ui.h));
+        ui.fill_round_rect(Rect::new(menu.x + 2.0, menu.y + 3.0, menu.w, menu.h), 8.0, Color::rgba(0, 0, 0, 48));
+        ui.fill_round_rect(menu, 8.0, Color::white());
+        let copy = ui.text_button(wid("text_sel_copy", 0), menu, "复制", st.text, Color::rgba(0x65, 0xA7, 0xFF, 36), 14.0, false);
+        if copy {
+            self.clip_set(&text);
+            self.toast("已复制");
+            self.text_sel_menu = None;
+        } else if outside.clicked && self.time - t0 > 0.15 {
+            self.text_sel_menu = None;
         }
     }
 
@@ -955,15 +1144,16 @@ impl App {
             return;
         }
         if let Some((msg, t)) = self.toast.clone() {
+            let dur = self.toast_dur;
             let elapsed = self.time - t;
-            if elapsed > 1.9 {
+            if elapsed > dur {
                 self.toast = None;
                 return;
             }
             let a = if elapsed < 0.15 {
                 (elapsed / 0.15) as f32
-            } else if elapsed > 1.55 {
-                ((1.9 - elapsed) / 0.35).clamp(0.0, 1.0) as f32
+            } else if elapsed > dur - 0.35 {
+                ((dur - elapsed) / 0.35).clamp(0.0, 1.0) as f32
             } else {
                 1.0
             };
@@ -992,6 +1182,97 @@ impl App {
             *scroll -= inh.scroll;
         }
         *scroll = scroll.clamp(0.0, max);
+    }
+
+    /// 侧边栏列表滚动条：右侧一条细线轨道 + 半透明胶囊滑块。
+    /// 内容滚动或指针悬停在滑轨附近时出现，0.5 秒无活动后 0.2 秒渐隐；滑块可拖动。
+    /// 必须在列表内容（行 hit）之后调用：按压归属按「后画在上层」结算，
+    /// 滑块起手不会误触列表行。返回拖动产生的新滚动量。
+    pub(crate) fn drawer_scrollbar(
+        &mut self,
+        ui: &mut Ui,
+        body: Rect,
+        content_h: f32,
+        scroll: f32,
+        dark: bool,
+    ) -> Option<f32> {
+        let max = (content_h - body.h).max(0.0);
+        if max <= 0.5 {
+            self.drawer_sb_drag = None;
+            self.drawer_sb_last = scroll;
+            self.drawer_sb_band = None;
+            return None;
+        }
+        // 命中区比画出来的轨道宽：细线难按，按在滑轨附近就能拖。
+        let band = Rect::new(body.right() - 20.0, body.y, 26.0, body.h);
+        self.drawer_sb_band = Some(band);
+        let resp = ui.hit(wid("drawer_sb", 0), band);
+        let thumb_h = (body.h * body.h / content_h).clamp(36.0, body.h);
+        let travel = (body.h - thumb_h).max(1.0);
+
+        // 活动检测：内容滚动 / 指针在滑轨附近移动 / 拖动中才点亮并续期。
+        // 注意不能只看 resp.hover：指针静止停在滑轨附近时会每帧续期导致永不隐藏。
+        let moved = ui.input.move_delta.0.abs() + ui.input.move_delta.1.abs() > 0.01;
+        let scrolled = (scroll - self.drawer_sb_last).abs() > 0.5;
+        if scrolled || (resp.hover && moved) || self.drawer_sb_drag.is_some() {
+            self.drawer_sb_t = self.time;
+        }
+        self.drawer_sb_last = scroll;
+
+        let mut out = None;
+        if let Some(d) = &mut self.drawer_sb_drag {
+            // 拖动中：滑块顶部跟随指针（减去起手偏移），绝对定位覆盖 list_scroll 的增量滚动。
+            let ty = ui.input.ptr.y - d.grab_dy;
+            let t = ((ty - body.y) / travel).clamp(0.0, 1.0);
+            out = Some(t * max);
+            if !ui.input.down {
+                self.drawer_sb_drag = None;
+            }
+        } else if ui.input.press_started && band.contains(ui.input.press_pos) {
+            // 起手：按在滑块上记录偏移；按在滑轨其它位置则滑块中心直接跳到按压点。
+            let thumb_y0 = body.y + scroll.clamp(0.0, max) / max * travel;
+            let grab_dy = if ui.input.press_pos.y >= thumb_y0 - 6.0
+                && ui.input.press_pos.y <= thumb_y0 + thumb_h + 6.0
+            {
+                (ui.input.press_pos.y - thumb_y0).clamp(0.0, thumb_h)
+            } else {
+                thumb_h * 0.5
+            };
+            self.drawer_sb_drag = Some(DrawerSbDrag { grab_dy, body, content_h });
+            let t = ((ui.input.press_pos.y - grab_dy - body.y) / travel).clamp(0.0, 1.0);
+            out = Some(t * max);
+        }
+        let draw_scroll = out.unwrap_or(scroll);
+        if let Some(ns) = out {
+            self.drawer_sb_t = self.time;
+            self.drawer_sb_last = ns;
+        }
+
+        // 显示透明度：0.5 秒无活动后开始 0.2 秒渐隐；仅拖动中恒显（悬停静止也会随时间隐藏）。
+        let elapsed = self.time - self.drawer_sb_t;
+        let vis = if self.drawer_sb_drag.is_some() || elapsed <= 0.5 {
+            1.0
+        } else {
+            ((0.7 - elapsed) / 0.2).clamp(0.0, 1.0)
+        };
+        if vis <= 0.01 {
+            return out;
+        }
+        let (tr, tg, tb) = if dark { (0x6D, 0x7D, 0x85) } else { (0xA8, 0xA1, 0x8F) };
+        // 轨道：一条细线（日间米黄背景上稍加深，保证能看见）。
+        let tx = body.right() - 7.0;
+        ui.fill_rect(
+            Rect::new(tx - 1.0, body.y + 2.0, 2.0, (body.h - 4.0).max(1.0)),
+            Color::rgba(tr, tg, tb, (135.0 * vis) as u8),
+        );
+        // 滑块：胶囊微透明（约 95%），能隐约透出轨道线；CPU 混合面积很小，无性能影响。
+        let thumb_y = body.y + draw_scroll.clamp(0.0, max) / max * travel;
+        ui.fill_round_rect(
+            Rect::new(tx - 3.5, thumb_y, 7.0, thumb_h),
+            3.5,
+            Color::rgba(tr, tg, tb, (242.0 * vis) as u8),
+        );
+        out
     }
 
     /// 通用全屏页面底 + 滚动辅助。

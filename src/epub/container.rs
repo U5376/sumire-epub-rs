@@ -28,6 +28,10 @@ impl Archive {
         })
     }
 
+    pub fn names(&self) -> &[String] {
+        &self.names
+    }
+
     pub fn find(&self, name: &str) -> Option<String> {
         if self.names.iter().any(|n| n == name) {
             return Some(name.to_string());

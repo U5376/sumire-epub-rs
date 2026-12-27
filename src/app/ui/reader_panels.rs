@@ -246,6 +246,8 @@ fn collect_toc(book: &Book, nodes: &[TocNode], depth: usize, collapsed: &std::co
 struct DrawerLook {
     /// 条目正文 / 未选中 tab 文字。
     text: Color,
+    /// 目录未选中条目颜色：日间用纯黑（不跟正文一起变浅），夜间跟随主题前景色。
+    toc_text: Color,
     /// 章节名 / 日期（#666666 / 夜间弱化文字色）。
     meta: Color,
     /// 时间 / 次要提示（#999999）。
@@ -253,9 +255,178 @@ struct DrawerLook {
     /// 按压态 #17565656。
     press: Color,
     /// 强调色（日 #65A7FF / 夜 #B24997）。
+    #[allow(dead_code)]
     accent: Color,
     /// 10% 文字色发丝线。
     hairline: Color,
+    /// 是否深色主题（滚动条配色用）。
+    dark: bool,
+}
+
+/// 原文摘录里的一个排版单元：普通单字（`rt` 为空）或整段 ruby 底字 + 注音。
+#[derive(Clone)]
+struct RtSeg {
+    base: String,
+    rt: String,
+}
+
+/// 解析 `\x01底字数:注音\x02` 标记；返回单元列表与是否含 ruby。
+fn parse_quote_markup(s: &str) -> (Vec<RtSeg>, bool) {
+    let chars: Vec<char> = s.chars().collect();
+    let mut segs: Vec<RtSeg> = Vec::new();
+    let mut normal: Vec<char> = Vec::new();
+    let mut has_ruby = false;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\u{1}' {
+            let mut j = i + 1;
+            let mut spec = String::new();
+            while j < chars.len() && chars[j] != '\u{2}' {
+                spec.push(chars[j]);
+                j += 1;
+            }
+            if let Some((len_s, rt_s)) = spec.split_once(':') {
+                let len: usize = len_s.trim().parse().unwrap_or(0);
+                let rt = rt_s.to_string();
+                if len > 0 && !rt.is_empty() {
+                    let take = len.min(normal.len());
+                    let split_at = normal.len() - take;
+                    let head: String = normal.drain(..split_at).collect();
+                    for ch in head.chars() {
+                        segs.push(RtSeg { base: ch.to_string(), rt: String::new() });
+                    }
+                    let base: String = normal.drain(..).collect();
+                    if !base.is_empty() {
+                        has_ruby = true;
+                        segs.push(RtSeg { base, rt });
+                    }
+                }
+            }
+            i = if j < chars.len() { j + 1 } else { j };
+        } else {
+            normal.push(c);
+            i += 1;
+        }
+    }
+    for ch in normal {
+        segs.push(RtSeg { base: ch.to_string(), rt: String::new() });
+    }
+    (segs, has_ruby)
+}
+
+fn strip_ruby_markup(s: &str) -> String {
+    let chars: Vec<char> = s.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\u{1}' {
+            i += 1;
+            while i < chars.len() && chars[i] != '\u{2}' {
+                i += 1;
+            }
+            i = (i + 1).min(chars.len());
+        } else if chars[i] != '\u{2}' {
+            out.push(chars[i]);
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+fn rt_seg_w(ui: &Ui, s: &RtSeg, px: f32) -> f32 {
+    let bw = ui.text_w(&s.base, px, false);
+    if s.rt.is_empty() {
+        bw
+    } else {
+        bw.max(ui.text_w(&s.rt, px * 0.5, false))
+    }
+}
+
+/// 按 ruby 单元换行：首行宽度可单独扣除前缀（原文：/笔记：）宽度，最多 `max_lines` 行。
+fn wrap_rt_lines(ui: &Ui, segs: &[RtSeg], max_w_first: f32, max_w_rest: f32, px: f32, max_lines: usize) -> Vec<Vec<usize>> {
+    let mut lines: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut w = 0.0f32;
+    let mut limit = max_w_first;
+    for (i, s) in segs.iter().enumerate() {
+        let sw = rt_seg_w(ui, s, px);
+        if !cur.is_empty() && w + sw > limit + 0.5 {
+            lines.push(std::mem::take(&mut cur));
+            if lines.len() >= max_lines {
+                break;
+            }
+            w = 0.0;
+            limit = max_w_rest;
+        }
+        cur.push(i);
+        w += sw;
+    }
+    if !cur.is_empty() && lines.len() < max_lines {
+        lines.push(cur);
+    }
+    lines
+}
+
+/// 逐行绘制 ruby 文本：注音小字画在底字上方；`x_first` 为首行起点（让出前缀宽度）。
+#[allow(clippy::too_many_arguments)]
+fn draw_rt_lines(
+    ui: &mut Ui,
+    segs: &[RtSeg],
+    lines: &[Vec<usize>],
+    x: f32,
+    x_first: f32,
+    cy: f32,
+    line_h: f32,
+    px: f32,
+    color: Color,
+    rt_color: Color,
+) {
+    let rt_px = (px * 0.5).max(7.0);
+    for (li, line) in lines.iter().enumerate() {
+        let mut cx = if li == 0 { x_first } else { x };
+        let y = cy + li as f32 * line_h;
+        let mut k = 0usize;
+        while k < line.len() {
+            let s = &segs[line[k]];
+            if s.rt.is_empty() {
+                // 连续普通字符合并成一段整串绘制，保持与普通正文相同的字形/字重观感。
+                let mut run = String::new();
+                while k < line.len() && segs[line[k]].rt.is_empty() {
+                    run.push_str(&segs[line[k]].base);
+                    k += 1;
+                }
+                let rw = ui.text_w(&run, px, false);
+                ui.text_left(&run, cx, y, px, color, false);
+                cx += rw;
+            } else {
+                let bw = ui.text_w(&s.base, px, false);
+                let sw = rt_seg_w(ui, s, px);
+                let bx = cx + (sw - bw) * 0.5;
+                if !s.base.is_empty() {
+                    ui.text_left(&s.base, bx, y, px, color, false);
+                }
+                let rw = ui.text_w(&s.rt, rt_px, false);
+                let rx = cx + (sw - rw) * 0.5;
+                ui.text_left(&s.rt, rx, y - px * 0.62, rt_px, rt_color, false);
+                cx += sw;
+                k += 1;
+            }
+        }
+    }
+}
+
+/// 列表行命中裁切到内容区：滚动后第一行会伸到顶部页签栏下面，
+/// 不裁切的话点「目录/书签/划线」页签会被这一行的点击/长按抢走。
+fn clipped_row_hit(ui: &mut Ui, id: u64, body: Rect, y: f32, h: f32) -> crate::ui::Response {
+    let y0 = y.max(body.y);
+    let y1 = (y + h).min(body.bottom());
+    if y1 <= y0 {
+        return crate::ui::Response::default();
+    }
+    ui.hit(id, Rect::new(body.x, y0, body.w, y1 - y0))
 }
 
 /// 侧边目录抽屉的背景：沿用主题背景（纯色 + 主题底图，和阅读页同一张底图对齐）。
@@ -1526,29 +1697,48 @@ impl App {
         let accent = Color::rgb(th.accent[0], th.accent[1], th.accent[2]);
         let night = th.night;
         let hairline = Color::rgba(th.fg[0], th.fg[1], th.fg[2], 26); // 10% 文字色
-        let item_text = if night { fg_c } else { Color::rgb(0x58, 0x58, 0x58) };
+        // 所有抽屉文字都从主题主色（页面正文色 `th.fg`）派生：
+        // 正文用主色原色（不再硬编码 #000/#585858），次要文字用主色半透明；
+        // 这样浅色主题、纸纹底图主题、深底日间主题（苍劲/海蓝）都能保持正确对比与一致观感。
+        let item_text = fg_c;
+        let toc_text = fg_c;
         let press_c = Color::rgba(0x56, 0x56, 0x56, 0x17); // color_chap_select #17565656
-        let meta_c = if night { Color::rgba(th.fg[0], th.fg[1], th.fg[2], 170) } else { Color::rgb(0x66, 0x66, 0x66) };
-        let hint_c = if night { Color::rgba(th.fg[0], th.fg[1], th.fg[2], 130) } else { Color::rgb(0x99, 0x99, 0x99) };
+        let meta_c = if night {
+            Color::rgba(th.fg[0], th.fg[1], th.fg[2], 170)
+        } else {
+            Color::rgba(th.fg[0], th.fg[1], th.fg[2], 200)
+        };
+        let hint_c = if night {
+            Color::rgba(th.fg[0], th.fg[1], th.fg[2], 130)
+        } else {
+            Color::rgba(th.fg[0], th.fg[1], th.fg[2], 165)
+        };
 
         // ---- 1:1 跟手拖拽（AbsGestureWindow：|dx|>slop 且 |dy/dx|<0.8；left clamp 在 [-panelW, 0]）----
         let (pstart, ptr, down, press_pos, now) = {
             let i: &crate::ui::Input = ui.input;
             (i.press_started, i.ptr, i.down, i.press_pos, self.time)
         };
-        if pstart && self.sidebar_t > 0.002 && self.drawer_drag.is_none() {
+        // 滑轨命中带：在这里按下是拖滑块，不启动左右收起手势（用上一帧真实命中带）。
+        let on_scrollbar = self.drawer_sb_band.is_some_and(|b| b.contains(press_pos));
+        if pstart && !on_scrollbar && self.sidebar_t > 0.002 && self.drawer_drag.is_none() {
             self.drawer_drag = Some((press_pos.x, press_pos.y, self.sidebar_t, now));
             self.drawer_dragging = false;
         }
         if let Some((x0, y0, t0, time0)) = self.drawer_drag {
             let dx = ptr.x - x0;
             let dy = ptr.y - y0;
-            let horiz = dx.abs() > 8.0 && dy.abs() < dx.abs() * 0.8;
+            // 加大触发收起的横向阈值：向左累计拖过一大段距离才启动收起手势，
+            // 阈值之前抽屉纹丝不动；触发后的跟手速率与松手判定保持原样。
+            const TRIGGER: f32 = 60.0;
+            let horiz = (-dx) >= TRIGGER && dy.abs() < dx.abs() * 0.6;
             if down {
                 if horiz || self.drawer_dragging {
                     self.drawer_dragging = true;
                     self.sidebar_anim = false;
-                    self.sidebar_t = (t0 + dx / dw).clamp(0.0, 1.0);
+                    // 补偿触发前那段位移，使启动瞬间 sidebar_t 仍等于 t0（不跳变/不闪烁），
+                    // 之后仍按原速率 dx/dw 1:1 跟手。
+                    self.sidebar_t = (t0 + (dx + TRIGGER) / dw).clamp(0.0, 1.0);
                 }
             } else {
                 self.drawer_drag = None;
@@ -1696,9 +1886,9 @@ impl App {
         let body = Rect::new(x, body_top, dw, (h - body_top - export_h).max(1.0));
         ui.push_clip(body);
         match cur {
-            0 => self.draw_marks_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, press: press_c, accent, hairline }),
-            1 => self.draw_notes_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, press: press_c, accent, hairline }),
-            _ => self.draw_toc_list(ui, st, body, &DrawerLook { text: item_text, meta: meta_c, hint: hint_c, press: press_c, accent, hairline }),
+            0 => self.draw_marks_list(ui, st, body, &DrawerLook { text: item_text, toc_text, meta: meta_c, hint: hint_c, press: press_c, accent, hairline, dark: th.dark }),
+            1 => self.draw_notes_list(ui, st, body, &DrawerLook { text: item_text, toc_text, meta: meta_c, hint: hint_c, press: press_c, accent, hairline, dark: th.dark }),
+            _ => self.draw_toc_list(ui, st, body, &DrawerLook { text: item_text, toc_text, meta: meta_c, hint: hint_c, press: press_c, accent, hairline, dark: th.dark }),
         }
         ui.pop_clip();
         self.drawer_scroll_to_current = false;
@@ -1715,12 +1905,14 @@ impl App {
             let lbl = "导出全部笔记";
             let lw = ui.text_w(lbl, 14.0, false);
             let icx = er.cx() - lw * 0.5 - 14.0;
+            // 导出条日间 / 夜间统一沿用目录当前项 / 选中页签的暖红 DRAWER_SELECTED。
+            let ex_col = DRAWER_SELECTED;
             // 导出图标：方框 + 向下箭头
-            ui.stroke_round_rect(Rect::new(icx - 6.0, er.cy() - 5.0, 12.0, 12.0), 2.0, 1.5, accent);
-            ui.line(icx, er.cy() - 2.5, icx, er.cy() + 2.0, 1.5, accent);
-            ui.line(icx - 3.0, er.cy() - 0.5, icx, er.cy() + 2.5, 1.5, accent);
-            ui.line(icx + 3.0, er.cy() - 0.5, icx, er.cy() + 2.5, 1.5, accent);
-            ui.text_left(lbl, icx + 10.0, er.cy(), 14.0, accent, false);
+            ui.stroke_round_rect(Rect::new(icx - 6.0, er.cy() - 5.0, 12.0, 12.0), 2.0, 1.5, ex_col);
+            ui.line(icx, er.cy() - 2.5, icx, er.cy() + 2.0, 1.5, ex_col);
+            ui.line(icx - 3.0, er.cy() - 0.5, icx, er.cy() + 2.5, 1.5, ex_col);
+            ui.line(icx + 3.0, er.cy() - 0.5, icx, er.cy() + 2.5, 1.5, ex_col);
+            ui.text_left(lbl, icx + 10.0, er.cy(), 14.0, ex_col, false);
             if resp.clicked {
                 self.export_notes(&title);
             }
@@ -1741,11 +1933,15 @@ impl App {
                 Some(r) => chapter_name(r, h.chapter),
                 None => format!("第 {} 章", h.chapter + 1),
             };
-            let text = match self.reader.as_ref() {
-                Some(r) if h.chapter == r.chapter && h.end <= r.view.text.len() && h.end > h.start => {
-                    r.view.text[h.start..h.end].iter().collect::<String>().replace('\n', " ")
+            let text = if !h.quote.trim().is_empty() {
+                strip_ruby_markup(&h.quote).replace('\n', " ")
+            } else {
+                match self.reader.as_ref() {
+                    Some(r) if h.chapter == r.chapter && h.end <= r.view.text.len() && h.end > h.start => {
+                        strip_ruby_markup(&super::super::quote_markup(&r.view, h.start, h.end)).replace('\n', " ")
+                    }
+                    _ => String::new(),
                 }
-                _ => String::new(),
             };
             out.push_str(&format!("[{chn}] {}", h.date));
             out.push('\n');
@@ -1867,15 +2063,15 @@ impl App {
                 continue;
             }
             let rr = Rect::new(body.x, y, body.w, row_h);
-            let resp = ui.hit(wid("toc_row", i as i64), rr);
+            let resp = clipped_row_hit(ui, wid("toc_row", i as i64), body, y, row_h);
             let on = active_i == Some(i);
             if resp.down {
                 ui.fill_rect(rr, lk.press);
             }
             let indent = row.depth as f32 * 20.0;
-            // 折叠后隐藏了当前章条目的情况不标选中色（由 toc_active_index 返回 None 处理），
-            // 其余当前条目仍用选中色。
-            let col = if on { DRAWER_SELECTED } else { lk.text };
+            // 折叠后隐藏了当前章条目的情况不标选中色（由 toc_active_index 返回 None 处理）；
+            // 选中章仍用目录强调色，未选中用目录条目色（日间纯黑）。
+            let col = if on { DRAWER_SELECTED } else { lk.toc_text };
             let tx = rr.x + indent + 20.0;
             // 有子项的行右侧预留箭头位，箭头单独画、不拼进标题文本（避免影响换行位置）。
             let mark_reserve = if row.has_kids { 22.0 } else { 0.0 };
@@ -1982,6 +2178,10 @@ impl App {
                     self.after_page_change();
                 }
             }
+        }
+        // 滚动条（最后画：细线轨道 + 半透明胶囊，0.5 秒后 0.2 秒渐隐，可拖动）
+        if let Some(ns) = self.drawer_scrollbar(ui, body, content_h, self.toc_scroll, lk.dark) {
+            self.toc_scroll = ns;
         }
     }
 
@@ -2144,20 +2344,21 @@ impl App {
             Self::drawer_empty(ui, body, 39.5, 49.0, "本书暂时没有书签信息", 0, lk.hairline.mix(lk.text, 0.25), lk.hint);
             return;
         }
-        // 每行预排版：标题（原文摘录或书签文案，最多 2 行）+ 底部左侧「第 N 页 · xx.x%」（拿不到页码时退回章节名）
+        if ui.input.press_started {
+            self.drawer_lp_done = false;
+        }
+        let lp_done = self.drawer_lp_done;
+        // 每行预排版：标题（章节标题，最多 2 行；纯黑）+ 底部左侧「第 N 页 · xx.x%」+ 右下时间
         let pad = 20.0;
         let mut rows: Vec<(usize, usize, Vec<String>, String, String, f32)> = Vec::new();
         let mut total = 0.0f32;
         for (ch, off, date, label) in &items {
-            let mut excerpt = String::new();
-            if let Some(r) = self.reader.as_ref() {
-                if *ch == r.chapter && *off < r.view.text.len() {
-                    let end = (*off + 64).min(r.view.text.len());
-                    let s: String = r.view.text[*off..end].iter().collect();
-                    excerpt = s.split_whitespace().collect::<Vec<_>>().join(" ");
-                }
-            }
-            let title = if excerpt.is_empty() { label.clone() } else { excerpt };
+            let title = self
+                .reader
+                .as_ref()
+                .map(|r| chapter_name(r, *ch))
+                .filter(|t| !t.trim().is_empty())
+                .unwrap_or_else(|| label.clone());
             let mut tl = ui.wrap_text(&title, body.w - pad * 2.0 - 22.0, 13.0, false);
             if tl.len() > 2 {
                 tl.truncate(2);
@@ -2193,7 +2394,6 @@ impl App {
         { let mut __sc = self.toc_scroll; self.list_scroll(ui, body, content_h, &mut __sc); self.toc_scroll = __sc; }
         let y0 = body.y - self.toc_scroll;
         let mut jump: Option<(usize, usize)> = None;
-        let mut del: Option<(usize, usize)> = None;
         let mut y = y0;
         for (i, (ch, off, tl, bottom, date, hgt)) in rows.iter().enumerate() {
             if y + *hgt < body.y {
@@ -2204,39 +2404,44 @@ impl App {
                 break;
             }
             let rr = Rect::new(body.x, y, body.w, *hgt);
-            let resp = ui.hit(wid("mk_row", i as i64), rr);
+            let resp = clipped_row_hit(ui, wid("mk_row", i as i64), body, y, *hgt);
             if resp.down {
                 ui.fill_rect(rr, lk.press);
+            }
+            // 长按 0.45s 弹出「删除」菜单（不再画易误触的 × 按钮）。
+            if resp.down && !lp_done && !ui.input.active_moved && (ui.input.time - ui.input.press_time_ui) >= 0.45 {
+                self.drawer_lp_done = true;
+                self.drawer_del_menu = Some(crate::app::DrawerDelMenu::Mark {
+                    key: key.clone(),
+                    ch: *ch,
+                    off: *off,
+                    x: rr.right() - 112.0,
+                    y: rr.bottom() - 4.0,
+                    t0: self.time,
+                });
+                self.redraw();
             }
             let mut ty = y + 13.0 + 9.0;
             for l in tl {
                 ui.text_left(l, rr.x + pad, ty, 13.0, lk.text, false);
                 ty += 18.0;
             }
-            let chs = ui.fit_text(bottom, rr.w - pad * 2.0 - 126.0, 13.0, false);
+            let chs = ui.fit_text(bottom, rr.w - pad * 2.0 - 166.0, 13.0, false);
             ui.text_left(&chs, rr.x + pad, y + *hgt - 13.0 - 9.0, 13.0, lk.meta, false);
             if !date.is_empty() {
-                ui.text_right(date, rr.right() - pad - 28.0, y + *hgt - 13.0 - 9.0, 13.0, lk.meta, false);
+                ui.text_right(date, rr.right() - pad, y + *hgt - 13.0 - 9.0, 13.0, lk.hint, false);
             }
-            // 删除按钮：右上角小 ×（参考阅读器无此按钮，保留以防误加后无法撤销）
-            let dr = Rect::new(rr.right() - 40.0, y + 6.0, 28.0, 28.0);
-            let dresp = ui.hit(wid("mk_del", i as i64), dr);
-            let dc = if dresp.hover { lk.accent } else { lk.hint };
-            ui.line(dr.cx() - 4.5, dr.cy() - 4.5, dr.cx() + 4.5, dr.cy() + 4.5, 1.6, dc);
-            ui.line(dr.cx() + 4.5, dr.cy() - 4.5, dr.cx() - 4.5, dr.cy() + 4.5, 1.6, dc);
-            if dresp.clicked {
-                del = Some((*ch, *off));
-            } else if resp.clicked {
+            if resp.clicked && !lp_done {
                 jump = Some((*ch, *off));
             }
             // 1px #EEEEEE 分隔线，左右缩进 15dp
             ui.fill_rect(Rect::new(rr.x + 15.0, rr.bottom() - 0.5, (rr.w - 30.0).max(1.0), 1.0), lk.hairline);
             y += *hgt;
         }
-        if let Some((ch, off)) = del {
-            self.marks.remove(&key, ch, off);
-            self.toast("已删除书签");
-        } else if let Some((ch, off)) = jump {
+        if ui.input.released {
+            self.drawer_lp_done = false;
+        }
+        if let Some((ch, off)) = jump {
             let ready = self.reader.as_ref().is_some_and(|r| r.chapter_jump_ready(ch));
             if !ready && self.start_async_chapter_jump(ch, "", Some(off), String::new()) {
                 self.drawer_close(0.0);
@@ -2248,10 +2453,13 @@ impl App {
                 self.after_page_change();
             }
         }
+        if let Some(ns) = self.drawer_scrollbar(ui, body, content_h, self.toc_scroll, lk.dark) {
+            self.toc_scroll = ns;
+        }
     }
 
-    /// 笔记列表：第一行彩色圆点 6dp + 章节名 13sp #666666 + 右侧时间 13sp #999；
-    /// 第二段「原文：」14sp 正文色；第三段「笔记：」14sp；1px #EEEEEE 分隔线缩进 15dp。
+    /// 笔记列表：章节名 / 时间 / 标签用较深副色；原文与笔记正文纯黑（日间），原文支持 ruby 显示；
+    /// 删除改为长按弹出菜单，不再画垃圾桶按钮。
     fn draw_notes_list(&mut self, ui: &mut Ui, _st: &Style, body: Rect, lk: &DrawerLook) {
         let key = self.cur_key.clone();
         let Some(r) = self.reader.as_ref() else { return };
@@ -2261,47 +2469,78 @@ impl App {
             Self::drawer_empty(ui, body, 53.0, 51.5, "暂无笔记，阅读时长按文字添加", 1, lk.hairline.mix(lk.text, 0.25), lk.hint);
             return;
         }
+        if ui.input.press_started {
+            self.drawer_lp_done = false;
+        }
+        let lp_done = self.drawer_lp_done;
         let pad = 20.0;
         let line_h = 19.0;
+        let pfx_orig = "原文：";
+        let pfx_note = "笔记：";
+        let pfx_orig_w = ui.text_w(pfx_orig, 14.0, false);
+        let pfx_note_w = ui.text_w(pfx_note, 14.0, false);
         struct NRow {
             h: crate::settings::Highlight,
             chn: String,
-            orig: Vec<String>,
+            orig_segs: Vec<RtSeg>,
+            orig_lines: Vec<Vec<usize>>,
+            orig_ruby: bool,
+            orig_lh: f32,
             note: Vec<String>,
             hgt: f32,
         }
         let mut rows: Vec<NRow> = Vec::new();
         let mut total = 0.0f32;
         let text_w = body.w - pad * 2.0 - 30.0;
+        let mut pending_quotes: Vec<(usize, usize, usize, String)> = Vec::new();
         for h in &items {
             let chn = chapter_name(r, h.chapter);
-            let raw = if h.chapter == r.chapter && h.end <= r.view.text.len() && h.end > h.start {
-                r.view.text[h.start..h.end].iter().collect::<String>().replace('\n', " ")
+            // 原文优先用笔记本地保存的摘录（章节未预载也能显示）；
+            // 旧记录没有 quote 时按需从书源取出并回填保存。
+            let raw_markup = if !h.quote.trim().is_empty() {
+                h.quote.trim().replace('\n', " ")
             } else {
-                String::new()
+                let m = r.snippet_markup(h.chapter, h.start, h.end);
+                if !m.trim().is_empty() {
+                    pending_quotes.push((h.chapter, h.start, h.end, m.clone()));
+                }
+                m
             };
-            let orig_s = format!("原文：{}", raw.trim());
-            let mut orig = ui.wrap_text(&orig_s, text_w, 14.0, false);
-            if orig.len() > 3 {
-                orig.truncate(3);
+            let (orig_segs, orig_ruby) = parse_quote_markup(&raw_markup);
+            let orig_lh = if orig_ruby { 21.0 } else { line_h };
+            let mut orig_lines = wrap_rt_lines(ui, &orig_segs, (text_w - pfx_orig_w).max(20.0), text_w, 14.0, 3);
+            if orig_lines.is_empty() {
+                orig_lines.push(Vec::new());
             }
             let mut note: Vec<String> = Vec::new();
             if !h.note.trim().is_empty() {
-                let ns = format!("笔记：{}", h.note.trim().replace('\n', " "));
-                note = ui.wrap_text(&ns, text_w, 14.0, false);
+                let body_note = h.note.trim().replace('\n', " ");
+                note = ui.wrap_text(&body_note, (text_w - pfx_note_w).max(20.0), 14.0, false);
                 if note.len() > 3 {
                     note.truncate(3);
                 }
             }
-            let hgt = 12.0 + 18.0 + 4.0 + orig.len() as f32 * line_h + 4.0 + note.len() as f32 * line_h + 10.0;
-            rows.push(NRow { h: h.clone(), chn, orig, note, hgt });
+            let ruby_extra = if orig_ruby { 4.0 } else { 0.0 };
+            let hgt = 12.0 + 18.0 + 4.0 + ruby_extra + orig_lines.len() as f32 * orig_lh + 4.0 + note.len() as f32 * line_h + 10.0;
+            rows.push(NRow {
+                h: h.clone(),
+                chn,
+                orig_segs,
+                orig_lines,
+                orig_ruby,
+                orig_lh,
+                note,
+                hgt,
+            });
             total += hgt;
+        }
+        if !pending_quotes.is_empty() {
+            self.notes.backfill_quotes(&key, &pending_quotes);
         }
         let content_h = total + 8.0;
         { let mut __sc = self.toc_scroll; self.list_scroll(ui, body, content_h, &mut __sc); self.toc_scroll = __sc; }
         let y0 = body.y - self.toc_scroll;
         let mut jump: Option<(usize, usize)> = None;
-        let mut del: Option<(usize, usize, usize)> = None;
         let mut y = y0;
         for (i, row) in rows.iter().enumerate() {
             if y + row.hgt < body.y {
@@ -2312,9 +2551,23 @@ impl App {
                 break;
             }
             let rr = Rect::new(body.x, y, body.w, row.hgt);
-            let resp = ui.hit(wid("nt_row", i as i64), rr);
+            let resp = clipped_row_hit(ui, wid("nt_row", i as i64), body, y, row.hgt);
             if resp.down {
                 ui.fill_rect(rr, lk.press);
+            }
+            // 长按 0.45s 弹出「删除」菜单
+            if resp.down && !lp_done && !ui.input.active_moved && (ui.input.time - ui.input.press_time_ui) >= 0.45 {
+                self.drawer_lp_done = true;
+                self.drawer_del_menu = Some(crate::app::DrawerDelMenu::Note {
+                    key: key.clone(),
+                    ch: row.h.chapter,
+                    start: row.h.start,
+                    end: row.h.end,
+                    x: rr.right() - 112.0,
+                    y: rr.bottom() - 4.0,
+                    t0: self.time,
+                });
+                self.redraw();
             }
             // 第一行：圆点 + 章节名 + 右侧时间
             let dot = hl_color(row.h.color);
@@ -2322,42 +2575,45 @@ impl App {
             let chs = ui.fit_text(&row.chn, text_w - 90.0, 13.0, false);
             ui.text_left(&chs, rr.x + pad + 12.0, y + 12.0 + 9.0, 13.0, lk.meta, false);
             if !row.h.date.is_empty() {
-                // 时间左移让出右侧删除图标的位置，避免重叠
-                ui.text_right(&row.h.date, rr.right() - pad - 30.0, y + 12.0 + 9.0, 13.0, lk.hint, false);
+                ui.text_right(&row.h.date, rr.right() - pad, y + 12.0 + 9.0, 13.0, lk.hint, false);
             }
-            // 第二段：原文
-            let mut ty = y + 12.0 + 18.0 + 4.0 + 9.0;
-            for l in &row.orig {
-                ui.text_left(l, rr.x + pad, ty, 14.0, lk.text, false);
-                ty += line_h;
-            }
-            // 第三段：笔记
+            // 第二段：原文（前缀浅色，正文纯黑，ruby 注音显示在底字上方）
+            let ruby_extra = if row.orig_ruby { 4.0 } else { 0.0 };
+            let ty0 = y + 12.0 + 18.0 + 4.0 + 9.0 + ruby_extra;
+            ui.text_left(pfx_orig, rr.x + pad, ty0, 14.0, lk.meta, false);
+            draw_rt_lines(
+                ui,
+                &row.orig_segs,
+                &row.orig_lines,
+                rr.x + pad,
+                rr.x + pad + pfx_orig_w,
+                ty0,
+                row.orig_lh,
+                14.0,
+                lk.text,
+                lk.hint,
+            );
+            let mut ty = ty0 + row.orig_lines.len() as f32 * row.orig_lh;
+            // 第三段：笔记（前缀浅色，正文纯黑）
             if !row.note.is_empty() {
                 ty += 4.0;
-                for l in &row.note {
-                    ui.text_left(l, rr.x + pad, ty, 14.0, lk.text, false);
+                ui.text_left(pfx_note, rr.x + pad, ty, 14.0, lk.meta, false);
+                for (k, l) in row.note.iter().enumerate() {
+                    let lx = if k == 0 { rr.x + pad + pfx_note_w } else { rr.x + pad };
+                    ui.text_left(l, lx, ty, 14.0, lk.text, false);
                     ty += line_h;
                 }
             }
-            // 删除按钮：最右侧小垃圾桶（紧贴行尾，位于时间右边）
-            let dr = Rect::new(rr.right() - 38.0, y + 4.0, 28.0, 28.0);
-            let dresp = ui.hit(wid("nt_del", i as i64), dr);
-            let dc = if dresp.hover { lk.accent } else { lk.hint };
-            ui.stroke_round_rect(Rect::new(dr.cx() - 4.0, dr.cy() - 4.0, 8.0, 10.0), 1.5, 1.5, dc);
-            ui.line(dr.cx() - 5.5, dr.cy() - 4.0, dr.cx() + 5.5, dr.cy() - 4.0, 1.5, dc);
-            if dresp.clicked {
-                del = Some((row.h.chapter, row.h.start, row.h.end));
-            } else if resp.clicked {
+            if resp.clicked && !lp_done {
                 jump = Some((row.h.chapter, row.h.start));
             }
             ui.fill_rect(Rect::new(rr.x + 15.0, rr.bottom() - 0.5, (rr.w - 30.0).max(1.0), 1.0), lk.hairline);
             y += row.hgt;
         }
-        if let Some((ch, a, b)) = del {
-            self.notes.remove(&key, ch, a, b);
-            self.invalidate_canvas();
-            self.toast("已删除笔记");
-        } else if let Some((ch, off)) = jump {
+        if ui.input.released {
+            self.drawer_lp_done = false;
+        }
+        if let Some((ch, off)) = jump {
             let ready = self.reader.as_ref().is_some_and(|r| r.chapter_jump_ready(ch));
             if !ready && self.start_async_chapter_jump(ch, "", Some(off), String::new()) {
                 self.drawer_close(0.0);
@@ -2368,6 +2624,9 @@ impl App {
                 self.drawer_close(0.0);
                 self.after_page_change();
             }
+        }
+        if let Some(ns) = self.drawer_scrollbar(ui, body, content_h, self.toc_scroll, lk.dark) {
+            self.toc_scroll = ns;
         }
     }
 
@@ -2389,9 +2648,15 @@ impl App {
         }
         let mut inp_r = Rect::new(48.0, 9.0, (w - 48.0 - 66.0).max(60.0), 38.0);
         let before = self.search_edit.buf.clone();
-        let clicked = ui.text_input(wid("srch_input", 0), inp_r, &mut self.search_edit, "搜索本章内容", self.search_focus, st, 15.0);
+        let (clicked, long_pressed) = ui.text_input_ex(wid("srch_input", 0), inp_r, &mut self.search_edit, "搜索本章内容", self.search_focus, st, 15.0);
         if clicked {
             self.search_focus = true;
+        }
+        if long_pressed {
+            self.search_edit.select_all();
+            let (px, py) = (inp_r.x, bar_h + 4.0);
+            let sel = self.search_edit.selected_text();
+            self.open_text_sel(sel, px, py);
         }
         // 清除按钮（输入框内右侧）
         if !self.search_edit.buf.is_empty() {
@@ -2408,6 +2673,8 @@ impl App {
             // 输入法焦点跟着输入框走
             self.ime_want = Some(Pos { x: inp_r.x + 12.0, y: bar_h });
             let changed = self.search_edit.handle(&ui.input.keys, &ui.input.text, false);
+            let sel = self.search_edit.selected_text();
+            self.sync_text_sel(sel);
             if changed || self.search_edit.buf != before {
                 self.search_q = self.search_edit.buf.clone();
                 self.search_dirty = true;
@@ -2507,6 +2774,11 @@ impl App {
             if resp.clicked {
                 jump = Some(i);
             }
+        }
+        // 滚动条：深色判定按面板文字亮度（自定义深色主题也能取到正确配色）
+        let dark = (st.text.r() as u32 + st.text.g() as u32 + st.text.b() as u32) < 384;
+        if let Some(ns) = self.drawer_scrollbar(ui, body, content_h, self.search_scroll, dark) {
+            self.search_scroll = ns;
         }
         ui.pop_clip();
         if let Some(i) = jump {

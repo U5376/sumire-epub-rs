@@ -350,6 +350,21 @@ impl Reader {
         self.title_at(self.chapter)
     }
 
+    /// 任意章节的原文摘录（含 ruby 标记）：当前章直接用视图，其它章按需构建视图。
+    /// 旧笔记没有本地 quote 时补齐显示，显示后再持久化回去。
+    pub fn snippet_markup(&self, chapter: usize, a: usize, b: usize) -> String {
+        if chapter == self.chapter {
+            return crate::app::ui::quote_markup(&self.view, a, b);
+        }
+        let Some(source) = self.book.chapter_source(chapter) else {
+            return String::new();
+        };
+        let css = text::css::inline_css(&source);
+        let sheet = text::css::StyleSheet::parse(&css);
+        let view = text::build_reader_view_with_indent(&source, &sheet, self.indent);
+        crate::app::ui::quote_markup(&view, a, b)
+    }
+
     /// 指定章节的标题（书签/笔记列按章节取标题，取不到时为空）。
     pub fn title_at(&self, chapter: usize) -> &str {
         self.book

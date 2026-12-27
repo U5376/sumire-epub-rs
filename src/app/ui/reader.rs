@@ -2721,7 +2721,13 @@ fn draw_page_text(&mut self, ui: &mut Ui, th: &Theme) {
             }
             let text: String = n.text.buf.clone();
             if let Some((a, b)) = self.preview_span(ch, &n) {
-                if self.notes.add(&key, ch, a, b, text, n.color, n.style) {
+                let quote = self
+                    .reader
+                    .as_ref()
+                    .filter(|r| r.chapter == ch)
+                    .map(|r| super::quote_markup(&r.view, a, b))
+                    .unwrap_or_default();
+                if self.notes.add(&key, ch, a, b, text, n.color, n.style, quote) {
                     self.settings.hl_color = n.color;
                     self.settings.hl_style = n.style;
                     self.queue_settings_save();

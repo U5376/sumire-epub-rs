@@ -19,6 +19,9 @@ pub const H_END: char = '\u{14}';
 pub const IMG_MARK: char = '\u{15}';
 pub const PARA_MARK: char = '\u{16}';
 pub const BR_MARK: char = '\u{17}';
+/// 块级标签（div/table/html/head/body…）闭合产生的断行：与真实 `<br>` 区分，
+/// 章首（尚无正文）时忽略，不产生前导空行。
+pub const BR_BLOCK_MARK: char = '\u{11}';
 pub const HR_MARK: char = '\u{18}';
 pub const SOFT_BREAK: char = '\u{19}';
 
@@ -748,5 +751,39 @@ mod tests {
         assert_eq!(v.links.len(), 1, "links={:?}", v.links);
         assert_eq!(v.links[0].2, "ch2.xhtml");
         assert_eq!(v.noterefs.len(), 1, "noterefs={:?}", v.noterefs);
+    }
+
+    /// 多组 `<br>` 换行语义：br 数 = 换行数（HTML），章首空段留白不被吞，
+    /// head/body 等块级闭合标记不产生前导空行。
+    #[test]
+    fn br_multiline_semantics() {
+        let cases: Vec<(String, usize)> = vec![
+            // 段内 3 个 br = 3 次换行（2 个空行）；各种写法（/ 空格 属性 大写 无斜杠）等价
+            (r#"<html><body><p>a<br/><br/><br/>b</p></body></html>"#.into(), 3),
+            (r#"<html><body><p>a<br />
+<br />
+<br />
+b</p></body></html>"#.into(), 3),
+            (r#"<html><body><p>a<br class="x"/><br class="x"/><br class="x"/>b</p></body></html>"#.into(), 3),
+            (r#"<html><body><p>a<BR/><BR/><BR/>b</p></body></html>"#.into(), 3),
+            (r#"<html><body><p>a<br><br><br>b</p></body></html>"#.into(), 3),
+            // head 里的块级闭合不产生前导换行
+            (r#"<html><head><title>标题</title><style>p{}</style></head><body><p>x</p></body></html>"#.into(), 0),
+            // 章首连续空段落：留白保留（此前被前导修剪全部吞掉）
+            (r#"<html><body><p><br/></p><p><br/></p><p><br/></p><p>x</p></body></html>"#.into(), 3),
+            // 段落间空段：a、2 空行、b
+            (r#"<html><body><p>a</p><p><br/></p><p><br/></p><p>b</p></body></html>"#.into(), 3),
+            // br 挂在段尾 + 段界：a、2 空行、b
+            (r#"<html><body><p>a<br/><br/></p><p>b</p></body></html>"#.into(), 3),
+            // 普通段界：1 个空行
+            (r#"<html><body><p>a</p><p>b</p></body></html>"#.into(), 2),
+            // 单 br：1 次换行（软换行经 indent_lines 归一为 '\n'）
+            (r#"<html><body><p>a<br/>b</p></body></html>"#.into(), 1),
+        ];
+        for (html, want) in cases {
+            let v = build_reader_view(&html);
+            let s: String = v.text.iter().collect();
+            assert_eq!(s.matches('\n').count(), want, "text={s:?}");
+        }
     }
 }

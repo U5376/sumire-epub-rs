@@ -225,7 +225,7 @@ pub struct Input {
     pub pos: (f32, f32),
     pub down: bool,
     press_px: (f32, f32),
-    press_time: f64,
+    pub press_time: f64,
     down_pending: bool,
     up_pending: bool,
     cancel_pending: bool,
@@ -234,6 +234,8 @@ pub struct Input {
     /// 当前帧待处理的按键 / 文本 / 返回键（帧末清空）。
     pub keys: Vec<Key>,
     pub text: String,
+    /// IME 组合中的临时文本（拼音/候选），由 `Ime::Preedit` 更新、提交/结束时清空。
+    pub preedit: String,
     pub back: bool,
     pub mods: Mods,
 
@@ -287,6 +289,7 @@ impl Default for Input {
             scroll_pending: 0.0,
             keys: Vec::new(),
             text: String::new(),
+            preedit: String::new(),
             back: false,
             mods: Mods::default(),
             ptr: Pos::default(),
@@ -539,21 +542,56 @@ pub struct Edit {
     pub buf: String,
     /// 光标：字节下标（始终落在字符边界）。
     pub cursor: usize,
+    /// 选区 `[start, end)`（字节下标，字符边界）；`None` 表示无选区。
+    pub sel: Option<(usize, usize)>,
+    /// 当前正在拖动哪一端选区柄：`None` 无拖动，`Some(false)` 拖起点，`Some(true)` 拖终点。
+    pub sel_drag: Option<bool>,
 }
 
 impl Edit {
     pub fn new(s: &str) -> Edit {
-        Edit { buf: s.to_string(), cursor: s.len() }
+        Edit { buf: s.to_string(), cursor: s.len(), sel: None, sel_drag: None }
     }
 
     pub fn set(&mut self, s: &str) {
         self.buf = s.to_string();
         self.cursor = self.buf.len();
+        self.sel = None;
+        self.sel_drag = None;
+    }
+
+    pub fn select_all(&mut self) {
+        if !self.buf.is_empty() {
+            self.sel = Some((0, self.buf.len()));
+            self.cursor = self.buf.len();
+        }
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        self.sel.map(|(a, b)| self.buf[a.min(self.buf.len())..b.min(self.buf.len())].to_string())
+    }
+
+    fn delete_sel(&mut self) -> bool {
+        if let Some((a, b)) = self.sel.take() {
+            let (a, b) = (a.min(self.buf.len()), b.min(self.buf.len()));
+            if a < b {
+                self.buf.replace_range(a..b, "");
+                self.cursor = a;
+                return true;
+            }
+        }
+        false
     }
 
     /// 处理本帧按键与文本输入。`multiline` 为真时回车换行，否则忽略回车。
     pub fn handle(&mut self, keys: &[Key], text: &str, multiline: bool) -> bool {
         let before = (self.buf.len(), self.cursor);
+        // 有选区时，输入 / 退格 / 删除先替换或删掉选区内容。
+        let is_edit = !text.is_empty()
+            || keys.iter().any(|k| matches!(k, Key::Backspace | Key::Delete));
+        if is_edit && self.sel.is_some() {
+            self.delete_sel();
+        }
         for &k in keys {
             match k {
                 Key::Backspace => {
@@ -578,6 +616,7 @@ impl Edit {
                     }
                 }
                 Key::Left => {
+                    self.sel = None;
                     if self.cursor > 0 {
                         self.cursor = self.buf[..self.cursor]
                             .char_indices()
@@ -587,6 +626,7 @@ impl Edit {
                     }
                 }
                 Key::Right => {
+                    self.sel = None;
                     if self.cursor < self.buf.len() {
                         self.cursor = self.buf[self.cursor..]
                             .char_indices()
@@ -595,8 +635,8 @@ impl Edit {
                             .unwrap_or(self.buf.len());
                     }
                 }
-                Key::Home => self.cursor = 0,
-                Key::End => self.cursor = self.buf.len(),
+                Key::Home => { self.sel = None; self.cursor = 0; }
+                Key::End => { self.sel = None; self.cursor = self.buf.len(); }
                 Key::Enter if multiline => {
                     self.buf.insert(self.cursor, '\n');
                     self.cursor += 1;
@@ -1082,6 +1122,158 @@ impl<'a> Ui<'a> {
     }
 
     /// 单行文本输入：画底、边框（聚焦时强调色）、文字与光标；返回是否被点击聚焦。
+    /// 把文字行内相对 x（UI 点）换成 `buf` 的字符边界字节下标；
+    /// `text_x` 为 `buf[0]` 左边缘，`px` 字号。
+    fn text_index_at_x(&self, buf: &str, x: f32, text_x: f32, px: f32) -> usize {
+        let mut best = 0usize;
+        let mut best_d = f32::INFINITY;
+        for (i, _) in buf.char_indices() {
+            let cx = text_x + self.text_w(&buf[..i], px, false);
+            let d = (cx - x).abs();
+            if d < best_d {
+                best_d = d;
+                best = i;
+            }
+        }
+        let end_x = text_x + self.text_w(buf, px, false);
+        if (end_x - x).abs() < best_d {
+            best = buf.len();
+        }
+        best
+    }
+
+    /// `text_input` 的扩展版：返回 `(clicked, long_pressed)`。
+    /// 长按（按住 ~0.45s 不动）用于选中全部内容并弹出复制浮窗。
+    pub fn text_input_ex(
+        &mut self,
+        id: u64,
+        r: Rect,
+        edit: &mut Edit,
+        hint: &str,
+        focused: bool,
+        st: &Style,
+        px: f32,
+    ) -> (bool, bool) {
+        let resp = self.hit(id, r);
+        let held = resp.down && !resp.dragging && edit.sel_drag.is_none()
+            && (self.input.time - self.input.press_time_ui) >= 0.45;
+        self.fill_round_rect(r, 8.0, st.card);
+        if focused {
+            self.stroke_round_rect(r, 8.0, 1.5, st.accent);
+        }
+        let pad = 10.0;
+        let tr = Rect::new(r.x + pad, r.y, (r.w - pad * 2.0).max(4.0), r.h);
+        // 选区柄命中判定（在 clip 外基于输入框坐标）：柄画在选区两端下方，
+        // 允许在输入框边缘外一点抓到。
+        let mut text_x = tr.x;
+        if !edit.buf.is_empty() {
+            let cw = self.text_w(&edit.buf[..edit.cursor.min(edit.buf.len())], px, false);
+            if cw > tr.w - 2.0 {
+                text_x = tr.right() - 2.0 - cw;
+            }
+        }
+        let handle_pos = edit.sel.map(|(a, b)| {
+            let (a, b) = (a.min(edit.buf.len()), b.min(edit.buf.len()));
+            (
+                text_x + self.text_w(&edit.buf[..a], px, false),
+                text_x + self.text_w(&edit.buf[..b], px, false),
+            )
+        });
+        // 按下时优先抓选区柄（比长按全选、点击优先）。柄画在输入框内部底边，
+        // 因此点柄不会落到「点输入框以外 → 提交改名」。
+        let mut hit_handle = false;
+        if let Some((ax, bx)) = handle_pos {
+            if self.input.press_started {
+                let p = self.input.ptr;
+                let y_ok = p.y >= r.y && p.y <= r.bottom();
+                if y_ok && (p.x - ax).abs() <= 10.0 {
+                    edit.sel_drag = Some(false);
+                    hit_handle = true;
+                } else if y_ok && (p.x - bx).abs() <= 10.0 {
+                    edit.sel_drag = Some(true);
+                    hit_handle = true;
+                }
+            }
+        }
+        // 按下落在文本窗内空白（既不是手柄也不是选中区域）→ 取消选择并收起复制浮窗。
+        let handle_pos = if self.input.press_started && !hit_handle && r.contains(self.input.ptr) {
+            edit.sel = None;
+            edit.sel_drag = None;
+            None
+        } else {
+            handle_pos
+        };
+        // 拖动柄：把指针 x 换算成字符边界，更新对应端（另一端固定）
+        if let Some(which) = edit.sel_drag {
+            if self.input.down {
+                let idx = self.text_index_at_x(&edit.buf, self.input.ptr.x, text_x, px);
+                let (a, b) = edit.sel.unwrap_or((0, 0));
+                edit.sel = Some(if which { (a.min(idx), idx) } else { (idx, b.max(idx)) });
+            } else {
+                edit.sel_drag = None;
+            }
+        }
+        self.push_clip(tr);
+        let cy = r.cy();
+        let mut caret_x = tr.x;
+        if edit.buf.is_empty() {
+            if !hint.is_empty() {
+                self.text_left(hint, tr.x, cy, px, st.faint, false);
+            }
+        } else {
+            // 光标跟手：文字太长时只显示光标附近的一段（从右往左裁剪）。
+            let x = text_x;
+            let cw = self.text_w(&edit.buf[..edit.cursor.min(edit.buf.len())], px, false);
+            // 选区高亮（蓝底），绘制在文字下方
+            if let Some((a, b)) = edit.sel {
+                let (a, b) = (a.min(edit.buf.len()), b.min(edit.buf.len()));
+                if a < b {
+                    let ax = x + self.text_w(&edit.buf[..a], px, false);
+                    let bx = x + self.text_w(&edit.buf[..b], px, false);
+                    let bh = px * 1.35;
+                    self.fill_rect(Rect::new(ax, cy - bh * 0.5, (bx - ax).max(1.0), bh), Color::rgba(0x65, 0xA7, 0xFF, 110));
+                }
+            }
+            self.text_left(&edit.buf, x, cy, px, st.text, false);
+            caret_x = x + cw;
+        }
+        // 输入法组合文本（拼音/候选）：紧跟光标显示并加下划线，不写入 edit.buf。
+        // winit 隐藏了系统组合窗口，必须自己绘制，否则用输入法打字时看不到正在输入的内容。
+        let pre = if focused { self.input.preedit.clone() } else { String::new() };
+        let has_pre = !pre.is_empty();
+        if has_pre {
+            let pw = self.text_w(&pre, px, false);
+            let px0 = if caret_x + pw > tr.right() {
+                (tr.right() - pw).max(tr.x)
+            } else {
+                caret_x
+            };
+            self.text_left(&pre, px0, cy, px, st.text, false);
+            self.fill_rect(Rect::new(px0, cy + px * 0.62, pw, 1.2), st.accent);
+            caret_x = px0 + pw;
+        }
+        if focused {
+            // 光标闪烁（0.5s 开 / 0.5s 关）；组合期常亮，方便看清插入位置；有选区时隐藏光标。
+            let blink_on = edit.sel.is_none() && (has_pre || self.input.time.fract() < 0.5);
+            if blink_on && caret_x <= tr.right() + 1.0 {
+                let bh = px * 1.15;
+                self.fill_rect(Rect::new(caret_x, cy - bh * 0.5, 1.5, bh), st.accent);
+            }
+        }
+        self.pop_clip();
+        // 选区两端拖动柄（蓝色小圆点），画在输入框内部底边，仅聚焦且有选区时显示。
+        if focused {
+            if let Some((ax, bx)) = handle_pos {
+                for (hx, is_end) in [(ax, false), (bx, true)] {
+                    let active_here = edit.sel_drag == Some(is_end);
+                    let col = if active_here { st.accent } else { Color::rgb(0x4A, 0x90, 0xE8) };
+                    self.fill_circle(hx, r.bottom() - 5.0, 4.0, col);
+                }
+            }
+        }
+        (resp.clicked, held)
+    }
+
     pub fn text_input(
         &mut self,
         id: u64,
@@ -1092,47 +1284,7 @@ impl<'a> Ui<'a> {
         st: &Style,
         px: f32,
     ) -> bool {
-        let resp = self.hit(id, r);
-        self.fill_round_rect(r, 8.0, st.card);
-        if focused {
-            self.stroke_round_rect(r, 8.0, 1.5, st.accent);
-        }
-        let pad = 10.0;
-        let tr = Rect::new(r.x + pad, r.y, (r.w - pad * 2.0).max(4.0), r.h);
-        self.push_clip(tr);
-        let cy = r.cy();
-        if edit.buf.is_empty() {
-            if !hint.is_empty() {
-                self.text_left(hint, tr.x, cy, px, st.faint, false);
-            }
-        } else {
-            // 光标跟手：文字太长时只显示光标附近的一段（从右往左裁剪）。
-            let before = &edit.buf[..edit.cursor.min(edit.buf.len())];
-            let cw = self.text_w(before, px, false);
-            let total_w = self.text_w(&edit.buf, px, false);
-            let mut x = tr.x;
-            if cw > tr.w - 2.0 {
-                x = tr.right() - 2.0 - cw;
-            }
-            let _ = total_w;
-            self.text_left(&edit.buf, x, cy, px, st.text, false);
-            if focused {
-                let cx = x + cw;
-                let bh = px * 1.15;
-                self.fill_rect(Rect::new(cx, cy - bh * 0.5, 1.5, bh), st.accent);
-            }
-        }
-        if focused && !edit.buf.is_empty() {
-            // 即使文字没溢出，也把光标画出来。
-            let cw = self.text_w(&edit.buf[..edit.cursor.min(edit.buf.len())], px, false);
-            let x = tr.x + cw;
-            if x <= tr.right() + 1.0 {
-                let bh = px * 1.15;
-                self.fill_rect(Rect::new(x, cy - bh * 0.5, 1.5, bh), st.accent);
-            }
-        }
-        self.pop_clip();
-        resp.clicked
+        self.text_input_ex(id, r, edit, hint, focused, st, px).0
     }
 
     /// 文本域左对齐、垂直居中绘制（自动裁切到 `max_w`，超出加省略号）。返回绘制宽度。

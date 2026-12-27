@@ -150,7 +150,7 @@ pub fn clock_text() -> String {
     info().0
 }
 
-/// 本地日期 `yyyy-MM-dd`（安卓端用 UTC 粗略换算，仅供书签 / 笔记条目显示）。
+/// 本地日期时间 `yyyy-MM-dd HH:mm`（安卓端用 UTC 粗略换算，仅供书签 / 笔记条目显示）。
 pub fn date_text() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -158,6 +158,9 @@ pub fn date_text() -> String {
         .unwrap_or(0) as i64
         + 8 * 3600;
     let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
     let z = days + 719468;
     let era = z.div_euclid(146097);
     let doe = z - era * 146097;
@@ -168,7 +171,7 @@ pub fn date_text() -> String {
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if m <= 2 { y + 1 } else { y };
-    format!("{y:04}-{m:02}-{d:02}")
+    format!("{y:04}-{m:02}-{d:02} {hh:02}:{mm:02}")
 }
 
 pub fn battery_text() -> Option<String> {
